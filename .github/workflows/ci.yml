@@ -105,7 +105,7 @@ jobs:
       - name: Materialize Patched BazaarCore Assembly
         run: |
           cd BazaarCore
-          uppbuilder --apply-patches --upstream "$GITHUB_WORKSPACE/ultimatepp/uppsrc" --applied-patches "$GITHUB_WORKSPACE/BazaarCore/patched-uppsrc" -v
+          uppbuilder --apply-patches --upstream "$GITHUB_WORKSPACE/ultimatepp/uppsrc" --staged-dir "$GITHUB_WORKSPACE/BazaarCore/staged/uppsrc" -v
 
       - name: Build SweAgentDemo (${{ matrix.bm }})
         run: |
@@ -255,7 +255,7 @@ jobs:
         shell: cmd
         run: |
           cd BazaarCore
-          uppbuilder.exe --apply-patches --upstream "%GITHUB_WORKSPACE%\ultimatepp\uppsrc" --applied-patches "%GITHUB_WORKSPACE%\BazaarCore\patched-uppsrc" -v
+          uppbuilder.exe --apply-patches --upstream "%GITHUB_WORKSPACE%\ultimatepp\uppsrc" --staged-dir "%GITHUB_WORKSPACE%\BazaarCore\staged\uppsrc" -v
 
       - name: Build SweAgentDemo (MSVC)
         shell: cmd
