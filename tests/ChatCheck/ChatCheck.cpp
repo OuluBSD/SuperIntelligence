@@ -402,10 +402,19 @@ CONSOLE_APP_MAIN
 		Vector<ChatMessage> pr = c.BuildPrompt();
 		CHECK(pr.GetCount() == 5 && pr[2].role == MessageRole::ASSISTANT && pr[2].tool_calls.GetCount() == 1
 		      && pr[3].role == MessageRole::TOOL && pr[3].tool_call_id == "c1" && pr[4].content == "There is main.cpp."
-		      && pr[2].reasoning.IsEmpty(), "agent steps go to the prompt as tool calls and results, without reasoning");
+		      && pr[2].reasoning == "look first", "agent steps go to the prompt as tool calls and results");
 		Value rq = ParseJSON(ChatRequestJson(pr, "m", Vector<String>(), ChatOptions()));
-		CHECK(rq["messages"][2]["tool_calls"][0]["id"] == "c1" && rq["messages"][3]["tool_call_id"] == "c1",
-		      "and into the request JSON");
+		CHECK(rq["messages"][2]["tool_calls"][0]["id"] == "c1" && rq["messages"][3]["tool_call_id"] == "c1"
+		      && IsNull(rq["messages"][2]["reasoning"]), "and into the request JSON, without reasoning");
+		Vector<ChatMessage> h;
+		h.Add(ChatMessage("system", "s1"));
+		h.Add(ChatMessage("user", "u"));
+		h.Add(pr[2]);
+		h.Add(pr[3]);
+		Conversation fm = Conversation::FromMessages(h);
+		Vector<ChatMessage> back = fm.BuildPrompt();
+		CHECK(fm.system == "s1" && fm.messages.GetCount() == 3 && back.GetCount() == 4 && back[2].tool_calls.GetCount() == 1
+		      && back[3].tool_call_id == "c1" && back[2].reasoning == "look first", "a message list becomes a linear conversation and back");
 		String f = AppendFileName(work, "agent.chat.json");
 		Conversation l;
 		CHECK(SaveConversation(f, c) && LoadConversation(f, l) && l.Get(a1).reasoning == "look first"

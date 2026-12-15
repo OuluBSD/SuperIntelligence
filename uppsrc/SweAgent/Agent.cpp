@@ -49,7 +49,7 @@ bool Agent::ForkSession(const String& new_id)
 	AgentSession s;
 	s.id = new_id;
 	s.task = current_task;
-	s.history = clone(history);
+	s.conversation = conversation;
 	s.usage = total_usage;
 	s.cost = total_cost;
 	s.generation_count = generation_count;
@@ -67,6 +67,7 @@ bool Agent::ExportSession(const String& md_path)
 	sb << "# Agent session transcript\n\n";
 	if(!current_task.IsEmpty())
 		sb << "**Task:** " << current_task << "\n\n";
+	Vector<ChatMessage> history = GetMessages();
 	for(int i = 0; i < history.GetCount(); i++) {
 		const ChatMessage& m = history[i];
 		sb << "## " << SessionRoleLabel(m.role) << "\n\n";
@@ -95,16 +96,23 @@ bool Agent::ExportSession(const String& md_path)
 bool Agent::RewindSession(int keep_messages)
 {
 	session_error.Clear();
-	if(keep_messages < 0 || keep_messages > history.GetCount()) {
+	// keep_messages counts GetMessages(): the system prompt (when set) and then the shown messages.
+	int sys = TrimBoth(conversation.system).GetCount() ? 1 : 0;
+	Vector<int> path = conversation.GetPath();
+	if(keep_messages < 0 || keep_messages > path.GetCount() + sys) {
 		session_error = "invalid rewind point";
 		return false;
 	}
-	history.SetCount(keep_messages);
-	while(history.GetCount() > 0 && history.Top().role == MessageRole::TOOL)
-		history.Pop();
-	if(history.GetCount() > 0 && history.Top().role == MessageRole::ASSISTANT &&
-	   !history.Top().tool_calls.IsEmpty())
-		history.Pop();
+	int keep = max(keep_messages - sys, 0);
+	if(keep_messages == 0)
+		conversation.system.Clear();
+	auto role = [&](int i) { return conversation.Get(path[i]).role; };
+	while(keep > 0 && role(keep - 1) == "tool")            // no tool results without their call
+		keep--;
+	if(keep > 0 && role(keep - 1) == "assistant" && conversation.Get(path[keep - 1]).tool_calls.GetCount())
+		keep--;                                               // no tool calls without their results
+	if(keep < path.GetCount())
+		conversation.Remove(path[keep]);
 	PersistSession();
 	return true;
 }
@@ -149,7 +157,7 @@ void Agent::PersistSession()
 	AgentSession s;
 	s.id = config.session_id;
 	s.task = current_task;
-	s.history = clone(history);
+	s.conversation = conversation;
 	s.usage = total_usage;
 	s.cost = total_cost;
 	s.generation_count = generation_count;
@@ -165,7 +173,7 @@ bool Agent::ResumeSession(const String& id)
 		session_error = "failed to load session '" + id + "'";
 		return false;
 	}
-	history = clone(s.history);
+	conversation = s.conversation;
 	current_task = s.task;
 	config.session_id = id;
 	total_usage = s.usage;
@@ -232,11 +240,7 @@ bool Agent::ExecuteTask(const String& instructions)
 	if(!config.session_id.IsEmpty()) {
 		AgentSession existing;
 		if(SessionStore::Load(config.workspace_dir, config.session_id, existing)) {
-			Vector<ChatMessage> resumed = clone(existing.history);
-			for(int i = resumed.GetCount() - 1; i >= 0; i--)
-				if(resumed[i].role == MessageRole::SYSTEM)
-					resumed.Remove(i);
-			history = pick(resumed);
+			conversation = existing.conversation;
 			if(!existing.task.IsEmpty())
 				current_task = existing.task;
 			total_usage = existing.usage;
@@ -244,28 +248,21 @@ bool Agent::ExecuteTask(const String& instructions)
 			generation_count = existing.generation_count;
 		}
 		else {
-			history.Clear();
+			ClearMessages();
 			ResetUsage();
 		}
 	}
 	else {
-		history.Clear();
+		ClearMessages();
 		ResetUsage();
 	}
 	loop_detector.Reset();
 	loop_detector.SetLimits(config.loop_consecutive_limit, config.loop_global_limit);
 
-	if(!config.system_prompt.IsEmpty()) {
-		ChatMessage sys_msg;
-		sys_msg.role = MessageRole::SYSTEM;
-		sys_msg.content = config.system_prompt;
-		history.Add(sys_msg);
-	}
-
-	ChatMessage user_msg;
-	user_msg.role = MessageRole::USER;
-	user_msg.content = instructions;
-	history.Add(user_msg);
+	conversation.system = config.system_prompt;               // one system prompt, also when resumed
+	if(IsNull(conversation.created))
+		conversation.created = GetSysTime();
+	conversation.Add(conversation.GetLast(), "user", instructions);
 
 	String model = config.model_name;
 	String env_model = GetEnv("OPENROUTER_MODEL");
@@ -282,7 +279,7 @@ bool Agent::ExecuteTask(const String& instructions)
 		step++;
 		ChatMessage response;
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
-		if(!provider->ChatCompletion(history, tools, model, response)) {
+		if(!provider->ChatCompletion(GetMessages(), tools, model, response)) {
 			LOG("Agent: provider->ChatCompletion failed at step " << step);
 			if(WhenError)
 				WhenError(op && op->last_result.error.GetCount() ? "LLM request failed: " + op->last_result.error
@@ -302,7 +299,12 @@ bool Agent::ExecuteTask(const String& instructions)
 		if(op && WhenGeneration)
 			WhenGeneration(op->last_result);
 
-		history.Add(response);
+		ConversationMessage& rm = conversation.Append(response);
+		if(op) {
+			rm.model = op->last_result.model;
+			rm.finish = op->last_result.finish_reason;
+		}
+		rm.usage = used;
 
 		if(!response.reasoning.IsEmpty()) {
 			if(WhenReasoning)
@@ -335,7 +337,7 @@ bool Agent::ExecuteTask(const String& instructions)
 					loop_msg.role = MessageRole::TOOL;
 					loop_msg.tool_call_id = tc.id;
 					loop_msg.content = loop_reason;
-					history.Add(loop_msg);
+					conversation.Append(loop_msg);
 					if(WhenError)
 						WhenError(loop_reason);
 					PersistSession();
@@ -362,7 +364,7 @@ bool Agent::ExecuteTask(const String& instructions)
 			tool_msg.role = MessageRole::TOOL;
 			tool_msg.tool_call_id = tc.id;
 			tool_msg.content = observation;
-			history.Add(tool_msg);
+			conversation.Append(tool_msg);
 			if(cancel_requested)
 				break;
 		}

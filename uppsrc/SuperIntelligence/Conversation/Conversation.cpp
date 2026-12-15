@@ -45,6 +45,27 @@ ConversationMessage& Conversation::AddResult(int parent, const ChatResult& r)
 	return m;
 }
 
+ConversationMessage& Conversation::Append(const ChatMessage& m)
+{
+	ConversationMessage& n = Add(GetLast(), m.GetRoleName(), m.content);
+	n.reasoning = m.reasoning;
+	n.tool_calls = clone(m.tool_calls);
+	n.tool_call_id = m.tool_call_id;
+	return n;
+}
+
+Conversation Conversation::FromMessages(const Vector<ChatMessage>& messages)
+{
+	Conversation c;
+	c.created = c.updated = GetSysTime();
+	int i = 0;
+	for(; i < messages.GetCount() && messages[i].role == MessageRole::SYSTEM; i++)
+		c.system << (c.system.GetCount() ? "\n\n" : "") << messages[i].content;
+	for(; i < messages.GetCount(); i++)
+		c.Append(messages[i]);
+	return c;
+}
+
 ConversationMessage& Conversation::AddToolResult(int parent, const String& call_id, const String& content)
 {
 	ConversationMessage& m = Add(parent, "tool", content);
@@ -202,6 +223,7 @@ Vector<ChatMessage> Conversation::BuildPrompt(int upto) const
 		String text = visual ? ShownText(id) : m.content;
 		if(!(m.role == "assistant" && m.error.GetCount() && text.IsEmpty() && m.tool_calls.IsEmpty())) {
 			ChatMessage& c = v.Add(ChatMessage(m.role, text));
+			c.reasoning = m.reasoning;
 			c.tool_calls = clone(m.tool_calls);
 			c.tool_call_id = m.tool_call_id;
 		}

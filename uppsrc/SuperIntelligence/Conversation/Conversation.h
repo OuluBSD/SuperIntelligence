@@ -93,6 +93,10 @@ struct Conversation {
 	ConversationMessage& AddResult(int parent, const ChatResult& r);
 	// Adds a tool result answering call_id after `parent`.
 	ConversationMessage& AddToolResult(int parent, const String& call_id, const String& content);
+	// Appends a wire message after the last shown one (role, content, reasoning, tool calls, tool call id).
+	ConversationMessage& Append(const ChatMessage& m);
+	// A linear conversation from a message list; leading system messages become `system`.
+	static Conversation FromMessages(const Vector<ChatMessage>& messages);
 	// The shown messages, first to last (ids).
 	Vector<int> GetPath() const;
 	int         GetLast() const;           // the last shown message id, -1 = empty
@@ -112,7 +116,7 @@ struct Conversation {
 	void   RemoveVisual(int id, int visual);
 	// The chat request: the system prompt and the shown path up to and including `upto` (-1 = all);
 	// earlier messages use the original or the visual text by model_sees. Failed empty answers are left out.
-	// Tool calls and tool results are sent as such; reasoning is not sent.
+	// Tool calls, tool results and reasoning are kept on the messages (ChatRequestJson does not send reasoning).
 	Vector<ChatMessage> BuildPrompt(int upto = -1) const;
 	// First words of the first user message, for an untitled conversation.
 	String AutoTitle() const;

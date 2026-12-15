@@ -12,7 +12,7 @@ and `LoadConversation` / `SaveConversation` / `NewConversation` / `ListConversat
 `Conversation::BuildPrompt()` gives the `ChatMessage` list for `ChatCompletion()`.
 Agent steps are messages too: an assistant message keeps `reasoning`, `tool_calls` and `usage`
 (`AddResult` / `SetResult` from a `ChatResult`), a `"tool"` message answers a call (`AddToolResult`);
-`BuildPrompt()` sends tool calls and results but not reasoning.
+`BuildPrompt()` keeps tool calls, results and reasoning on the messages; `ChatRequestJson` does not send reasoning.
 
 ## Rules
 - Files are `*.chat.json`; keep the JSON format loadable (users have existing conversations).

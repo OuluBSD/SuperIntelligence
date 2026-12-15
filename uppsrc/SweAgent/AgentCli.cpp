@@ -492,7 +492,7 @@ void AgentCli::StartNewChat() {
 	if(!agent)
 		return;
 	agent->config.session_id.Clear();
-	agent->history.Clear();
+	agent->ClearMessages();
 	agent->ResetUsage();
 	agent->loop_detector.Reset();
 	pending_thought.Clear();

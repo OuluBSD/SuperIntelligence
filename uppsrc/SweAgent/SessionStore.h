@@ -6,7 +6,7 @@ struct AgentSession : Moveable<AgentSession> {
 	String task;
 	int64 created;
 	int64 updated;
-	Vector<ChatMessage> history;
+	Conversation conversation;         // the transcript: system prompt and the messages (one branch)
 	GenerationUsage usage;
 	double cost = 0.0;
 	int generation_count = 0;
@@ -16,11 +16,17 @@ struct AgentSession : Moveable<AgentSession> {
 			("task", task)
 			("created", created)
 			("updated", updated)
-			("history", history)
+			("conversation", conversation)
 			("usage", usage)
 			("cost", cost)
 			("generation_count", generation_count);
+		if(json.IsLoading() && conversation.messages.IsEmpty() && IsValueArray(json.Get("history"))) {
+			Vector<ChatMessage> history;         // sessions saved before the transcript was a Conversation
+			LoadFromJsonValue(history, json.Get("history"));
+			conversation = Conversation::FromMessages(history);
+		}
 	}
+	Vector<ChatMessage> GetMessages() const { return conversation.BuildPrompt(); }
 	bool IsValid() const;
 };
 

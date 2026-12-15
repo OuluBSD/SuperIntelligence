@@ -25,7 +25,7 @@ bool SessionStore::Save(const String& workspace_dir, const AgentSession& session
 	copy.task = session.task;
 	copy.created = session.created;
 	copy.updated = session.updated;
-	copy.history = clone(session.history);
+	copy.conversation = session.conversation;
 	copy.usage = session.usage;
 	copy.cost = session.cost;
 	copy.generation_count = session.generation_count;
@@ -55,7 +55,7 @@ bool SessionStore::Load(const String& workspace_dir, const String& id, AgentSess
 	session.task = loaded.task;
 	session.created = loaded.created;
 	session.updated = loaded.updated;
-	session.history = clone(loaded.history);
+	session.conversation = loaded.conversation;
 	session.usage = loaded.usage;
 	session.cost = loaded.cost;
 	session.generation_count = loaded.generation_count;

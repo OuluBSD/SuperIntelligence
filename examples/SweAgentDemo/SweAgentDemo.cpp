@@ -1004,8 +1004,8 @@ static bool RunTest23()
 	m2.role = MessageRole::ASSISTANT;
 	m2.content = "world";
 	m2.reasoning = "thinking";
-	s.history.Add(m1);
-	s.history.Add(m2);
+	s.conversation.Append(m1);
+	s.conversation.Append(m2);
 	if(!SessionStore::Save(ws, s)) {
 		Cerr() << "FAILED: Save returned false\n";
 		return false;
@@ -1017,8 +1017,8 @@ static bool RunTest23()
 
 	AgentSession loaded;
 	if(!SessionStore::Load(ws, "sess-a", loaded) || !loaded.IsValid() ||
-	   loaded.task != "First task" || loaded.history.GetCount() != 2 ||
-	   loaded.history[1].content != "world" || loaded.history[1].reasoning != "thinking") {
+	   loaded.task != "First task" || loaded.GetMessages().GetCount() != 2 ||
+	   loaded.GetMessages()[1].content != "world" || loaded.GetMessages()[1].reasoning != "thinking") {
 		Cerr() << "FAILED: Roundtrip mismatch\n";
 		return false;
 	}
@@ -1066,6 +1066,23 @@ static bool RunTest23()
 		return false;
 	}
 
+	// Sessions saved before the transcript became a Conversation have a "history" array.
+	SaveFile(AppendFileName(SessionStore::GetSessionDir(ws), "sess-old.json"),
+	         "{\"id\":\"sess-old\",\"task\":\"t\",\"created\":1,\"updated\":2,\"history\":["
+	         "{\"role\":0,\"content\":\"sys\"},{\"role\":1,\"content\":\"do it\"},"
+	         "{\"role\":2,\"content\":\"\",\"reasoning\":\"r\",\"tool_calls\":[{\"id\":\"c1\",\"name\":\"shell\",\"arguments\":\"{}\"}]},"
+	         "{\"role\":3,\"content\":\"ok\",\"tool_call_id\":\"c1\"}]}");
+	AgentSession old;
+	Vector<ChatMessage> oh;
+	if(SessionStore::Load(ws, "sess-old", old))
+		oh = old.GetMessages();
+	if(old.conversation.system != "sys" || oh.GetCount() != 4 || oh[2].tool_calls.GetCount() != 1 ||
+	   oh[2].reasoning != "r" || oh[3].tool_call_id != "c1" || oh[3].role != MessageRole::TOOL) {
+		Cerr() << "FAILED: old history session not converted (" << oh.GetCount() << " messages)\n";
+		return false;
+	}
+	SessionStore::Delete(ws, "sess-old");
+
 	SessionStore::Delete(ws, "sess-a");
 	SessionStore::Delete(ws, "sess-c");
 	DeleteFolderDeep(dir);
@@ -1098,8 +1115,6 @@ static bool RunTest24()
 			Cerr() << "FAILED: First run must succeed\n";
 			return false;
 		}
-		if(!agent.history.IsEmpty() && agent.history[0].role == MessageRole::SYSTEM)
-			(void)0;
 	}
 
 	if(!SessionStore::Exists(ws, "persist-test")) {
@@ -1148,15 +1163,16 @@ static bool RunTest24()
 	}
 
 	AgentSession final_s;
-	if(!SessionStore::Load(ws, "persist-test", final_s) || final_s.history.IsEmpty()) {
+	if(!SessionStore::Load(ws, "persist-test", final_s) || final_s.conversation.messages.IsEmpty()) {
 		Cerr() << "FAILED: Final session not persisted after resumed run\n";
 		return false;
 	}
 	String last_content;
-	for(int i = final_s.history.GetCount() - 1; i >= 0; i--) {
-		if(final_s.history[i].role == MessageRole::ASSISTANT &&
-		   final_s.history[i].tool_calls.IsEmpty()) {
-			last_content = final_s.history[i].content;
+	Vector<ChatMessage> final_h = final_s.GetMessages();
+	for(int i = final_h.GetCount() - 1; i >= 0; i--) {
+		if(final_h[i].role == MessageRole::ASSISTANT &&
+		   final_h[i].tool_calls.IsEmpty()) {
+			last_content = final_h[i].content;
 			break;
 		}
 	}
@@ -1182,7 +1198,7 @@ static bool RunTest24()
 		}
 		AgentSession rewound;
 		if(!SessionStore::Load(ws, "persist-test", rewound) ||
-		   rewound.history.GetCount() != agent.GetMessages().GetCount()) {
+		   rewound.GetMessages().GetCount() != agent.GetMessages().GetCount()) {
 			Cerr() << "FAILED: Rewound state not persisted\n";
 			return false;
 		}
@@ -1377,7 +1393,7 @@ static bool RunTest26()
 	}
 
 	AgentSession forked;
-	if(!SessionStore::Load(ws, "fork-copy", forked) || forked.history.GetCount() < 2) {
+	if(!SessionStore::Load(ws, "fork-copy", forked) || forked.GetMessages().GetCount() < 2) {
 		Cerr() << "FAILED: Forked session history mismatch\n";
 		return false;
 	}
@@ -2792,7 +2808,7 @@ static bool RunTest38()
 	}
 
 	AgentSession kept;
-	if(!SessionStore::Load(ws, "cancel-test", kept) || kept.history.IsEmpty()) {
+	if(!SessionStore::Load(ws, "cancel-test", kept) || kept.conversation.messages.IsEmpty()) {
 		Cerr() << "FAILED: cancelled session not persisted\n";
 		return false;
 	}

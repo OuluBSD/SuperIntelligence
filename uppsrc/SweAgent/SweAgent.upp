@@ -3,7 +3,8 @@ description "Core headless SWE-Agent framework for U++\377";
 uses
 	Core,
 	Core/SSL,
-	SuperIntelligence/Provider;
+	SuperIntelligence/Provider,
+	SuperIntelligence/Conversation;
 
 file
 	AGENTS.md,

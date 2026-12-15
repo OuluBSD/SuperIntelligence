@@ -147,7 +147,7 @@ CONSOLE_APP_MAIN {
 		AgentSession pre;
 		if(SessionStore::Load(agent.config.workspace_dir, agent.config.session_id, pre))
 			Cout() << "[session: " << agent.config.session_id << " - "
-				<< pre.history.GetCount() << " messages]\n";
+				<< pre.GetMessages().GetCount() << " messages]\n";
 	}
 	if(!startup_cmd.IsEmpty()) {
 		String out = cli.HandleLine(startup_cmd);

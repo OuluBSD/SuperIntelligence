@@ -8,7 +8,7 @@ public:
 	One<OpenAiCompatibleProvider> fallback_provider;
 	Array<Tool>    owned_tools;
 	Vector<Tool*>  tools;
-	Vector<ChatMessage> history;
+	Conversation   conversation;   // the transcript: config.system_prompt as system, then one linear branch
 	LoopDetector   loop_detector;
 	int            max_steps = 10;
 	int            step = 0;
@@ -44,8 +44,9 @@ public:
 	void ExportUsage(const String& md_path) const;
 
 	bool ExecuteTask(const String& instructions);
-	const Vector<ChatMessage>& GetMessages() const { return history; }
-	void ClearMessages() { history.Clear(); }
+	// The transcript as wire messages (system prompt first), as sent to the model.
+	Vector<ChatMessage> GetMessages() const { return conversation.BuildPrompt(); }
+	void ClearMessages() { conversation = Conversation(); }
 
 private:
 	Tool* FindTool(const String& name);
