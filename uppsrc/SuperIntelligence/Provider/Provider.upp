@@ -6,5 +6,8 @@ uses
 
 file
 	AGENTS.md,
+	Messages.h,
 	Provider.h,
-	Provider.cpp;
+	Provider.cpp,
+	Chat.h,
+	Chat.cpp;

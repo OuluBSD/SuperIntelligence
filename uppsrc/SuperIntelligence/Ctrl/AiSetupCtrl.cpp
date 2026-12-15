@@ -13,8 +13,8 @@ AiSetupDlg::AiSetupDlg() {
 	providers.ColumnWidths("120 140 180 60");
 	providers.WhenCursor = THISBACK(OnProviderSelect);
 
-	for (int i = 0; i < AiServiceProvider::TYPE_COUNT; i++)
-		type.Add(i, AiServiceProvider::GetTypeString(i));
+	for (int i = 0; i < AiProvider::TYPE_COUNT; i++)
+		type.Add(i, AiProvider::GetTypeString(i));
 
 	add.WhenAction = THISBACK(AddProvider);
 	remove.WhenAction = THISBACK(RemoveProvider);
@@ -38,7 +38,7 @@ void AiSetupDlg::SyncProviders() {
 	auto& mgr = AiManager();
 	for (int i = 0; i < mgr.GetCount(); i++) {
 		const auto& p = mgr[i];
-		providers.Add(p.name, p.GetTypeString(), p.url, p.priority);
+		providers.Add(p.name, p.GetTypeString(), p.base_url, p.priority);
 	}
 	if (cur >= 0 && cur < providers.GetCount())
 		providers.SetCursor(cur);
@@ -51,8 +51,8 @@ void AiSetupDlg::OnProviderSelect() {
 		const auto& p = mgr[c];
 		name.SetData(p.name);
 		type.SetData((int)p.type);
-		url.SetData(p.url);
-		token.SetData(p.token);
+		url.SetData(p.base_url);
+		token.SetData(p.api_key);
 		priority.SetData(p.priority);
 	}
 	else {
@@ -68,8 +68,8 @@ void AiSetupDlg::AddProvider() {
 	auto& mgr = AiManager();
 	auto& p = mgr.Add();
 	p.name = "New Provider";
-	p.type = AiServiceProvider::OPENAI;
-	p.url = "https://api.openai.com/v1";
+	p.type = AiProvider::OPENAI;
+	p.base_url = "https://api.openai.com/v1";
 	p.priority = 0;
 	SyncProviders();
 	providers.SetCursor(mgr.GetCount() - 1);
@@ -94,13 +94,13 @@ void AiSetupDlg::ApplySelected() {
 	if (c >= 0 && c < mgr.GetCount()) {
 		auto& p = mgr[c];
 		p.name = name.GetData();
-		p.type = (AiServiceProvider::Type)(int)type.GetData();
-		p.url = url.GetData();
-		p.token = token.GetData();
+		p.type = (AiProvider::Type)(int)type.GetData();
+		p.base_url = url.GetData();
+		p.api_key = token.GetData();
 		p.priority = (int)priority.GetData();
 		providers.Set(c, 0, p.name);
 		providers.Set(c, 1, p.GetTypeString());
-		providers.Set(c, 2, p.url);
+		providers.Set(c, 2, p.base_url);
 		providers.Set(c, 3, p.priority);
 	}
 }

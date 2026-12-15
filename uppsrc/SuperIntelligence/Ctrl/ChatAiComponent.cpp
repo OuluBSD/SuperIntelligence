@@ -9,10 +9,10 @@ public:
 
 	MockSweProvider(const String& task = "") : task_name(task) {}
 
-	virtual bool ChatCompletion(const Vector<Message>& messages,
+	virtual bool ChatCompletion(const Vector<ChatMessage>& messages,
 	                            const Vector<Tool*>& tools,
 	                            const String& model,
-	                            Message& response_msg) override
+	                            ChatMessage& response_msg) override
 	{
 		step++;
 		if (step == 1) {
@@ -33,7 +33,7 @@ public:
 		}
 	}
 
-	virtual bool ChatCompletion(const Vector<Message>& messages,
+	virtual bool ChatCompletion(const Vector<ChatMessage>& messages,
 	                            const String& model,
 	                            String& content_result) override
 	{
@@ -163,8 +163,8 @@ void ChatAiCtrl::SendMessage() {
 	else {
 		// Regular direct chat completion (or mock reply)
 		String ai_reply;
-		AiServiceProvider* def_p = AiManager().GetDefaultProvider();
-		if (def_p && !def_p->token.IsEmpty()) {
+		AiProvider* def_p = AiManager().GetDefaultProvider();
+		if (def_p && !def_p->api_key.IsEmpty()) {
 			CompletionRequest req;
 			req.prompt = th.system_instruction + "\nUser: " + user_text + "\nAssistant:";
 			req.model = th.model_name;
@@ -220,10 +220,10 @@ void ChatAiCtrl::ExecuteSweTask(const String& task) {
 	OpenAiCompatibleProvider real_provider;
 
 	if (!force_mock) {
-		AiServiceProvider* def_p = AiManager().GetDefaultProvider();
-		if (def_p && !def_p->token.IsEmpty()) {
-			real_provider.api_key = def_p->token;
-			if (!def_p->url.IsEmpty())
+		AiProvider* def_p = AiManager().GetDefaultProvider();
+		if (def_p && !def_p->api_key.IsEmpty()) {
+			real_provider.api_key = def_p->api_key;
+			if (!def_p->base_url.IsEmpty())
 				real_provider.endpoint = def_p->GetChatEndpoint();
 			has_key = true;
 		}

@@ -52,6 +52,8 @@ public:
 	static String FormatTokensQTF(const Vector<TokenLogprob>& tokens);
 
 private:
+	String sse_buffer;   // a partial server-sent event waiting for the rest
+
 	void GenerateMockCompletion();
 };
 

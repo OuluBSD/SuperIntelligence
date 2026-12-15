@@ -1,0 +1,10 @@
+description "SuperIntelligence conversations: branch and visual versions, JSON store of folders and *.chat.json files\377B128,0,0";
+
+uses
+	Core,
+	SuperIntelligence/Provider;
+
+file
+	AGENTS.md,
+	Conversation.h,
+	Conversation.cpp;

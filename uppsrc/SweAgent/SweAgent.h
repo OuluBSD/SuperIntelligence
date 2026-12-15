@@ -2,6 +2,7 @@
 #define _SweAgent_SweAgent_h_
 
 #include <Core/Core.h>
+#include <SuperIntelligence/Provider/Provider.h>
 
 NAMESPACE_UPP
 

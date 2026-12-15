@@ -1,0 +1,12 @@
+description "Headless checks of SuperIntelligence/Provider chat and SuperIntelligence/Conversation\377";
+
+uses
+	Core,
+	SuperIntelligence/Provider,
+	SuperIntelligence/Conversation;
+
+file
+	ChatCheck.cpp;
+
+mainconfig
+	"" = "";

@@ -104,7 +104,7 @@ void CompletionCtrl::Submit() {
 	String p = th.prompt;
 	if (p.IsEmpty()) return;
 
-	AiServiceProvider* prov = AiManager().GetDefaultProvider();
+	AiProvider* prov = AiManager().GetDefaultProvider();
 	bool executed = false;
 	if (prov) {
 		CompletionRequest req;
@@ -249,7 +249,9 @@ bool CompletionCtrl::AppendSSEChunk(const String& chunk) {
 	bool is_done = false;
 	Vector<TokenLogprob> delta_logprobs;
 
-	AiServiceProvider::ParseSSEChunk(chunk, delta_text, is_done, &delta_logprobs);
+	ParseSseEvents(sse_buffer, chunk, [&](const Value& ev) {
+		AiProvider::AddCompletionDelta(ev, delta_text, &delta_logprobs);
+	}, &is_done);
 
 	if (!delta_text.IsEmpty() || !delta_logprobs.IsEmpty()) {
 		AppendStreamDelta(delta_text, delta_logprobs);

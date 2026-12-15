@@ -78,13 +78,13 @@ bool Agent::ExecuteTask(const String& instructions)
 	history.Clear();
 
 	if(!config.system_prompt.IsEmpty()) {
-		Message sys_msg;
+		ChatMessage sys_msg;
 		sys_msg.role = MessageRole::SYSTEM;
 		sys_msg.content = config.system_prompt;
 		history.Add(sys_msg);
 	}
 
-	Message user_msg;
+	ChatMessage user_msg;
 	user_msg.role = MessageRole::USER;
 	user_msg.content = instructions;
 	history.Add(user_msg);
@@ -96,17 +96,20 @@ bool Agent::ExecuteTask(const String& instructions)
 
 	while(step < max_steps) {
 		step++;
-		Message response;
+		ChatMessage response;
 		if(!provider->ChatCompletion(history, tools, model, response)) {
 			LOG("Agent: provider->ChatCompletion failed at step " << step);
-			if(WhenError)
-				WhenError("LLM ChatCompletion request failed");
+			if(WhenError) {
+				OpenAiCompatibleProvider* fp = dynamic_cast<OpenAiCompatibleProvider*>(provider);
+				WhenError(fp && fp->last_result.error.GetCount() ? "LLM request failed: " + fp->last_result.error
+				                                                 : String("LLM ChatCompletion request failed"));
+			}
 			return false;
 		}
 
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
 		if(op && WhenGeneration)
-			WhenGeneration(op->last_generation);
+			WhenGeneration(op->last_result);
 
 		history.Add(response);
 
@@ -146,7 +149,7 @@ bool Agent::ExecuteTask(const String& instructions)
 			if(WhenObservation)
 				WhenObservation(tc.name, observation);
 
-			Message tool_msg;
+			ChatMessage tool_msg;
 			tool_msg.role = MessageRole::TOOL;
 			tool_msg.tool_call_id = tc.id;
 			tool_msg.content = observation;

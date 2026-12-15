@@ -34,7 +34,7 @@ static String SelectModelFromAllowed(OpenAiCompatibleProvider& provider)
 
 static void AttachOpenRouterLogger(Agent& agent)
 {
-	agent.WhenGeneration = [](const GenerationMeta& meta) {
+	agent.WhenGeneration = [](const ChatResult& meta) {
 		Cout() << "--- [OpenRouter Server Generation] ---\n"
 		       << "  Generation ID: " << meta.id << "\n"
 		       << "  Serving Model: " << meta.model << "\n"
@@ -81,8 +81,8 @@ static bool RunTest8(OpenAiCompatibleProvider& provider, const String& model)
 	Cout() << "Sending prompt to OpenRouter: \"" << prompt << "\"\n\n";
 
 	bool ok = agent.ExecuteTask(prompt);
-	if(ok && !provider.last_generation.id.IsEmpty()) {
-		Cout() << "\n>>> Task 8 PASSED (Verified via OpenRouter GenID: " << provider.last_generation.id << ") <<<\n";
+	if(ok && !provider.last_result.id.IsEmpty()) {
+		Cout() << "\n>>> Task 8 PASSED (Verified via OpenRouter GenID: " << provider.last_result.id << ") <<<\n";
 		return true;
 	}
 	Cout() << "\n>>> Task 8 FAILED <<<\n";
@@ -106,8 +106,8 @@ static bool RunTest9(OpenAiCompatibleProvider& provider, const String& model)
 	Cout() << "Sending prompt to OpenRouter: \"" << prompt << "\"\n\n";
 
 	bool ok = agent.ExecuteTask(prompt);
-	if(ok && !provider.last_generation.id.IsEmpty()) {
-		Cout() << "\n>>> Task 9 PASSED (Verified via OpenRouter GenID: " << provider.last_generation.id << ") <<<\n";
+	if(ok && !provider.last_result.id.IsEmpty()) {
+		Cout() << "\n>>> Task 9 PASSED (Verified via OpenRouter GenID: " << provider.last_result.id << ") <<<\n";
 		return true;
 	}
 	Cout() << "\n>>> Task 9 FAILED <<<\n";
@@ -133,8 +133,8 @@ static bool RunTest10(OpenAiCompatibleProvider& provider, const String& model)
 	Cout() << "Sending prompt to OpenRouter: \"" << prompt << "\"\n\n";
 
 	bool ok = agent.ExecuteTask(prompt);
-	if(ok && !provider.last_generation.id.IsEmpty()) {
-		Cout() << "\n>>> Task 10 PASSED (Verified via OpenRouter GenID: " << provider.last_generation.id << ") <<<\n";
+	if(ok && !provider.last_result.id.IsEmpty()) {
+		Cout() << "\n>>> Task 10 PASSED (Verified via OpenRouter GenID: " << provider.last_result.id << ") <<<\n";
 		return true;
 	}
 	Cout() << "\n>>> Task 10 FAILED <<<\n";
@@ -171,8 +171,8 @@ static bool RunTest11(OpenAiCompatibleProvider& provider, const String& model)
 	bool ok = agent.ExecuteTask(prompt);
 	FileDelete(test_file);
 
-	if(ok && !provider.last_generation.id.IsEmpty()) {
-		Cout() << "\n>>> Task 11 PASSED (Verified via OpenRouter GenID: " << provider.last_generation.id << ") <<<\n";
+	if(ok && !provider.last_result.id.IsEmpty()) {
+		Cout() << "\n>>> Task 11 PASSED (Verified via OpenRouter GenID: " << provider.last_result.id << ") <<<\n";
 		return true;
 	}
 	Cout() << "\n>>> Task 11 FAILED <<<\n";
@@ -200,8 +200,8 @@ static bool RunThinkingTest(OpenAiCompatibleProvider& provider, const String& mo
 	bool ok = agent.ExecuteTask(prompt);
 	provider.thinking_effort = 0;
 
-	if(ok && !provider.last_generation.id.IsEmpty()) {
-		Cout() << "\n>>> Thinking Mode Test PASSED (Verified via OpenRouter GenID: " << provider.last_generation.id << ") <<<\n";
+	if(ok && !provider.last_result.id.IsEmpty()) {
+		Cout() << "\n>>> Thinking Mode Test PASSED (Verified via OpenRouter GenID: " << provider.last_result.id << ") <<<\n";
 		return true;
 	}
 	Cout() << "\n>>> Thinking Mode Test FAILED <<<\n";
@@ -246,14 +246,15 @@ static bool RunTest15()
 		return false;
 	}
 
-	// 4. ParseResponse text-action fallback verification
-	OpenAiCompatibleProvider prov;
+	// 4. Text-action fallback on a parsed reply
 	String fake_json = "{\"id\":\"gen-test-123\",\"model\":\"test-model\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Let me run this:\\n```mswea_bash_command\\necho TEST_FALLBACK_OK\\n```\"}}]}";
-	Message resp;
-	if(!prov.ParseResponse(fake_json, resp)) {
-		Cerr() << "FAILED: ParseResponse failed\n";
+	ChatResult parsed;
+	if(!ParseChatReply(fake_json, parsed)) {
+		Cerr() << "FAILED: ParseChatReply failed\n";
 		return false;
 	}
+	ChatMessage resp = parsed.GetMessage();
+	OpenAiCompatibleProvider::ApplyTextActionFallback(resp);
 	if(resp.tool_calls.GetCount() != 1 || resp.tool_calls[0].name != "shell") {
 		Cerr() << "FAILED: Text-action fallback did not create synthetic tool call\n";
 		return false;
@@ -356,9 +357,9 @@ static bool RunTest17()
 
 	// 1. URL normalization for various providers (default OpenAI, custom Ollama, local vLLM)
 	{
-		AiServiceProvider p;
-		p.type = AiServiceProvider::OPENAI;
-		p.url = "";
+		AiProvider p;
+		p.type = AiProvider::OPENAI;
+		p.base_url = "";
 		if(p.GetCompletionEndpoint() != "https://api.openai.com/v1/completions" ||
 		   p.GetChatEndpoint() != "https://api.openai.com/v1/chat/completions") {
 			Cerr() << "FAILED: Default OpenAI endpoint mismatch:\n"
@@ -368,8 +369,8 @@ static bool RunTest17()
 		}
 
 		// Custom Ollama without /v1
-		p.type = AiServiceProvider::OLLAMA;
-		p.url = "http://localhost:11434";
+		p.type = AiProvider::OLLAMA;
+		p.base_url = "http://localhost:11434";
 		if(p.GetCompletionEndpoint() != "http://localhost:11434/v1/completions" ||
 		   p.GetChatEndpoint() != "http://localhost:11434/v1/chat/completions") {
 			Cerr() << "FAILED: Ollama endpoint mismatch: " << p.GetCompletionEndpoint() << "\n";
@@ -377,8 +378,8 @@ static bool RunTest17()
 		}
 
 		// Local vLLM with trailing slash and /v1
-		p.type = AiServiceProvider::GENERIC_OPENAI;
-		p.url = "http://localhost:8000/v1/";
+		p.type = AiProvider::GENERIC_OPENAI;
+		p.base_url = "http://localhost:8000/v1/";
 		if(p.GetCompletionEndpoint() != "http://localhost:8000/v1/completions" ||
 		   p.GetChatEndpoint() != "http://localhost:8000/v1/chat/completions") {
 			Cerr() << "FAILED: Local vLLM endpoint mismatch: " << p.GetCompletionEndpoint() << "\n";
@@ -386,14 +387,14 @@ static bool RunTest17()
 		}
 
 		// Local vLLM without /v1
-		p.url = "http://localhost:8000";
+		p.base_url = "http://localhost:8000";
 		if(p.GetCompletionEndpoint() != "http://localhost:8000/v1/completions") {
 			Cerr() << "FAILED: Local vLLM without /v1 mismatch: " << p.GetCompletionEndpoint() << "\n";
 			return false;
 		}
 
 		// User entered full endpoint directly
-		p.url = "http://localhost:8000/v1/completions";
+		p.base_url = "http://localhost:8000/v1/completions";
 		if(p.GetCompletionEndpoint() != "http://localhost:8000/v1/completions" ||
 		   p.GetChatEndpoint() != "http://localhost:8000/v1/chat/completions") {
 			Cerr() << "FAILED: User full endpoint normalization mismatch: " << p.GetCompletionEndpoint() << "\n";
@@ -401,7 +402,7 @@ static bool RunTest17()
 		}
 
 		// Host:port without scheme
-		p.url = "127.0.0.1:11434";
+		p.base_url = "127.0.0.1:11434";
 		if(p.GetCompletionEndpoint() != "http://127.0.0.1:11434/v1/completions") {
 			Cerr() << "FAILED: Scheme-less URL normalization mismatch: " << p.GetCompletionEndpoint() << "\n";
 			return false;
@@ -421,7 +422,7 @@ static bool RunTest17()
 		req.logprobs = 5;
 		req.stream = true;
 
-		String payload = AiServiceProvider::BuildCompletionPayload(req);
+		String payload = AiProvider::BuildCompletionPayload(req);
 		Value v = ParseJSON(payload);
 		if(v.IsError() || !v.Is<ValueMap>()) {
 			Cerr() << "FAILED: Generated completion payload is not valid JSON:\n" << payload << "\n";
@@ -482,7 +483,7 @@ static bool RunTest17()
 			"}";
 
 		CompletionResponse resp;
-		if(!AiServiceProvider::ParseCompletionResponse(mock_resp_json, resp)) {
+		if(!AiProvider::ParseCompletionResponse(mock_resp_json, resp)) {
 			Cerr() << "FAILED: ParseCompletionResponse returned false for valid mock response\n";
 			return false;
 		}
@@ -524,7 +525,7 @@ static bool RunTest17()
 		// Also test convenience method
 		String simple_text, simple_finish;
 		Vector<TokenLogprob> simple_lps;
-		if(!AiServiceProvider::ParseCompletionResponse(mock_resp_json, simple_text, simple_finish, simple_lps) ||
+		if(!AiProvider::ParseCompletionResponse(mock_resp_json, simple_text, simple_finish, simple_lps) ||
 		   simple_text != "Hello world from mock completion" || simple_finish != "stop" || simple_lps.GetCount() != 5) {
 			Cerr() << "FAILED: Convenience ParseCompletionResponse overload mismatch\n";
 			return false;
@@ -542,7 +543,9 @@ static bool RunTest17()
 
 		String delta_text;
 		bool is_done = false;
-		if(!AiServiceProvider::ParseSSEChunk(sse_chunk, delta_text, is_done) ||
+		String sse_buf;
+		ParseSseEvents(sse_buf, sse_chunk, [&](const Value& ev) { AiProvider::AddCompletionDelta(ev, delta_text); }, &is_done);
+		if(
 		   delta_text != "Streamed legacy tokens" || !is_done) {
 			Cerr() << "FAILED: SSE legacy chunk parsing failed (text=" << delta_text << ", done=" << is_done << ")\n";
 			return false;
@@ -559,7 +562,9 @@ static bool RunTest17()
 		String chat_text;
 		bool chat_done = false;
 		Vector<TokenLogprob> chat_lps;
-		if(!AiServiceProvider::ParseSSEChunk(chat_sse, chat_text, chat_done, &chat_lps) ||
+		String chat_buf;
+		ParseSseEvents(chat_buf, chat_sse, [&](const Value& ev) { AiProvider::AddCompletionDelta(ev, chat_text, &chat_lps); }, &chat_done);
+		if(
 		   chat_text != "Chat stream" || !chat_done || chat_lps.GetCount() != 1 ||
 		   chat_lps[0].token != "Chat" || chat_lps[0].top_logprobs.GetCount() != 2) {
 			Cerr() << "FAILED: SSE chat chunk parsing failed (text=" << chat_text << ", done=" << chat_done << ", lps=" << chat_lps.GetCount() << ")\n";

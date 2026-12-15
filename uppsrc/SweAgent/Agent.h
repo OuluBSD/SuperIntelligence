@@ -7,7 +7,7 @@ public:
 	LlmProvider*   provider = nullptr;
 	Array<Tool>    owned_tools;
 	Vector<Tool*>  tools;
-	Vector<Message> history;
+	Vector<ChatMessage> history;
 	int            max_steps = 10;
 	int            step = 0;
 
@@ -18,7 +18,7 @@ public:
 	Event<const String&, const String&>   WhenObservation;
 	Event<const String&>                  WhenFinished;
 	Event<const String&>                  WhenError;
-	Event<const GenerationMeta&>          WhenGeneration;
+	Event<const ChatResult&>          WhenGeneration;
 
 	Agent(int max_steps_ = 10);
 	~Agent() {}
@@ -27,7 +27,7 @@ public:
 	void SetProvider(LlmProvider* prov);
 
 	bool ExecuteTask(const String& instructions);
-	const Vector<Message>& GetMessages() const { return history; }
+	const Vector<ChatMessage>& GetMessages() const { return history; }
 	void ClearMessages() { history.Clear(); }
 
 private:

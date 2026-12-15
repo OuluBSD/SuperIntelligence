@@ -3,8 +3,11 @@
 
 #include <Core/Core.h>
 #include <Core/SSL/SSL.h>
+#include <atomic>
 
 NAMESPACE_UPP
+
+#include "Messages.h"
 
 struct TokenCandidate : Moveable<TokenCandidate> {
 	String token;
@@ -156,17 +159,11 @@ struct CompletionRequest : Moveable<CompletionRequest> {
 	}
 };
 
-struct SSEEvent : Moveable<SSEEvent> {
-	String event;
-	String data;
-	bool is_done = false;
 
-	void Jsonize(JsonIO& io) {
-		io("event", event)("data", data)("is_done", is_done);
-	}
-};
 
-struct AiServiceProvider {
+// An AI service: its endpoint, key and models. One list of these is the user's providers (AiManager() in the
+// Playground, the settings in PersonalIntelligence). Chat requests go through ChatCompletion() (Chat.h).
+struct AiProvider : Moveable<AiProvider> {
 	enum Type : int {
 		OPENAI = 0,
 		OPENAI_COMPLETION,
@@ -178,10 +175,15 @@ struct AiServiceProvider {
 		TYPE_COUNT
 	};
 
+	String id;                         // stable key (settings refer to providers by id)
 	Type   type = OPENAI;
 	String name;
-	String url;
-	String token;
+	String base_url;                   // e.g. https://openrouter.ai/api/v1 or http://host:8080; see NormalizeBaseUrl
+	String api_key;                    // a key, or a reference expanded by ExpandValueRefs: ${secret:NAME},
+	                                   // ${ENV_VAR}, ${file:~/key.txt}. Empty for local servers.
+	String model;                      // default model; empty = the first of models_file
+	String vision_model;               // model for images (OCR); empty = model
+	String models_file;                // fallback candidates, comma or newline separated ("~/" allowed)
 	String proxy;
 	int    priority = 0;
 	int    timeout_secs = 60;
@@ -195,9 +197,11 @@ struct AiServiceProvider {
 	// Endpoint URL normalization
 	static String NormalizeBaseUrl(const String& base_url, int t = OPENAI);
 	static String NormalizeEndpoint(const String& base_url, const String& endpoint_suffix = "/v1/completions", int t = OPENAI);
-	String GetBaseUrl() const { return NormalizeBaseUrl(url, type); }
-	String GetCompletionEndpoint() const { return NormalizeEndpoint(url, "/v1/completions", type); }
-	String GetChatEndpoint() const { return NormalizeEndpoint(url, "/v1/chat/completions", type); }
+	String GetBaseUrl() const { return NormalizeBaseUrl(base_url, type); }
+	String GetCompletionEndpoint() const { return NormalizeEndpoint(base_url, "/v1/completions", type); }
+	String GetChatEndpoint() const { return NormalizeEndpoint(base_url, "/v1/chat/completions", type); }
+	String GetEndpoint(const String& suffix) const { return NormalizeEndpoint(base_url, suffix, type); }
+	bool   IsOpenRouter() const { return ToLower(base_url).Find("openrouter.ai") >= 0; }
 
 	// Legacy /v1/completions JSON builder
 	static String BuildCompletionPayload(const CompletionRequest& req);
@@ -220,48 +224,42 @@ struct AiServiceProvider {
 	// Logprob parser helper (supports both legacy parallel arrays & structured arrays)
 	static void ParseTokenLogprobs(const Value& lp_val, Vector<TokenLogprob>& out);
 
-	// SSE Stream parser helpers
-	static bool ParseSSEChunk(const String& chunk, Vector<SSEEvent>& events);
-	static bool ParseSSEChunk(const String& chunk,
-	                          String& delta_text,
-	                          bool& is_done,
-	                          Vector<TokenLogprob>* delta_logprobs = nullptr);
+	// Legacy /v1/completions streaming: the text and logprobs of one server-sent event (see ParseSseEvents).
+	// done is set by the "[DONE]" marker, which ParseSseEvents reports through its done flag.
+	static void AddCompletionDelta(const Value& event, String& delta_text, Vector<TokenLogprob>* delta_logprobs = nullptr);
 
-	// Direct execution (headless)
+	// Direct execution (headless); api_key references are expanded (no ${secret:} store here).
 	bool ExecuteCompletion(const CompletionRequest& req, CompletionResponse& resp, String* error_msg = nullptr) const;
 
 	void Jsonize(JsonIO& io) {
-		io
-			("type", (int&)type)
-			("name", name)
-			("url", url)
-			("token", token)
-			("proxy", proxy)
-			("priority", priority)
-			("timeout_secs", timeout_secs);
-	}
-
-	void Serialize(Stream& s) {
-		s % (int&)type % name % url % token % proxy % priority % timeout_secs;
+		io("id", id)("type", (int&)type)("name", name)("base_url", base_url)("api_key", api_key)("model", model)
+		  ("vision_model", vision_model)("models_file", models_file)("proxy", proxy)("priority", priority)
+		  ("timeout_secs", timeout_secs);
+		if(io.IsLoading()) {               // the Playground's older keys
+			if(base_url.IsEmpty() && !IsNull(io.Get("url")))
+				base_url = AsString(io.Get("url"));
+			if(api_key.IsEmpty() && !IsNull(io.Get("token")))
+				api_key = AsString(io.Get("token"));
+		}
 	}
 };
 
-class AiServiceProviderManager {
-	Array<AiServiceProvider> providers;
+class AiProviderManager {
+	Array<AiProvider> providers;
 	String config_path;
 
 public:
-	typedef AiServiceProviderManager CLASSNAME;
-	AiServiceProviderManager();
+	typedef AiProviderManager CLASSNAME;
+	AiProviderManager();
 
-	AiServiceProvider& Add();
+	AiProvider& Add();
 	void Remove(int i);
-	AiServiceProvider& operator[](int i) { return providers[i]; }
-	const AiServiceProvider& operator[](int i) const { return providers[i]; }
+	AiProvider& operator[](int i) { return providers[i]; }
+	const AiProvider& operator[](int i) const { return providers[i]; }
 	int GetCount() const { return providers.GetCount(); }
 
-	AiServiceProvider* FindByType(int type);
-	AiServiceProvider* GetDefaultProvider();
+	AiProvider* FindByType(int type);
+	AiProvider* GetDefaultProvider();
 
 	void SetConfigPath(const String& path) { config_path = path; }
 	bool Load();
@@ -272,8 +270,10 @@ public:
 	}
 };
 
-AiServiceProviderManager& AiManager();
+AiProviderManager& AiManager();
 
 END_UPP_NAMESPACE
+
+#include "Chat.h"
 
 #endif

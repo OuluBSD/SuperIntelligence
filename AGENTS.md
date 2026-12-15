@@ -26,12 +26,14 @@
 |---|---|---|---|
 | `SweAgent` | `uppsrc/SweAgent` | Library (Headless) | Core autonomous coding agent framework |
 | `MCP` | `uppsrc/MCP` | Library (Headless) | Model Context Protocol and JSON-RPC 2.0 server core |
-| `SuperIntelligence/Provider` | `uppsrc/SuperIntelligence/Provider` | Library (Headless) | Account/provider manager (`AiManager()`) |
+| `SuperIntelligence/Provider` | `uppsrc/SuperIntelligence/Provider` | Library (Headless) | Chat client: messages, `AiProvider`/`AiManager()`, `ChatCompletion()`, SSE, models |
+| `SuperIntelligence/Conversation` | `uppsrc/SuperIntelligence/Conversation` | Library (Headless) | Branching chat transcripts and their folder store |
 | `SuperIntelligence/Ctrl` | `uppsrc/SuperIntelligence/Ctrl` | Library (GUI) | Completion, Chat, and Provider setup views |
 | `examples/SweAgentDemo` | `examples/SweAgentDemo` | Console App | SWE-agent test suite and runner |
 | `examples/Playground` | `examples/Playground` | GUI App | Standalone AI Playground workbench |
 | `AgentSessionManager` | `uppsrc/AgentSessionManager` | Console App | AI agent CLI session inspector and converter (Claude, Kilo, Antigravity) |
 | `Analysis/CorpusScore` | `uppsrc/Analysis/CorpusScore` | Console App / Lib | Headless personal-corpus scoring CLI (unigram, bigram, chargram, cooccurrence) |
+| `tests/ChatCheck` | `tests/ChatCheck` | Test Suite | Chat client and conversation checks (`--openrouter` for a live run) |
 | `tests/CorpusScoreCheck` | `tests/CorpusScoreCheck` | Test Suite | Automated model, tokenization, table generation, and scoring unit tests |
 
 ---
@@ -42,6 +44,10 @@
 # SweAgent tests
 uppbuilder examples/SweAgentDemo -m CLANG
 ./bin/SweAgentDemo test 15
+
+# Chat client and conversation checks
+uppbuilder tests/ChatCheck -m CLANG
+./bin/ChatCheck
 
 # MCP unit tests
 uppbuilder tests/McpCheck -m CLANG

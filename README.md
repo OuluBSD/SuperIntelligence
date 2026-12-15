@@ -12,7 +12,8 @@ Professional LLM runtime, SweAgent, prompting chains, and agent architectures fo
 
 - **`uppsrc/SweAgent`**: Headless SWE-agent framework supporting OpenRouter, Anthropic, OpenAI, DeepSeek, and custom LLM endpoints with in-process C++ event callbacks (`WhenReasoning`, `WhenAction`, `WhenObservation`, `WhenFinished`). Strictly headless (zero GUI dependencies) for direct inclusion in headless pipelines and IDEs.
 - **`uppsrc/MCP`**: Headless Model Context Protocol (MCP) and JSON-RPC 2.0 server core (`McpServerCore`, `Protocol`, `Log`) supporting discovery, tool invocations, and circular in-memory logging. Zero GUI dependencies.
-- **`uppsrc/SuperIntelligence/Provider`**: Headless AI service provider configuration and manager (`AiServiceProviderManager`, `AiManager()`) with JSON persistence.
+- **`uppsrc/SuperIntelligence/Provider`**: Headless chat client shared by SweAgent, the Playground and PersonalIntelligence: `ChatMessage`, `AiProvider` / `AiManager()`, `ChatCompletion()` (streaming, tool calls, reasoning, model fallbacks), SSE and model lists.
+- **`uppsrc/SuperIntelligence/Conversation`**: Headless branching chat transcripts and their folder store.
 - **`uppsrc/SuperIntelligence/Ctrl`**: AI Playground workbench controls (`CompletionCtrl`, `ChatAiCtrl`, `AiSetupDlg`, `PlaygroundWindow`) inheriting the `VfsTreeAppWindow` template from `OuluBSD/VFS`.
 - **`examples/Playground`**: Standalone AI Playground application featuring tree-driven multi-session text completion and chat workbench.
 - **`tests/McpCheck`**: Automated unit test suite verifying MCP protocol parsing, log buffering, and live TCP loopback server lifecycle.
@@ -36,6 +37,9 @@ uppbuilder examples/Playground --bazaarcore ../BazaarCore --vfs ../VFS -v
 # Run headless SweAgent tests
 ./bin/SweAgentDemo test 15
 ./bin/SweAgentDemo test 16
+
+# Run chat client checks
+./bin/ChatCheck
 
 # Run MCP test suite
 ./bin/McpCheck

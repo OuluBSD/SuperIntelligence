@@ -2,7 +2,7 @@
 
 NAMESPACE_UPP
 
-String AiServiceProvider::GetTypeString(int t) {
+String AiProvider::GetTypeString(int t) {
 	switch (t) {
 	case OPENAI:            return "OpenAI (Default)";
 	case OPENAI_COMPLETION: return "OpenAI Completion API";
@@ -15,7 +15,7 @@ String AiServiceProvider::GetTypeString(int t) {
 	}
 }
 
-String AiServiceProvider::GetDefaultUrl(int t) {
+String AiProvider::GetDefaultUrl(int t) {
 	switch (t) {
 	case OPENAI:
 	case OPENAI_COMPLETION:
@@ -28,7 +28,7 @@ String AiServiceProvider::GetDefaultUrl(int t) {
 	}
 }
 
-String AiServiceProvider::NormalizeBaseUrl(const String& base_url, int t) {
+String AiProvider::NormalizeBaseUrl(const String& base_url, int t) {
 	String u = TrimBoth(base_url);
 	if (u.IsEmpty())
 		return GetDefaultUrl(t);
@@ -51,7 +51,7 @@ String AiServiceProvider::NormalizeBaseUrl(const String& base_url, int t) {
 	return u;
 }
 
-String AiServiceProvider::NormalizeEndpoint(const String& base_url, const String& endpoint_suffix, int t) {
+String AiProvider::NormalizeEndpoint(const String& base_url, const String& endpoint_suffix, int t) {
 	String base = NormalizeBaseUrl(base_url, t);
 	String suffix = TrimBoth(endpoint_suffix);
 	if (!suffix.StartsWith("/"))
@@ -67,7 +67,7 @@ String AiServiceProvider::NormalizeEndpoint(const String& base_url, const String
 	return base + suffix;
 }
 
-String AiServiceProvider::BuildCompletionPayload(const CompletionRequest& req) {
+String AiProvider::BuildCompletionPayload(const CompletionRequest& req) {
 	ValueMap root;
 	root.Add("prompt", req.prompt);
 	if (!req.model.IsEmpty())
@@ -92,7 +92,7 @@ String AiServiceProvider::BuildCompletionPayload(const CompletionRequest& req) {
 	return AsJSON(Value(root));
 }
 
-String AiServiceProvider::BuildCompletionPayload(const String& prompt,
+String AiProvider::BuildCompletionPayload(const String& prompt,
                                                  const String& model,
                                                  int max_tokens,
                                                  double temperature,
@@ -112,7 +112,7 @@ String AiServiceProvider::BuildCompletionPayload(const String& prompt,
 	return BuildCompletionPayload(req);
 }
 
-void AiServiceProvider::ParseTokenLogprobs(const Value& lp_val, Vector<TokenLogprob>& out) {
+void AiProvider::ParseTokenLogprobs(const Value& lp_val, Vector<TokenLogprob>& out) {
 	if (lp_val.Is<ValueMap>()) {
 		ValueMap lp_map = lp_val;
 		// Legacy /v1/completions format: tokens, token_logprobs, top_logprobs
@@ -193,7 +193,7 @@ void AiServiceProvider::ParseTokenLogprobs(const Value& lp_val, Vector<TokenLogp
 	}
 }
 
-bool AiServiceProvider::ParseCompletionResponse(const String& json_str, CompletionResponse& resp) {
+bool AiProvider::ParseCompletionResponse(const String& json_str, CompletionResponse& resp) {
 	Value val = ParseJSON(json_str);
 	if (val.IsError() || !val.Is<ValueMap>())
 		return false;
@@ -238,7 +238,7 @@ bool AiServiceProvider::ParseCompletionResponse(const String& json_str, Completi
 	return !resp.choices.IsEmpty();
 }
 
-bool AiServiceProvider::ParseCompletionResponse(const String& json_str,
+bool AiProvider::ParseCompletionResponse(const String& json_str,
                                                 String& text,
                                                 String& finish_reason,
                                                 Vector<TokenLogprob>& logprobs) {
@@ -256,93 +256,28 @@ bool AiServiceProvider::ParseCompletionResponse(const String& json_str,
 	return true;
 }
 
-bool AiServiceProvider::ParseSSEChunk(const String& chunk, Vector<SSEEvent>& events) {
-	if (chunk.IsEmpty())
-		return false;
-
-	String current_event = "message";
-	int pos = 0;
-	bool found = false;
-
-	while (pos < chunk.GetCount()) {
-		int next = chunk.Find('\n', pos);
-		String line;
-		if (next >= 0) {
-			line = chunk.Mid(pos, next - pos);
-			pos = next + 1;
-		}
-		else {
-			line = chunk.Mid(pos);
-			pos = chunk.GetCount();
-		}
-		if (line.EndsWith("\r"))
-			line.Remove(line.GetCount() - 1, 1);
-
-		line = TrimBoth(line);
-		if (line.IsEmpty())
-			continue;
-
-		if (line.StartsWith("event:")) {
-			current_event = TrimBoth(line.Mid(6));
-		}
-		else if (line.StartsWith("data:")) {
-			String data = TrimBoth(line.Mid(5));
-			SSEEvent& ev = events.Add();
-			ev.event = current_event;
-			ev.data = data;
-			ev.is_done = (data == "[DONE]");
-			found = true;
-		}
+void AiProvider::AddCompletionDelta(const Value& v, String& delta_text, Vector<TokenLogprob>* delta_logprobs) {
+	if (!v.Is<ValueMap>())
+		return;
+	Value choices = v["choices"];
+	if (!choices.Is<ValueArray>() || choices.GetCount() == 0)
+		return;
+	Value ch0 = choices[0];
+	if (!ch0.Is<ValueMap>())
+		return;
+	ValueMap cm0 = ch0;
+	if (cm0["text"].Is<String>())
+		delta_text.Cat(cm0["text"].ToString());
+	else if (cm0["delta"].Is<ValueMap>()) {
+		ValueMap dm = cm0["delta"];
+		if (dm["content"].Is<String>())
+			delta_text.Cat(dm["content"].ToString());
 	}
-	return found;
+	if (delta_logprobs && !cm0["logprobs"].IsNull())
+		ParseTokenLogprobs(cm0["logprobs"], *delta_logprobs);
 }
 
-bool AiServiceProvider::ParseSSEChunk(const String& chunk,
-                                      String& delta_text,
-                                      bool& is_done,
-                                      Vector<TokenLogprob>* delta_logprobs) {
-	Vector<SSEEvent> events;
-	if (!ParseSSEChunk(chunk, events))
-		return false;
-
-	for (int i = 0; i < events.GetCount(); i++) {
-		const SSEEvent& ev = events[i];
-		if (ev.is_done) {
-			is_done = true;
-			continue;
-		}
-
-		Value v = ParseJSON(ev.data);
-		if (v.IsError() || !v.Is<ValueMap>())
-			continue;
-
-		ValueMap vm = v;
-		Value choices = vm["choices"];
-		if (!choices.Is<ValueArray>() || choices.GetCount() == 0)
-			continue;
-
-		Value ch0 = choices[0];
-		if (!ch0.Is<ValueMap>())
-			continue;
-
-		ValueMap cm0 = ch0;
-		if (cm0["text"].Is<String>()) {
-			delta_text.Cat(cm0["text"].ToString());
-		}
-		else if (cm0["delta"].Is<ValueMap>()) {
-			ValueMap dm = cm0["delta"];
-			if (dm["content"].Is<String>())
-				delta_text.Cat(dm["content"].ToString());
-		}
-
-		if (delta_logprobs && !cm0["logprobs"].IsNull()) {
-			ParseTokenLogprobs(cm0["logprobs"], *delta_logprobs);
-		}
-	}
-	return true;
-}
-
-bool AiServiceProvider::ExecuteCompletion(const CompletionRequest& req,
+bool AiProvider::ExecuteCompletion(const CompletionRequest& req,
                                           CompletionResponse& resp,
                                           String* error_msg) const {
 	String endpoint = GetCompletionEndpoint();
@@ -351,8 +286,9 @@ bool AiServiceProvider::ExecuteCompletion(const CompletionRequest& req,
 	HttpRequest http(endpoint);
 	http.POST();
 	http.ContentType("application/json");
-	if (!token.IsEmpty())
-		http.Header("Authorization", "Bearer " + token);
+	String key = ExpandValueRefs(api_key);
+	if (!key.IsEmpty())
+		http.Header("Authorization", "Bearer " + key);
 	if (!proxy.IsEmpty())
 		http.Proxy(proxy);
 	http.PostData(body);
@@ -374,28 +310,28 @@ bool AiServiceProvider::ExecuteCompletion(const CompletionRequest& req,
 	return true;
 }
 
-AiServiceProviderManager::AiServiceProviderManager() {
+AiProviderManager::AiProviderManager() {
 	config_path = ConfigFile("ai_providers.json");
 	Load();
 }
 
-AiServiceProvider& AiServiceProviderManager::Add() {
+AiProvider& AiProviderManager::Add() {
 	return providers.Add();
 }
 
-void AiServiceProviderManager::Remove(int i) {
+void AiProviderManager::Remove(int i) {
 	if (i >= 0 && i < providers.GetCount())
 		providers.Remove(i);
 }
 
-AiServiceProvider* AiServiceProviderManager::FindByType(int t) {
+AiProvider* AiProviderManager::FindByType(int t) {
 	for (int i = 0; i < providers.GetCount(); i++)
 		if (providers[i].type == t)
 			return &providers[i];
 	return nullptr;
 }
 
-AiServiceProvider* AiServiceProviderManager::GetDefaultProvider() {
+AiProvider* AiProviderManager::GetDefaultProvider() {
 	if (providers.IsEmpty())
 		return nullptr;
 	int best_idx = 0;
@@ -409,7 +345,7 @@ AiServiceProvider* AiServiceProviderManager::GetDefaultProvider() {
 	return &providers[best_idx];
 }
 
-bool AiServiceProviderManager::Load() {
+bool AiProviderManager::Load() {
 	if (!FileExists(config_path))
 		return false;
 	String json = LoadFile(config_path);
@@ -418,13 +354,13 @@ bool AiServiceProviderManager::Load() {
 	return LoadFromJson(*this, json);
 }
 
-bool AiServiceProviderManager::Save() {
+bool AiProviderManager::Save() {
 	String json = StoreAsJson(*this, true);
 	return SaveFile(config_path, json);
 }
 
-AiServiceProviderManager& AiManager() {
-	static AiServiceProviderManager m;
+AiProviderManager& AiManager() {
+	static AiProviderManager m;
 	return m;
 }
 
