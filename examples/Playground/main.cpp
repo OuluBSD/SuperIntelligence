@@ -10,6 +10,51 @@ extern bool NoMemoryLeaksCheck;
 
 using namespace Upp;
 
+class PlaygroundScriptedProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	std::atomic<int> calls_made{0};
+	GenerationUsage last_usage;
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&,
+	                    ChatMessage& response) override {
+		int call = calls_made.fetch_add(1);
+		if(call >= script.GetCount())
+			return false;
+		response = script[call];
+		last_usage.prompt_tokens = 1;
+		last_usage.completion_tokens = 1;
+		last_usage.total_tokens = 2;
+		return true;
+	}
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override {
+		return false;
+	}
+
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	GenerationUsage GetLastUsage() const override { return last_usage; }
+};
+
+class PlaygroundTestAgentTeamCtrl : public AgentTeamCtrl {
+public:
+	std::shared_ptr<LlmProvider> provider;
+	String approved_workspace;
+
+protected:
+	std::shared_ptr<LlmProvider> ResolveProvider(String& model_name, String& error) override {
+		model_name = "scripted/test";
+		error.Clear();
+		return provider;
+	}
+
+	bool ConfirmWorkspace(const String& workspace) override {
+		approved_workspace = workspace;
+		return true;
+	}
+};
+
 GUI_APP_MAIN {
 	PlaygroundWindow win;
 
@@ -26,11 +71,51 @@ GUI_APP_MAIN {
 		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[2].ext);
 		ASSERT(team != nullptr && team->goal.IsEmpty() && team->state.todos.IsEmpty());
 		{
-			AgentTeamCtrl team_ctrl;
+			Cout() << "  Testing Agent Team VFS start flow with scripted provider...\n";
+			PlaygroundTestAgentTeamCtrl team_ctrl;
 			team_ctrl.ext = team;
 			team_ctrl.Data();
 			ASSERT(!team_ctrl.IsRunning());
+
+			String workspace = AppendFileName(GetTempPath(), "playground_agent_team_test");
+			DeleteFolderDeep(workspace);
+			RealizeDirectory(workspace);
+			team->goal = "Inspect the fixture and summarize it.";
+			team->workspace_dir = workspace;
+			team->max_run_seconds = 30;
+			team->max_steps = 3;
+			team->SyncToNode();
+			team_ctrl.Data();
+
+			auto provider = std::make_shared<PlaygroundScriptedProvider>();
+			ChatMessage plan;
+			plan.role = MessageRole::ASSISTANT;
+			plan.content = "[{\"title\":\"Inspect fixture\",\"task\":\"Read the fixture\",\"role\":\"Reviewer\"},"
+			               "{\"title\":\"Summarize fixture\",\"task\":\"Summarize the fixture\",\"role\":\"Writer\"}]";
+			provider->script.Add(plan);
+			ChatMessage review;
+			review.role = MessageRole::ASSISTANT;
+			review.content = "The fixture is ready for summary.";
+			provider->script.Add(review);
+			ChatMessage summary;
+			summary.role = MessageRole::ASSISTANT;
+			summary.content = "The scripted workflow completed.";
+			provider->script.Add(summary);
+			team_ctrl.provider = provider;
+			team_ctrl.StartRun();
+			int64 end = msecs() + 5000;
+			while(team_ctrl.IsRunning() && msecs() < end) {
+				Ctrl::ProcessEvents();
+				Sleep(5);
+			}
+			Ctrl::ProcessEvents();
+			ASSERT(!team_ctrl.IsRunning());
+			ASSERT(provider->calls_made.load() == 3 && team_ctrl.approved_workspace == NormalizePath(workspace));
+			ASSERT(team->state.status == "Complete" && team->state.todos.GetCount() == 2);
+			ASSERT(team->state.todos[0].status == "completed" && team->state.todos[1].status == "completed");
+			ASSERT(team->state.agents.GetCount() == 3 && team_ctrl.GetDashboardCount() == 3);
 			team_ctrl.ext = nullptr;
+			DeleteFolderDeep(workspace);
 		}
 
 		// Test Completion component
@@ -172,6 +257,7 @@ GUI_APP_MAIN {
 			String temp_file = ConfigFile("test_playground_workspace.json");
 			team->goal = "Persist the agent plan";
 			team->workspace_dir = ".";
+			team->state = AgentTeamState();
 			team->state.status = "Complete";
 			AgentTeamTodo persisted_todo;
 			persisted_todo.id = "task-1";

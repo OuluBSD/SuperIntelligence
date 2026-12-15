@@ -67,7 +67,13 @@ public:
 	~AgentTeamCtrl() override;
 	void Data() override;
 	bool IsRunning() const { return running; }
+	int GetDashboardCount() const { return dashboard.GetCount(); }
 	void Paint(Draw& draw) override;
+	void StartRun();
+
+protected:
+	virtual std::shared_ptr<LlmProvider> ResolveProvider(String& model_name, String& error);
+	virtual bool ConfirmWorkspace(const String& workspace);
 
 private:
 	AgentDashboardCtrl dashboard;
@@ -77,7 +83,6 @@ private:
 	bool running = false;
 
 	void SyncToThread();
-	void StartRun();
 	void StopRun();
 	void UpdateControls();
 	void RefreshTodos();
