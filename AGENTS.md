@@ -14,6 +14,7 @@
 2. **AI Playground Reusable Workbench (`OuluBSD/VFS`)**:
    - Uses `OuluBSD/VFS` as the virtual filesystem and dynamic workbench tree template.
    - `CompletionThread` and `ChatThread` derive from `VfsValueExt`.
+   - `ChatThread` keeps one `Conversation` (stored as its JSON; old `messages` arrays are converted on load); `ChatAiCtrl` shows it in a `ConversationCtrl` (SWE mode appends the agent's steps, Agent trace layout) and `AiSetupDlg` is an `AiProviderEditor` over `AiManager()`.
    - `CompletionCtrl` and `ChatAiCtrl` derive from `VfsValueExtCtrl`.
    - The tree on the left dynamically routes node selection to the appropriate controller via `VfsValueExtFactory`.
    - Workspaces serialize cleanly via JSON round-trip (`VfsTreeApp::SaveTree` / `LoadTree`).

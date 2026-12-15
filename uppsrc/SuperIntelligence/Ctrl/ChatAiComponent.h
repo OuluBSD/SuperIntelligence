@@ -7,59 +7,47 @@
 
 NAMESPACE_UPP
 
+// A Playground chat: its settings and one Conversation (stored in the tree as its JSON). Old trees with a
+// "messages" array (role user/assistant/thought/action/observation/error) are converted when loaded.
 struct ChatThread : VfsValueExt {
 	CLASSTYPE(ChatThread)
 
-	struct Message : Moveable<Message> {
-		String role;
-		String content;
-		Time   timestamp;
-
-		Message() { timestamp = GetSysTime(); }
-		Message(const String& r, const String& c) : role(r), content(c) { timestamp = GetSysTime(); }
-
-		void Jsonize(JsonIO& io) {
-			io("role", role)("content", content);
-		}
-
-		template <class VisType>
-		void Visit(VisType& v) {
-			v
-				("role", role)
-				("content", content);
-		}
-	};
-
-	String          model_name = "gpt-4o";
-	String          system_instruction = "You are an intelligent AI assistant.";
-	double          temperature = 0.7;
-	bool            swe_mode = true;
-	String          workspace_dir = ".";
-	int             max_steps = 10;
-	Vector<Message> messages;
+	double       temperature = 0.7;
+	bool         swe_mode = true;
+	String       workspace_dir = ".";
+	int          max_steps = 10;
+	Conversation conversation;       // system = the system instruction, model = the model ("" = provider's)
 
 	ChatThread(VfsValue& n);
 	virtual ~ChatThread();
 
 	void Visit(Vis& v) override;
+
+	static Conversation FromLegacy(const Value& messages);
 };
 
+// Config panel + ConversationCtrl (no store tree). SWE mode runs the agent and appends its steps (reasoning,
+// tool calls, tool results) to the conversation, shown in the Agent trace layout; otherwise the reply is
+// streamed from the conversation's provider.
 class ChatAiCtrl : public WithChatAiLayout<VfsValueExtCtrl> {
 public:
 	typedef ChatAiCtrl CLASSNAME;
 
-	bool force_mock = false;
+	bool force_mock = false;         // SWE mode: the scripted provider instead of a real one
+	ConversationCtrl chat;
 
 	ChatAiCtrl();
 	virtual ~ChatAiCtrl();
 
 	void Data() override;
-	void SendMessage();
+	void SendMessage(const String& text);
 	void ClearMessages();
 	void SyncToThread();
+	void ExecuteSweTask(int user_id);
+	bool IsBusy() const              { return chat.IsBusy(); }
 
-	void ExecuteSweTask(const String& task);
-	void AddMessage(const String& role, const String& content);
+private:
+	void FromChat();                 // chat's conversation -> thread
 };
 
 END_UPP_NAMESPACE

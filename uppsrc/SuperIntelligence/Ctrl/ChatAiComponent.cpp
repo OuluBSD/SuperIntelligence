@@ -50,83 +50,125 @@ public:
 };
 
 ChatThread::ChatThread(VfsValue& n) : VfsValueExt(n) {
+	conversation.system = "You are an intelligent AI assistant.";
 }
 
 ChatThread::~ChatThread() {
 }
 
+Conversation ChatThread::FromLegacy(const Value& messages) {
+	Conversation c;
+	for (int i = 0; i < messages.GetCount(); i++) {
+		String role = messages[i]["role"];
+		String text = messages[i]["content"];
+		int last = c.GetLast();
+		if (role == "user" || role == "assistant")
+			c.Add(last, role, text);
+		else if (role == "thought")
+			c.Add(last, "assistant", String()).reasoning = text;
+		else if (role == "action")
+			c.Add(last, "assistant", String()).tool_log = text;
+		else if (role == "observation")
+			c.Add(last, "tool", text);
+		else if (role == "error")
+			c.Add(last, "assistant", String()).error = text;
+		else
+			c.Add(last, "assistant", text);
+	}
+	return c;
+}
+
 void ChatThread::Visit(Vis& v) {
+	String conv_json;
+	if (v.IsStoring())
+		conv_json = StoreAsJson(conversation);
 	v
-		("model_name", model_name)
-		("system_instruction", system_instruction)
 		("temperature", temperature)
 		("swe_mode", swe_mode)
 		("workspace_dir", workspace_dir)
 		("max_steps", max_steps)
-		("messages", messages, 0);
+		("conversation", conv_json);
+	if (v.IsLoading()) {
+		conversation = Conversation();
+		if (conv_json.GetCount())
+			LoadFromJson(conversation, conv_json);
+		else if (v.mode == Vis::MODE_JSON) {           // an old tree: settings and messages of its own
+			const Value& old = v.json->Get();
+			conversation = FromLegacy(old["messages"]);
+			conversation.system = old["system_instruction"];
+			conversation.model = old["model_name"];
+		}
+	}
 }
 
 ChatAiCtrl::ChatAiCtrl() {
 	CtrlLayout(*this);
-
-	model_name.Add("gpt-4o", "OpenAI: GPT-4o");
-	model_name.Add("gpt-4-turbo", "OpenAI: GPT-4 Turbo");
-	model_name.Add("claude-3-5-sonnet", "Anthropic: Claude 3.5 Sonnet");
-	model_name.Add("gemini-1.5-pro", "Google: Gemini 1.5 Pro");
-	model_name.Add("llama3", "Ollama: LLaMA 3");
+	Add(chat.HSizePosZ(256, 4).VSizePosZ(4, 4));
 
 	temperature.MinMax(0.0, 2.0);
 	temperature.SetInc(0.05);
-
 	max_steps.MinMax(1, 100);
 	max_steps.SetData(10);
 	swe_mode.SetData(1);
 	workspace_dir.SetData(String("."));
 
-	messages.AddColumn("Role");
-	messages.AddColumn("Message");
-	messages.ColumnWidths("70 300");
-
-	model_name.WhenAction = THISBACK(SyncToThread);
 	system_instruction.WhenAction = THISBACK(SyncToThread);
 	temperature.WhenAction = THISBACK(SyncToThread);
-	swe_mode.WhenAction = THISBACK(SyncToThread);
+	swe_mode.WhenAction = [=] { SyncToThread(); chat.SetLayout(swe_mode ? CHAT_TRACE : CHAT_BUBBLES); };
 	workspace_dir.WhenAction = THISBACK(SyncToThread);
 	max_steps.WhenAction = THISBACK(SyncToThread);
-
-	send.WhenAction = THISBACK(SendMessage);
 	clear_chat.WhenAction = THISBACK(ClearMessages);
+
+	chat.SetStore(String());
+	chat.WhenProviders = [](Vector<AiProvider>& v, String& def) {
+		auto& mgr = AiManager();
+		for (int i = 0; i < mgr.GetCount(); i++) {
+			AiProvider& p = v.Add(mgr[i]);
+			if (p.id.IsEmpty())
+				p.id = Nvl(p.name, Format("p%d", i + 1));
+		}
+		if (AiProvider *d = mgr.GetDefaultProvider())
+			def = Nvl(d->id, d->name);
+	};
+	chat.WhenOptions = [=](ChatOptions& o) {
+		if (ext)
+			o.temperature = GetExt<ChatThread>().temperature;
+	};
+	chat.WhenGenerate = [=](int user_id) {
+		if (ext && GetExt<ChatThread>().swe_mode)
+			ExecuteSweTask(user_id);
+		else
+			chat.Generate(user_id);
+	};
+	chat.WhenChange = THISBACK(FromChat);
+	chat.SetLayout(CHAT_TRACE);
+	chat.FillProviders();
 }
 
 ChatAiCtrl::~ChatAiCtrl() {
+	chat.Shutdown();
 }
 
 void ChatAiCtrl::Data() {
 	if (!ext) return;
 	ChatThread& th = GetExt<ChatThread>();
 
-	model_name.SetData(th.model_name);
-	system_instruction.SetData(th.system_instruction);
+	system_instruction.SetData(th.conversation.system);
 	temperature.SetData(th.temperature);
 	swe_mode.SetData(th.swe_mode);
 	workspace_dir.SetData(th.workspace_dir);
 	max_steps.SetData(th.max_steps);
-
-	messages.Clear();
-	for (int i = 0; i < th.messages.GetCount(); i++) {
-		const auto& m = th.messages[i];
-		messages.Add(m.role, m.content);
-	}
-	if (messages.GetCount() > 0)
-		messages.SetCursor(messages.GetCount() - 1);
+	chat.FillProviders();
+	chat.SetLayout(th.swe_mode ? CHAT_TRACE : CHAT_BUBBLES);
+	chat.SetConversation(th.conversation);
 }
 
 void ChatAiCtrl::SyncToThread() {
 	if (!ext) return;
 	ChatThread& th = GetExt<ChatThread>();
 
-	th.model_name = model_name.GetData();
-	th.system_instruction = system_instruction.GetData();
+	th.conversation.system = system_instruction.GetData();
+	chat.GetConversation().system = th.conversation.system;
 	th.temperature = temperature.GetData();
 	th.swe_mode = swe_mode.GetData();
 	th.workspace_dir = workspace_dir.GetData();
@@ -135,123 +177,116 @@ void ChatAiCtrl::SyncToThread() {
 	WhenEditorChange();
 }
 
-void ChatAiCtrl::AddMessage(const String& role, const String& content) {
-	if (ext) {
-		ChatThread& th = GetExt<ChatThread>();
-		th.messages.Add(ChatThread::Message(role, content));
-	}
-	messages.Add(role, content);
-	if (messages.GetCount() > 0)
-		messages.SetCursor(messages.GetCount() - 1);
+void ChatAiCtrl::FromChat() {
+	if (!ext) return;
+	GetExt<ChatThread>().conversation = clone(chat.GetConversation());
 	WhenEditorChange();
 }
 
-void ChatAiCtrl::SendMessage() {
+void ChatAiCtrl::SendMessage(const String& text) {
 	SyncToThread();
-	if (!ext) return;
-	ChatThread& th = GetExt<ChatThread>();
-
-	String user_text = TrimBoth((String)input.GetData());
-	if (user_text.IsEmpty()) return;
-
-	input.SetData("");
-	AddMessage("user", user_text);
-
-	if (th.swe_mode) {
-		ExecuteSweTask(user_text);
-	}
-	else {
-		// Regular direct chat completion (or mock reply)
-		String ai_reply;
-		AiProvider* def_p = AiManager().GetDefaultProvider();
-		if (def_p && !def_p->api_key.IsEmpty()) {
-			CompletionRequest req;
-			req.prompt = th.system_instruction + "\nUser: " + user_text + "\nAssistant:";
-			req.model = th.model_name;
-			req.temperature = th.temperature;
-			CompletionResponse resp;
-			if (def_p->ExecuteCompletion(req, resp) && !resp.choices.IsEmpty()) {
-				ai_reply = TrimBoth(resp.choices[0].text);
-			}
-		}
-		if (ai_reply.IsEmpty()) {
-			ai_reply = "Assistant reply to: " + user_text;
-		}
-		AddMessage("assistant", ai_reply);
-	}
+	chat.InsertInput(text);
+	chat.Send();
 }
 
-void ChatAiCtrl::ExecuteSweTask(const String& task) {
-	if (!ext) return;
+void ChatAiCtrl::ExecuteSweTask(int user_id) {
+	if (!ext || chat.GetConversation().Find(user_id) < 0) return;
 	ChatThread& th = GetExt<ChatThread>();
+	String task = chat.GetConversation().Get(user_id).content;
+	String workspace = th.workspace_dir.IsEmpty() ? String(".") : th.workspace_dir;
+	String system = th.conversation.system;
+	String model = chat.GetConversation().model;
+	int steps = th.max_steps;
+	bool mock = force_mock;
 
-	if (th.messages.IsEmpty() || th.messages.Top().content != task) {
-		AddMessage("user", task);
-	}
-
-	Agent agent(th.max_steps);
-	agent.config.workspace_dir = th.workspace_dir.IsEmpty() ? "." : th.workspace_dir;
-	agent.config.model_name = th.model_name;
-	agent.config.system_prompt = th.system_instruction;
-
-	agent.AddTool(new ShellTool);
-	agent.AddTool(new FileReadTool);
-	agent.AddTool(new FileWriteTool);
-	agent.AddTool(new FileEditTool);
-	agent.AddTool(new ListDirTool);
-
-	agent.WhenThought = [this](const String& thought) {
-		AddMessage("thought", thought);
-	};
-	agent.WhenAction = [this](const String& name, const ValueMap& args) {
-		AddMessage("action", name + "(" + AsString(args) + ")");
-	};
-	agent.WhenObservation = [this](const String& name, const String& obs) {
-		AddMessage("observation", obs.Left(500));
-	};
-	agent.WhenFinished = [this](const String& res) {
-		AddMessage("assistant", res);
-	};
-	agent.WhenError = [this](const String& err) {
-		AddMessage("error", err);
-	};
-
-	bool has_key = false;
-	OpenAiCompatibleProvider real_provider;
-
-	if (!force_mock) {
+	// A real provider when one has a key (the default provider, else $OPENROUTER_API_KEY), else the script.
+	String key, endpoint;
+	if (!mock) {
 		AiProvider* def_p = AiManager().GetDefaultProvider();
-		if (def_p && !def_p->api_key.IsEmpty()) {
-			real_provider.api_key = def_p->api_key;
-			if (!def_p->base_url.IsEmpty())
-				real_provider.endpoint = def_p->GetChatEndpoint();
-			has_key = true;
+		if (def_p && def_p->api_key.GetCount()) {
+			key = ExpandValueRefs(def_p->api_key, SecretLookup());
+			if (def_p->base_url.GetCount())
+				endpoint = def_p->GetChatEndpoint();
+			if (model.IsEmpty())
+				model = def_p->model;
 		}
-		else {
-			String env_key = GetEnv("OPENROUTER_API_KEY");
-			if (!env_key.IsEmpty()) {
-				real_provider.api_key = env_key;
-				has_key = true;
-			}
-		}
+		else
+			key = GetEnv("OPENROUTER_API_KEY");
 	}
+	if (key.IsEmpty())
+		mock = true;
 
-	if (has_key) {
-		agent.SetProvider(&real_provider);
-		agent.ExecuteTask(task);
-	}
-	else {
+	int gen = chat.BeginWork(mock ? "Agent running (scripted provider: no API key)..." : "Agent running...");
+	auto steps_out = std::make_shared<Conversation>();
+	auto ok = std::make_shared<bool>(false);
+	auto alive = chat.GetAlive();
+	chat.Jobs().Run([=](std::atomic<bool>& cancel) {
+		Agent agent(steps);
+		agent.config.workspace_dir = workspace;
+		agent.config.model_name = model;
+		agent.config.system_prompt = system;
+		agent.AddTool(new ShellTool);
+		agent.AddTool(new FileReadTool);
+		agent.AddTool(new FileWriteTool);
+		agent.AddTool(new FileEditTool);
+		agent.AddTool(new ListDirTool);
+		auto status = [&](const String& s) {
+			if (cancel)
+				agent.Cancel();
+			PostCallback([=] { if (*alive && chat.IsCurrent(gen)) chat.SetStatus(s); });
+		};
+		agent.WhenAction = [&](const String& name, const ValueMap&) { status(Format("Step %d: %s", agent.step, name)); };
+		agent.WhenObservation = [&](const String& name, const String&) { status(Format("Step %d: %s done", agent.step, name)); };
 		MockSweProvider mock_prov(task);
-		agent.SetProvider(&mock_prov);
-		agent.ExecuteTask(task);
-	}
+		OpenAiCompatibleProvider real;
+		if (mock)
+			agent.SetProvider(&mock_prov);
+		else {
+			real.api_key = key;
+			if (endpoint.GetCount())
+				real.endpoint = endpoint;
+			agent.SetProvider(&real);
+		}
+		*ok = agent.ExecuteTask(task);
+		if (!*ok && agent.session_error.GetCount())
+			agent.conversation.Add(agent.conversation.GetLast(), "assistant", String()).error = agent.session_error;
+		*steps_out = pick(agent.conversation);
+	}, [=] {
+		if (!chat.EndWork(gen))
+			return;
+		Conversation& c = chat.GetConversation();
+		if (c.Find(user_id) < 0)
+			return;
+		// The agent's transcript is its system prompt, the task, then its steps: append the steps.
+		int parent = user_id;
+		Vector<int> path = steps_out->GetPath();
+		for (int i = 0; i < path.GetCount(); i++) {
+			const ConversationMessage& m = steps_out->Get(path[i]);
+			if (i == 0 && m.role == "user")
+				continue;
+			ConversationMessage& n = c.Add(parent, m.role, String());
+			int id = n.id;
+			n.CopyFrom(m);
+			n.id = id;
+			n.parent = parent;
+			n.selected_child = -1;
+			parent = id;
+		}
+		chat.Save();
+		chat.Rebuild();
+		chat.SetStatus(*ok ? Format("Agent finished in %d messages", path.GetCount() - 1) : String("Agent stopped or failed"));
+	});
 }
 
 void ChatAiCtrl::ClearMessages() {
-	if (!ext) return;
+	if (!ext || chat.IsBusy()) return;
 	ChatThread& th = GetExt<ChatThread>();
-	th.messages.Clear();
-	messages.Clear();
+	Conversation c;
+	c.system = th.conversation.system;
+	c.model = th.conversation.model;
+	c.provider = th.conversation.provider;
+	th.conversation = clone(c);
+	chat.SetConversation(c);
 	WhenEditorChange();
 }
 

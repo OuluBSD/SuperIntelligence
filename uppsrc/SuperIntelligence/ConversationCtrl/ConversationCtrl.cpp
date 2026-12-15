@@ -623,6 +623,8 @@ void ConversationCtrl::Generate(int parent)
 	String conv_path = cur_;
 	ChatOptions o;
 	o.model = model;
+	if(WhenOptions)
+		WhenOptions(o);
 	if(WhenTools)
 		o.tools_json = WhenTools(conv_);
 	auto run_tool = WhenToolCall;

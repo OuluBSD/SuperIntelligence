@@ -1,21 +1,17 @@
 #ifndef _SuperIntelligence_Ctrl_AiSetupCtrl_h_
 #define _SuperIntelligence_Ctrl_AiSetupCtrl_h_
 
-#include <CtrlLib/CtrlLib.h>
-#include <SuperIntelligence/Provider/Provider.h>
-
 NAMESPACE_UPP
 
+// The AiManager() providers in an AiProviderEditor; OK saves them.
 class AiSetupDlg : public WithSetupAiLayout<TopWindow> {
 public:
 	typedef AiSetupDlg CLASSNAME;
 
+	AiProviderEditor editor;
+
 	AiSetupDlg();
-	void SyncProviders();
-	void OnProviderSelect();
-	void AddProvider();
-	void RemoveProvider();
-	void ApplySelected();
+	void Apply();          // editor -> AiManager()
 	void SaveAndClose();
 };
 

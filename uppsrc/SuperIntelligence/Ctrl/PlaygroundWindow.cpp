@@ -63,8 +63,8 @@ void PlaygroundWindow::InitDemoWorkspace() {
 	if (root.sub.GetCount() > 1 && root.sub[1].ext) {
 		ChatThread* th = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
 		if (th) {
-			th->messages.Add(ChatThread::Message("user", "Hello AI!"));
-			th->messages.Add(ChatThread::Message("assistant", "Hello! How can I assist you today?"));
+			int u = th->conversation.Add(-1, "user", "Hello AI!").id;
+			th->conversation.Add(u, "assistant", "Hello! How can I assist you today?");
 		}
 	}
 

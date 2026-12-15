@@ -32,7 +32,7 @@ GUI_APP_MAIN {
 		ASSERT(~root.sub[1].ext != nullptr);
 		ChatThread* chat = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
 		ASSERT(chat != nullptr);
-		ASSERT(chat->messages.GetCount() >= 2);
+		ASSERT(chat->conversation.GetPath().GetCount() >= 2);
 
 		// Test 1: QTF token visualization formatting with probability shading and links
 		{
@@ -169,50 +169,60 @@ GUI_APP_MAIN {
 			DeleteFile(temp_file);
 		}
 
-		// Test 4: ChatThread serialization round-trip with SWE mode and trajectory messages
+		// Test 4: ChatThread serialization round-trip with SWE mode and agent steps; old trees still load
 		{
 			Cout() << "  Testing ChatThread serialization with SWE mode...\n";
 			VfsValue node;
 			ChatThread th(node);
-			th.model_name = "claude-3-5-sonnet";
-			th.system_instruction = "You are an autonomous SWE agent.";
+			th.conversation.system = "You are an autonomous SWE agent.";
+			th.conversation.model = "demo/model";
 			th.temperature = 0.5;
 			th.swe_mode = true;
 			th.workspace_dir = "/tmp/test_workspace";
 			th.max_steps = 15;
-			th.messages.Add(ChatThread::Message("user", "Inspect repository"));
-			th.messages.Add(ChatThread::Message("thought", "Listing files"));
-			th.messages.Add(ChatThread::Message("action", "list_dir({})"));
-			th.messages.Add(ChatThread::Message("observation", "main.cpp"));
-			th.messages.Add(ChatThread::Message("assistant", "Found main.cpp"));
+			Conversation& c = th.conversation;
+			int u = c.Add(-1, "user", "Inspect repository").id;
+			ConversationMessage& a = c.Add(u, "assistant", String());
+			a.reasoning = "Listing files";
+			ToolCall& tc = a.tool_calls.Add();
+			tc.id = "c1"; tc.name = "list_dir"; tc.arguments = "{}";
+			int t = c.AddToolResult(a.id, "c1", "main.cpp").id;
+			c.Add(t, "assistant", "Found main.cpp");
 
 			String json = StoreAsJson(th);
-			ASSERT(!json.IsEmpty());
-			ASSERT(json.Find("swe_mode") >= 0);
-			ASSERT(json.Find("workspace_dir") >= 0);
-			ASSERT(json.Find("max_steps") >= 0);
+			ASSERT(json.Find("swe_mode") >= 0 && json.Find("workspace_dir") >= 0 && json.Find("conversation") >= 0);
 
 			VfsValue loaded_node;
 			ChatThread loaded_th(loaded_node);
 			LoadFromJson(loaded_th, json);
-
-			ASSERT(loaded_th.model_name == "claude-3-5-sonnet");
-			ASSERT(loaded_th.system_instruction == "You are an autonomous SWE agent.");
-			ASSERT(loaded_th.temperature == 0.5);
-			ASSERT(loaded_th.swe_mode == true);
+			const Conversation& l = loaded_th.conversation;
+			ASSERT(l.system == "You are an autonomous SWE agent." && l.model == "demo/model");
+			ASSERT(loaded_th.temperature == 0.5 && loaded_th.swe_mode && loaded_th.max_steps == 15);
 			ASSERT(loaded_th.workspace_dir == "/tmp/test_workspace");
-			ASSERT(loaded_th.max_steps == 15);
-			ASSERT(loaded_th.messages.GetCount() == 5);
-			ASSERT(loaded_th.messages[0].role == "user" && loaded_th.messages[0].content == "Inspect repository");
-			ASSERT(loaded_th.messages[1].role == "thought" && loaded_th.messages[1].content == "Listing files");
-			ASSERT(loaded_th.messages[2].role == "action" && loaded_th.messages[2].content == "list_dir({})");
-			ASSERT(loaded_th.messages[3].role == "observation" && loaded_th.messages[3].content == "main.cpp");
-			ASSERT(loaded_th.messages[4].role == "assistant" && loaded_th.messages[4].content == "Found main.cpp");
+			Vector<int> path = l.GetPath();
+			ASSERT(path.GetCount() == 4);
+			ASSERT(l.Get(path[1]).reasoning == "Listing files" && l.Get(path[1]).tool_calls.GetCount() == 1);
+			ASSERT(l.Get(path[2]).role == "tool" && l.Get(path[2]).tool_call_id == "c1");
+			ASSERT(l.Get(path[3]).content == "Found main.cpp");
+
+			// a tree saved before the conversation: its own messages array
+			String old = "{\"model_name\":\"gpt-4o\",\"system_instruction\":\"Old system\",\"swe_mode\":true,"
+			             "\"messages\":[{\"role\":\"user\",\"content\":\"Inspect\"},{\"role\":\"thought\",\"content\":\"Listing\"},"
+			             "{\"role\":\"action\",\"content\":\"list_dir({})\"},{\"role\":\"observation\",\"content\":\"main.cpp\"},"
+			             "{\"role\":\"assistant\",\"content\":\"Found main.cpp\"}]}";
+			VfsValue old_node;
+			ChatThread old_th(old_node);
+			LoadFromJson(old_th, old);
+			const Conversation& o = old_th.conversation;
+			Vector<int> op = o.GetPath();
+			ASSERT(o.system == "Old system" && o.model == "gpt-4o" && op.GetCount() == 5);
+			ASSERT(o.Get(op[1]).reasoning == "Listing" && o.Get(op[2]).tool_log == "list_dir({})");
+			ASSERT(o.Get(op[3]).role == "tool" && o.Get(op[4]).content == "Found main.cpp");
 		}
 
-		// Test 5: ChatAiCtrl in SWE Agent mode executing a task with event callbacks
+		// Test 5: ChatAiCtrl in SWE Agent mode: the agent's steps go into the conversation
 		{
-			Cout() << "  Testing ChatAiCtrl SWE Agent task execution and event callbacks...\n";
+			Cout() << "  Testing ChatAiCtrl SWE Agent task execution...\n";
 			VfsValue node;
 			ChatThread th(node);
 			th.swe_mode = true;
@@ -224,44 +234,51 @@ GUI_APP_MAIN {
 			ctrl.ext = &th;
 			ctrl.Data();
 
-			// Execute task
-			ctrl.ExecuteSweTask("Inspect repository contents");
-
-			// Verify messages populated in ChatThread
-			ASSERT(th.messages.GetCount() >= 5);
-
-			bool has_user = false;
-			bool has_thought = false;
-			bool has_action = false;
-			bool has_observation = false;
-			bool has_assistant = false;
-
-			for (int i = 0; i < th.messages.GetCount(); i++) {
-				const auto& m = th.messages[i];
-				if (m.role == "user") has_user = true;
-				if (m.role == "thought") has_thought = true;
-				if (m.role == "action") has_action = true;
-				if (m.role == "observation") has_observation = true;
-				if (m.role == "assistant") has_assistant = true;
+			auto run = [&](const String& text) {
+				ctrl.SendMessage(text);
+				int64 end = msecs() + 20000;
+				while (ctrl.IsBusy() && msecs() < end) {
+					Ctrl::ProcessEvents();
+					Sleep(5);
+				}
+				ASSERT(!ctrl.IsBusy());
+			};
+			run("Inspect repository contents");
+			Vector<int> path = th.conversation.GetPath();
+			bool user = false, reasoning = false, call = false, tool = false, answer = false;
+			for (int id : path) {
+				const ConversationMessage& m = th.conversation.Get(id);
+				user |= m.role == "user" && m.content == "Inspect repository contents";
+				reasoning |= m.reasoning.GetCount() > 0;
+				call |= m.tool_calls.GetCount() > 0 && m.tool_calls[0].name == "list_dir";
+				tool |= m.role == "tool" && m.tool_call_id == "call_mock_1";
+				answer |= m.role == "assistant" && m.content.Find("SWE task completed") >= 0;
 			}
+			ASSERT(path.GetCount() >= 4 && user && reasoning && call && tool && answer);
+			ASSERT(th.conversation.Get(path[0]).role == "user");     // no second copy of the task
+			ASSERT(ctrl.chat.GetView().GetCount() == path.GetCount());
 
-			ASSERT(has_user);
-			ASSERT(has_thought);
-			ASSERT(has_action);
-			ASSERT(has_observation);
-			ASSERT(has_assistant);
+			int count_before = path.GetCount();
+			run("Check git status");
+			ASSERT(th.conversation.GetPath().GetCount() > count_before);
+			ASSERT(ctrl.chat.GetView().GetCount() == th.conversation.GetPath().GetCount());
 
-			// Verify UI ArrayCtrl rows match ChatThread messages
-			ASSERT(ctrl.messages.GetCount() == th.messages.GetCount());
-
-			// Also test SendMessage() with SWE mode enabled
-			int count_before = th.messages.GetCount();
-			ctrl.input.SetData("Check git status");
-			ctrl.SendMessage();
-			ASSERT(th.messages.GetCount() > count_before);
-			ASSERT(ctrl.messages.GetCount() == th.messages.GetCount());
-
+			ctrl.ClearMessages();
+			ASSERT(th.conversation.messages.IsEmpty() && th.conversation.system == ctrl.chat.GetConversation().system);
 			ctrl.ext = nullptr;
+		}
+
+		// Test 6: the provider dialog keeps AiManager()'s providers
+		{
+			Cout() << "  Testing the AI providers dialog...\n";
+			AiSetupDlg dlg;
+			Vector<AiProvider> v;
+			dlg.editor.Get(v);
+			ASSERT(v.GetCount() == AiManager().GetCount());
+			dlg.Apply();
+			ASSERT(v.GetCount() == AiManager().GetCount());
+			for (int i = 0; i < v.GetCount(); i++)
+				ASSERT(StoreAsJson(v[i]) == StoreAsJson(AiManager()[i]));
 		}
 
 		Cout() << "Playground: Automated self-test passed successfully!\n";

@@ -22,6 +22,8 @@ public:
 	Function<String (const Conversation& c)> WhenTools;
 	// Runs one tool call on the worker thread (rel = the conversation's store path); ok = false on failure.
 	Function<String (const String& rel, const ToolCall& call, bool& ok)> WhenToolCall;
+	// Request options for the built-in generation (temperature, max tokens...); model is set before.
+	Function<void (ChatOptions& o)> WhenOptions;
 	// Replaces the built-in generation after the user message `user_id` (e.g. an agent run).
 	Function<void (int user_id)> WhenGenerate;
 	Event<Bar&, int> WhenMessageBar;   // extra items for the menu of message id
