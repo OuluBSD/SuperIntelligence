@@ -381,6 +381,53 @@ CONSOLE_APP_MAIN
 
 	}
 
+	// Agent steps in a conversation: reasoning, tool calls, tool results
+	{
+		Conversation c;
+		c.system = "sys";
+		int u = c.Add(-1, "user", "List files").id;
+		ChatResult r;
+		r.ok = true;
+		r.model = "m/a";
+		r.reasoning = "look first";
+		r.finish_reason = "tool_calls";
+		r.usage.completion_tokens = 3;
+		ToolCall& tc = r.tool_calls.Add();
+		tc.id = "c1"; tc.name = "list_dir"; tc.arguments = "{\"path\":\".\"}";
+		int a1 = c.AddResult(u, r).id;
+		int t1 = c.AddToolResult(a1, "c1", "main.cpp").id;
+		ChatResult fin;
+		fin.ok = true; fin.text = "  There is main.cpp.  "; fin.model = "m/a"; fin.finish_reason = "stop";
+		int a2 = c.AddResult(t1, fin).id;
+		Vector<ChatMessage> pr = c.BuildPrompt();
+		CHECK(pr.GetCount() == 5 && pr[2].role == MessageRole::ASSISTANT && pr[2].tool_calls.GetCount() == 1
+		      && pr[3].role == MessageRole::TOOL && pr[3].tool_call_id == "c1" && pr[4].content == "There is main.cpp."
+		      && pr[2].reasoning.IsEmpty(), "agent steps go to the prompt as tool calls and results, without reasoning");
+		Value rq = ParseJSON(ChatRequestJson(pr, "m", Vector<String>(), ChatOptions()));
+		CHECK(rq["messages"][2]["tool_calls"][0]["id"] == "c1" && rq["messages"][3]["tool_call_id"] == "c1",
+		      "and into the request JSON");
+		String f = AppendFileName(work, "agent.chat.json");
+		Conversation l;
+		CHECK(SaveConversation(f, c) && LoadConversation(f, l) && l.Get(a1).reasoning == "look first"
+		      && l.Get(a1).tool_calls.GetCount() == 1 && l.Get(a1).usage.completion_tokens == 3
+		      && l.Get(t1).tool_call_id == "c1" && l.Get(a2).finish == "stop", "agent steps saved and loaded");
+		Conversation cp = c;
+		CHECK(cp.Get(a1).tool_calls.GetCount() == 1 && cp.Get(a1).reasoning == "look first", "deep copy keeps agent steps");
+		ChatResult stop;
+		stop.cancelled = true; stop.error = "cancelled";
+		ConversationMessage& sm = c.AddResult(a2, stop);
+		CHECK(sm.finish == "stopped" && sm.error.IsEmpty(), "a stopped request is not an error");
+		ChatResult bad;
+		bad.error = "HTTP 500";
+		CHECK(c.AddResult(a2, bad).error == "HTTP 500", "a failed request keeps its error");
+		String old = "{\"title\":\"old\",\"next_id\":2,\"messages\":[{\"id\":1,\"parent\":-1,\"role\":\"user\",\"content\":\"hi\"}]}";
+		String of = AppendFileName(work, "old.chat.json");
+		SaveFile(of, old);
+		Conversation oc;
+		CHECK(LoadConversation(of, oc) && oc.messages.GetCount() == 1 && oc.messages[0].tool_calls.IsEmpty()
+		      && oc.BuildPrompt().GetCount() == 1, "a file without the new keys loads");
+	}
+
 	if(!keep)
 		DeleteFolderDeep(work);
 	if(sFailures) {

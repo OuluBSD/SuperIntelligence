@@ -37,12 +37,16 @@ struct VisualVersion : Moveable<VisualVersion> {
 struct ConversationMessage : Moveable<ConversationMessage> {
 	int    id = 0;
 	int    parent = -1;                // message id, -1 = first message of the conversation
-	String role;                       // "user", "assistant"
+	String role;                       // "user", "assistant", "tool" (a tool result), "system"
 	String content;                    // the original text
 	String model;                      // assistant: the model that answered
 	String error;                      // assistant: the request failed (content may hold partial text)
 	String finish;                     // assistant: finish reason
 	String tool_log;                   // assistant: the tools it called, for people (not sent again)
+	String reasoning;                  // assistant: the model's visible reasoning (not sent again)
+	Vector<ToolCall> tool_calls;       // assistant: tool calls sent with the message (agents keep each step)
+	String tool_call_id;               // tool: the call this result answers
+	GenerationUsage usage;             // assistant: tokens and cost of the request
 	Time   created;
 	int    selected_child = -1;        // the branch shown after this message (id), -1 = the newest
 	Vector<VisualVersion> visuals;
@@ -51,8 +55,13 @@ struct ConversationMessage : Moveable<ConversationMessage> {
 	void Jsonize(JsonIO& jio) {
 		jio("id", id)("parent", parent)("role", role)("content", content)("model", model)("error", error)
 		   ("finish", finish)("tool_log", tool_log)("created", created)("selected_child", selected_child)("visuals", visuals)
-		   ("visual", visual);
+		   ("visual", visual)("reasoning", reasoning)("tool_calls", tool_calls)("tool_call_id", tool_call_id)
+		   ("usage", usage);
 	}
+	void CopyFrom(const ConversationMessage& m);   // deep copy
+	// Fills an assistant message from a finished request: text (unless already streamed into content),
+	// reasoning, tool calls, model, finish reason, error, usage.
+	void SetResult(const ChatResult& r);
 };
 
 struct Conversation {
@@ -80,6 +89,10 @@ struct Conversation {
 
 	// Adds a message after `parent` (-1 = first) and selects its branch. Returns the new message.
 	ConversationMessage& Add(int parent, const String& role, const String& content);
+	// Adds the assistant reply of a finished request after `parent` (SetResult). Returns the new message.
+	ConversationMessage& AddResult(int parent, const ChatResult& r);
+	// Adds a tool result answering call_id after `parent`.
+	ConversationMessage& AddToolResult(int parent, const String& call_id, const String& content);
 	// The shown messages, first to last (ids).
 	Vector<int> GetPath() const;
 	int         GetLast() const;           // the last shown message id, -1 = empty
@@ -99,6 +112,7 @@ struct Conversation {
 	void   RemoveVisual(int id, int visual);
 	// The chat request: the system prompt and the shown path up to and including `upto` (-1 = all);
 	// earlier messages use the original or the visual text by model_sees. Failed empty answers are left out.
+	// Tool calls and tool results are sent as such; reasoning is not sent.
 	Vector<ChatMessage> BuildPrompt(int upto = -1) const;
 	// First words of the first user message, for an untitled conversation.
 	String AutoTitle() const;

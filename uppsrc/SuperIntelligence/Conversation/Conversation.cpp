@@ -9,14 +9,47 @@ Conversation& Conversation::operator=(const Conversation& c)
 	allow_related = c.allow_related;
 	selected_root = c.selected_root;
 	messages.Clear();
-	for(const ConversationMessage& m : c.messages) {
-		ConversationMessage& n = messages.Add();
-		n.id = m.id; n.parent = m.parent; n.role = m.role; n.content = m.content; n.model = m.model;
-		n.error = m.error; n.finish = m.finish; n.tool_log = m.tool_log; n.created = m.created; n.selected_child = m.selected_child;
-		n.visuals = clone(m.visuals);
-		n.visual = m.visual;
-	}
+	for(const ConversationMessage& m : c.messages)
+		messages.Add().CopyFrom(m);
 	return *this;
+}
+
+void ConversationMessage::CopyFrom(const ConversationMessage& m)
+{
+	id = m.id; parent = m.parent; role = m.role; content = m.content; model = m.model;
+	error = m.error; finish = m.finish; tool_log = m.tool_log; created = m.created; selected_child = m.selected_child;
+	visuals = clone(m.visuals);
+	visual = m.visual;
+	reasoning = m.reasoning;
+	tool_calls = clone(m.tool_calls);
+	tool_call_id = m.tool_call_id;
+	usage = m.usage;
+}
+
+void ConversationMessage::SetResult(const ChatResult& r)
+{
+	content = TrimBoth(content.GetCount() ? content : r.text);
+	if(r.reasoning.GetCount())
+		reasoning = r.reasoning;
+	tool_calls = clone(r.tool_calls);
+	model = r.model;
+	finish = r.cancelled ? String("stopped") : r.finish_reason;
+	error = r.ok || r.cancelled ? String() : r.error;
+	usage = r.usage;
+}
+
+ConversationMessage& Conversation::AddResult(int parent, const ChatResult& r)
+{
+	ConversationMessage& m = Add(parent, "assistant", String());
+	m.SetResult(r);
+	return m;
+}
+
+ConversationMessage& Conversation::AddToolResult(int parent, const String& call_id, const String& content)
+{
+	ConversationMessage& m = Add(parent, "tool", content);
+	m.tool_call_id = call_id;
+	return m;
 }
 
 int Conversation::Find(int id) const
@@ -167,8 +200,11 @@ Vector<ChatMessage> Conversation::BuildPrompt(int upto) const
 	for(int id : GetPath()) {
 		const ConversationMessage& m = Get(id);
 		String text = visual ? ShownText(id) : m.content;
-		if(!(m.role == "assistant" && m.error.GetCount() && text.IsEmpty()))
-			v.Add(ChatMessage(m.role, text));
+		if(!(m.role == "assistant" && m.error.GetCount() && text.IsEmpty() && m.tool_calls.IsEmpty())) {
+			ChatMessage& c = v.Add(ChatMessage(m.role, text));
+			c.tool_calls = clone(m.tool_calls);
+			c.tool_call_id = m.tool_call_id;
+		}
 		if(id == upto)
 			break;
 	}
