@@ -381,6 +381,38 @@ CONSOLE_APP_MAIN
 
 	}
 
+	// Jobs: done runs after work; shutdown waits
+	{
+		BackgroundJobs jobs;
+		std::atomic<int> state(0);
+		jobs.Run([&](std::atomic<bool>&) { Sleep(50); state = 1; }, [&] { if(state == 1) state = 2; });
+		int64 end = msecs() + 3000;
+		while(state != 2 && msecs() < end)
+			Sleep(5);
+		CHECK(state == 2, "BackgroundJobs work then done");
+		std::atomic<bool> saw_cancel(false);
+		jobs.Run([&](std::atomic<bool>& c) { while(!c) Sleep(5); saw_cancel = true; });
+		jobs.Shutdown();
+		CHECK(saw_cancel && jobs.GetActive() == 0, "BackgroundJobs shutdown cancels and waits");
+		state = 0;
+		jobs.Run([&](std::atomic<bool>&) { state = 1; });
+		Sleep(100);
+		CHECK(state == 0, "BackgroundJobs runs nothing after shutdown");
+	}
+	{
+		BackgroundJobs jobs;
+		std::atomic<int> done(0);
+		std::atomic<bool> saw_cancel(false);
+		jobs.Run([&](std::atomic<bool>& c) { while(!c) Sleep(5); saw_cancel = true; }, [&] { done = -1; });
+		jobs.Cancel();
+		CHECK(saw_cancel && jobs.GetActive() == 0 && done == 0, "BackgroundJobs cancel stops the job, its done is dropped");
+		jobs.Run([&](std::atomic<bool>& c) { if(!c) done = 1; }, [&] { if(done == 1) done = 2; });
+		int64 end = msecs() + 3000;
+		while(done != 2 && msecs() < end)
+			Sleep(5);
+		CHECK(done == 2, "BackgroundJobs runs new jobs after cancel");
+	}
+
 	// Agent steps in a conversation: reasoning, tool calls, tool results
 	{
 		Conversation c;

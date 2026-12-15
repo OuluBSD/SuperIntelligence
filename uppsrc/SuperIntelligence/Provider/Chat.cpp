@@ -547,9 +547,13 @@ Vector<ModelInfo> ParseModelsReply(const String& json, bool free_only)
 	return out;
 }
 
-Vector<ModelInfo> ListModels(const AiProvider& p, bool free_only, String& error, int timeout_ms)
+Vector<ModelInfo> ListModels(const AiProvider& p, bool free_only, String& error, int timeout_ms,
+                             const SecretLookup& secrets)
 {
 	HttpRequest h(p.GetEndpoint("/v1/models"));
+	String key = ExpandValueRefs(p.api_key, secrets);
+	if(key.GetCount())
+		h.Header("Authorization", "Bearer " + key);
 	h.Timeout(timeout_ms);
 	h.RequestTimeout(timeout_ms);
 	h.MaxContentSize(64 * 1024 * 1024);

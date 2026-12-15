@@ -10,4 +10,6 @@ file
 	Provider.h,
 	Provider.cpp,
 	Chat.h,
-	Chat.cpp;
+	Chat.cpp,
+	Jobs.h,
+	Jobs.cpp;

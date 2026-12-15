@@ -4,6 +4,7 @@
 #include <Core/Core.h>
 #include <Core/SSL/SSL.h>
 #include <atomic>
+#include <memory>
 
 NAMESPACE_UPP
 
@@ -275,5 +276,6 @@ AiProviderManager& AiManager();
 END_UPP_NAMESPACE
 
 #include "Chat.h"
+#include "Jobs.h"
 
 #endif

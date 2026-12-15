@@ -116,7 +116,9 @@ struct ModelInfo : Moveable<ModelInfo> {
 	int    context_length = 0;
 	bool   reasoning = false;          // supports the "reasoning" parameter
 };
-Vector<ModelInfo> ListModels(const AiProvider& p, bool free_only, String& error, int timeout_ms = 20000);
+// The key (api_key expanded with secrets) is sent when there is one (OpenAI requires it; OpenRouter does not).
+Vector<ModelInfo> ListModels(const AiProvider& p, bool free_only, String& error, int timeout_ms = 20000,
+                             const SecretLookup& secrets = SecretLookup());
 Vector<ModelInfo> ParseModelsReply(const String& json, bool free_only);
 
 // GET /api/v1/key of OpenRouter: checks the key without spending anything. Never contains the key.

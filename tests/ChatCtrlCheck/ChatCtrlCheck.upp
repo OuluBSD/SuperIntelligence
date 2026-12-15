@@ -1,0 +1,12 @@
+description "GUI checks of SuperIntelligence/ConversationCtrl (run under Xvfb)\377";
+
+uses
+	CtrlLib,
+	plugin/png,
+	SuperIntelligence/ConversationCtrl;
+
+file
+	ChatCtrlCheck.cpp;
+
+mainconfig
+	"" = "GUI";

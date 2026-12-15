@@ -1,0 +1,18 @@
+description "Shared chat GUI: conversation views in several layouts and styles, the conversation ctrl with its store tree, AI provider editor\377B128,0,0";
+
+uses
+	CtrlLib,
+	SuperIntelligence/Provider,
+	SuperIntelligence/Conversation;
+
+file
+	AGENTS.md,
+	ConversationCtrl.h,
+	ChatStyle.h,
+	ChatStyle.cpp,
+	ConversationView.h,
+	ConversationView.cpp,
+	ConvCtrl.h,
+	ConversationCtrl.cpp,
+	ProviderEditor.h,
+	ProviderEditor.cpp;

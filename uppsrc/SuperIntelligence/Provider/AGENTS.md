@@ -23,6 +23,7 @@ SweAgent, the Playground and PersonalIntelligence all use it; do not add a secon
   Keep keys out of config files when a reference will do; never log them.
 - No identifying headers (no `HTTP-Referer` / `X-Title`).
 - A `:free` model never falls back to its paid variant.
+- `Jobs.h`: `BackgroundJobs`, worker threads whose results are posted to the GUI thread (cancel, shutdown).
 - Checks: `tests/ChatCheck` (`--openrouter` also talks to OpenRouter with free models).
 
 Origin: `Chat.*` and `Messages.h` merge PersonalIntelligence's `PersonalCore/AiChat.*` (commit 8e54344) with the

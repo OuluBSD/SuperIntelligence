@@ -28,12 +28,14 @@
 | `MCP` | `uppsrc/MCP` | Library (Headless) | Model Context Protocol and JSON-RPC 2.0 server core |
 | `SuperIntelligence/Provider` | `uppsrc/SuperIntelligence/Provider` | Library (Headless) | Chat client: messages, `AiProvider`/`AiManager()`, `ChatCompletion()`, SSE, models |
 | `SuperIntelligence/Conversation` | `uppsrc/SuperIntelligence/Conversation` | Library (Headless) | Branching chat transcripts and their folder store |
+| `SuperIntelligence/ConversationCtrl` | `uppsrc/SuperIntelligence/ConversationCtrl` | Library (GUI) | The one chat GUI: conversation view (Pages, Bubbles, Log, Trace x Classic, Flat, Dark), chat ctrl, provider editor |
 | `SuperIntelligence/Ctrl` | `uppsrc/SuperIntelligence/Ctrl` | Library (GUI) | Completion, Chat, and Provider setup views |
 | `examples/SweAgentDemo` | `examples/SweAgentDemo` | Console App | SWE-agent test suite and runner |
 | `examples/Playground` | `examples/Playground` | GUI App | Standalone AI Playground workbench |
 | `AgentSessionManager` | `uppsrc/AgentSessionManager` | Console App | AI agent CLI session inspector and converter (Claude, Kilo, Antigravity) |
 | `Analysis/CorpusScore` | `uppsrc/Analysis/CorpusScore` | Console App / Lib | Headless personal-corpus scoring CLI (unigram, bigram, chargram, cooccurrence) |
 | `tests/ChatCheck` | `tests/ChatCheck` | Test Suite | Chat client and conversation checks (`--openrouter` for a live run) |
+| `tests/ChatCtrlCheck` | `tests/ChatCtrlCheck` | Test Suite (GUI) | Chat GUI checks; run under Xvfb with a scratch HOME (`--shots=DIR` saves each layout x style) |
 | `tests/CorpusScoreCheck` | `tests/CorpusScoreCheck` | Test Suite | Automated model, tokenization, table generation, and scoring unit tests |
 
 ---
