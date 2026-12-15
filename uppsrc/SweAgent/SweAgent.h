@@ -9,8 +9,23 @@ NAMESPACE_UPP
 #include "Types.h"
 #include "Config.h"
 #include "Tool.h"
+#include "Todo.h"
+#include "LoopDetection.h"
+#include "SessionStore.h"
+#include "CronScheduler.h"
+#include "ProfileStore.h"
+#include "Skills.h"
+#include "MemoryTool.h"
+#include "WebSearch.h"
+#include "McpClient.h"
+#include "LspClient.h"
+#include "LspTool.h"
+#include "GitTool.h"
 #include "Provider.h"
+#include "AuthStore.h"
 #include "Agent.h"
+#include "AgentCli.h"
+#include "AgentWebServer.h"
 
 END_UPP_NAMESPACE
 

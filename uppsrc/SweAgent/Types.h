@@ -20,6 +20,12 @@ struct AgentConfig : Moveable<AgentConfig> {
 	double cost_limit = 3.0;
 	bool confirm_exit = true;
 	String output_path;
+	bool loop_detection_enabled = true;
+	int loop_consecutive_limit = 3;
+	int loop_global_limit = 10;
+	String session_id;
+	double price_input_per_million = 0.0;
+	double price_output_per_million = 0.0;
 
 	AgentConfig() = default;
 	AgentConfig(const AgentConfig& o)
@@ -38,7 +44,13 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  step_limit(o.step_limit),
 		  cost_limit(o.cost_limit),
 		  confirm_exit(o.confirm_exit),
-		  output_path(o.output_path) {}
+		  output_path(o.output_path),
+		  loop_detection_enabled(o.loop_detection_enabled),
+		  loop_consecutive_limit(o.loop_consecutive_limit),
+		  loop_global_limit(o.loop_global_limit),
+		  session_id(o.session_id),
+		  price_input_per_million(o.price_input_per_million),
+		  price_output_per_million(o.price_output_per_million) {}
 	AgentConfig(AgentConfig&&) = default;
 	AgentConfig& operator=(const AgentConfig& o) {
 		provider_endpoint = o.provider_endpoint;
@@ -57,6 +69,12 @@ struct AgentConfig : Moveable<AgentConfig> {
 		cost_limit = o.cost_limit;
 		confirm_exit = o.confirm_exit;
 		output_path = o.output_path;
+		loop_detection_enabled = o.loop_detection_enabled;
+		loop_consecutive_limit = o.loop_consecutive_limit;
+		loop_global_limit = o.loop_global_limit;
+		session_id = o.session_id;
+		price_input_per_million = o.price_input_per_million;
+		price_output_per_million = o.price_output_per_million;
 		return *this;
 	}
 	AgentConfig& operator=(AgentConfig&&) = default;
@@ -77,7 +95,13 @@ struct AgentConfig : Moveable<AgentConfig> {
 			("step_limit", step_limit)
 			("cost_limit", cost_limit)
 			("confirm_exit", confirm_exit)
-			("output_path", output_path);
+			("output_path", output_path)
+			("loop_detection_enabled", loop_detection_enabled)
+			("loop_consecutive_limit", loop_consecutive_limit)
+			("loop_global_limit", loop_global_limit)
+			("session_id", session_id)
+			("price_input_per_million", price_input_per_million)
+			("price_output_per_million", price_output_per_million);
 	}
 
 	void Visit(Vis& vis) {
@@ -96,7 +120,13 @@ struct AgentConfig : Moveable<AgentConfig> {
 		   ("step_limit", step_limit)
 		   ("cost_limit", cost_limit)
 		   ("confirm_exit", confirm_exit)
-		   ("output_path", output_path);
+		   ("output_path", output_path)
+		   ("loop_detection_enabled", loop_detection_enabled)
+		   ("loop_consecutive_limit", loop_consecutive_limit)
+		   ("loop_global_limit", loop_global_limit)
+		   ("session_id", session_id)
+		   ("price_input_per_million", price_input_per_million)
+		   ("price_output_per_million", price_output_per_million);
 	}
 };
 

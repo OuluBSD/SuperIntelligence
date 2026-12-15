@@ -1,0 +1,11 @@
+description "Web UI for the SweAgent headless agent (Core-only HTTP server)\377";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	SweAgentWeb.cpp;
+
+mainconfig
+	"" = "";

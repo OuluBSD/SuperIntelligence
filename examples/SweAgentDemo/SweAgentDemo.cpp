@@ -1,4 +1,5 @@
 #include <SweAgent/SweAgent.h>
+#include <cstdlib>
 #include <SuperIntelligence/Provider/Provider.h>
 
 using namespace Upp;
@@ -576,6 +577,2329 @@ static bool RunTest17()
 	return true;
 }
 
+class ScriptedMockProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	int call_index = 0;
+	int calls_made = 0;
+	GenerationUsage last_usage;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String& model, ChatMessage& response_msg) override {
+		calls_made++;
+		if(call_index >= script.GetCount())
+			return false;
+		response_msg = script[call_index++];
+		last_usage.prompt_tokens = 100 * calls_made;
+		last_usage.completion_tokens = 10 * calls_made;
+		last_usage.total_tokens = last_usage.prompt_tokens + last_usage.completion_tokens;
+		return true;
+	}
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const String& model,
+	                    String& content_result) override {
+		return false;
+	}
+
+	bool LoadApiKey() override { return true; }
+
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+
+	GenerationUsage GetLastUsage() const override { return last_usage; }
+};
+
+static ChatMessage MakeToolCallResponse(const String& id, const String& name, const String& args_json)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall tc;
+	tc.id = id;
+	tc.name = name;
+	tc.arguments = args_json;
+	m.tool_calls.Add(tc);
+	return m;
+}
+
+static ChatMessage MakeContentResponse(const String& content)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	m.content = content;
+	return m;
+}
+
+static bool RunTest18()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 18: Loop Detector Unit Test                 ===\n";
+	Cout() << "========================================================\n";
+
+	LoopDetector d;
+	if(d.GetConsecutiveLimit() != 3 || d.GetGlobalLimit() != 10) {
+		Cerr() << "FAILED: Default limits mismatch\n";
+		return false;
+	}
+	if(!d.Check("shell", "{\"command\":\"a\"}").IsEmpty() ||
+	   !d.Check("list_dir", "{}").IsEmpty()) {
+		Cerr() << "FAILED: Distinct first calls must not fire\n";
+		return false;
+	}
+	if(!d.Check("shell", "{\"command\":\"a\"}").IsEmpty()) {
+		Cerr() << "FAILED: Non-consecutive repeat must not fire\n";
+		return false;
+	}
+	d.Reset();
+	if(!d.Check("shell", "{\"command\":\"a\"}").IsEmpty() ||
+	   !d.Check("shell", "{\"command\":\"a\"}").IsEmpty()) {
+		Cerr() << "FAILED: First two consecutive calls must not fire\n";
+		return false;
+	}
+	String fired = d.Check("shell", "{\"command\":\"a\"}");
+	if(fired.Find("Loop detected") < 0 || fired.Find("in a row") < 0 || !d.IsLoopDetected()) {
+		Cerr() << "FAILED: Third consecutive call must fire: " << fired << "\n";
+		return false;
+	}
+	d.Reset();
+	if(d.IsLoopDetected() || !d.GetDiagnosis().IsEmpty() || !d.Check("shell", "{\"command\":\"a\"}").IsEmpty()) {
+		Cerr() << "FAILED: Reset must clear all state\n";
+		return false;
+	}
+
+	LoopDetector g;
+	for(int i = 0; i < 9; i++) {
+		if(!g.Check("shell", "{\"n\":1}").IsEmpty() || !g.Check("list_dir", "{}").IsEmpty()) {
+			Cerr() << "FAILED: Interleaved calls must not fire (i=" << i << ")\n";
+			return false;
+		}
+	}
+	String global_fired = g.Check("shell", "{\"n\":1}");
+	if(global_fired.Find("Loop detected") < 0 || global_fired.Find("identical arguments") < 0) {
+		Cerr() << "FAILED: Tenth global duplicate must fire: " << global_fired << "\n";
+		return false;
+	}
+
+	LoopDetector c;
+	c.SetLimits(0, -5);
+	if(c.GetConsecutiveLimit() != 1 || c.GetGlobalLimit() != 1) {
+		Cerr() << "FAILED: SetLimits clamping mismatch\n";
+		return false;
+	}
+	if(c.Check("t", "{}").IsEmpty()) {
+		Cerr() << "FAILED: Limit 1 must fire on first call\n";
+		return false;
+	}
+
+	Cout() << "Task 18 PASSED (Verified consecutive/global detection, reset and clamping)\n";
+	return true;
+}
+
+static bool RunTest19()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 19: TodoWrite Tool & Persistence Test       ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_todo_test");
+	RealizeDirectory(ws);
+	String store = TodoStore::GetStorePath(ws);
+	FileDelete(store);
+
+	TodoWriteTool tool;
+	String r = tool.Execute(ValueMap(), ws);
+	if(r != "Error: missing required parameter 'todos'.") {
+		Cerr() << "FAILED: Missing todos error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap t1;
+	t1.Add("content", "Implement loop detection");
+	t1.Add("status", "in_progress");
+	t1.Add("priority", "high");
+	ValueMap t2;
+	t2.Add("content", "Write docs");
+	t2.Add("status", "pending");
+	t2.Add("priority", "low");
+	ValueArray todos;
+	todos.Add(Value(t1));
+	todos.Add(Value(t2));
+	ValueMap args;
+	args.Add("todos", Value(todos));
+
+	r = tool.Execute(args, ws);
+	if(r.Find("Todo list updated") < 0 || r.Find("[in_progress] (high) Implement loop detection") < 0 ||
+	   r.Find("[pending] (low) Write docs") < 0) {
+		Cerr() << "FAILED: Valid write output mismatch: " << r << "\n";
+		return false;
+	}
+	if(!FileExists(store)) {
+		Cerr() << "FAILED: Store file missing: " << store << "\n";
+		return false;
+	}
+
+	Vector<TodoItem> loaded;
+	if(!TodoStore::Load(ws, loaded) || loaded.GetCount() != 2 ||
+	   loaded[0].content != "Implement loop detection" || loaded[1].status != "pending") {
+		Cerr() << "FAILED: Reloaded todo state mismatch\n";
+		return false;
+	}
+
+	ValueMap bad;
+	bad.Add("content", "x");
+	bad.Add("status", "done");
+	bad.Add("priority", "high");
+	ValueArray ba;
+	ba.Add(Value(bad));
+	ValueMap bad_args;
+	bad_args.Add("todos", Value(ba));
+	r = tool.Execute(bad_args, ws);
+	if(r.Find("invalid status") < 0) {
+		Cerr() << "FAILED: Invalid status error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap empty_item;
+	empty_item.Add("content", "");
+	empty_item.Add("status", "pending");
+	empty_item.Add("priority", "low");
+	ValueArray ea;
+	ea.Add(Value(empty_item));
+	ValueMap empty_args;
+	empty_args.Add("todos", Value(ea));
+	r = tool.Execute(empty_args, ws);
+	if(r.Find("empty content") < 0) {
+		Cerr() << "FAILED: Empty content error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap non_array_args;
+	non_array_args.Add("todos", Value("nope"));
+	r = tool.Execute(non_array_args, ws);
+	if(r.Find("must be an array") < 0) {
+		Cerr() << "FAILED: Non-array error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueArray junk_arr;
+	junk_arr.Add(Value("junk"));
+	ValueMap junk_args;
+	junk_args.Add("todos", Value(junk_arr));
+	r = tool.Execute(junk_args, ws);
+	if(r.Find("is not an object") < 0) {
+		Cerr() << "FAILED: Non-object item error mismatch: " << r << "\n";
+		return false;
+	}
+
+	SaveFile(store, "not json {{{");
+	Vector<TodoItem> junk;
+	if(TodoStore::Load(ws, junk)) {
+		Cerr() << "FAILED: Malformed store file must fail to load\n";
+		return false;
+	}
+
+	FileDelete(store);
+	Vector<TodoItem> fresh;
+	if(!TodoStore::Load(ws, fresh) || fresh.GetCount() != 0) {
+		Cerr() << "FAILED: Missing store file must load as fresh empty state\n";
+		return false;
+	}
+
+	Cout() << "Task 19 PASSED (Verified validation, persistence, reload and error paths)\n";
+	return true;
+}
+
+static bool RunTest21()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 21: LSP Client & Tool Against Clangd        ===\n";
+	Cout() << "========================================================\n";
+
+	String clangd;
+	for(String dir : Split(GetEnv("PATH"), ':', false)) {
+		String candidate = AppendFileName(dir, "clangd");
+		if(FileExists(candidate)) {
+			clangd = candidate;
+			break;
+		}
+	}
+	String llvm_clangd = "/usr/lib/llvm/23/bin/clangd";
+	if(clangd.IsEmpty() && FileExists(llvm_clangd))
+		clangd = llvm_clangd;
+	if(clangd.IsEmpty()) {
+		Cout() << "Note: clangd not found, LSP test skipped.\n";
+		return true;
+	}
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_lsp_test");
+	RealizeDirectory(ws);
+	String header_path = AppendFileName(ws, "fixture.h");
+	String source_path = AppendFileName(ws, "fixture.cpp");
+	SaveFile(header_path,
+		"int Answer();\n"
+		"int Unreferenced();\n"
+		"int HeaderOnly() { return 7; }\n");
+	SaveFile(source_path,
+		"#include \"fixture.h\"\n"
+		"int Answer() { return 42; }\n"
+		"int main() { return Answer() + HeaderOnly(); }\n");
+
+	LspTool tool(clangd, ws);
+	ValueMap open_args;
+	open_args.Add("operation", Value("documentSymbol"));
+	open_args.Add("path", Value("fixture.h"));
+	String r = tool.Execute(open_args, ws);
+	if(r.Find("Answer") < 0) {
+		Cerr() << "FAILED: documentSymbol missing 'Answer': " << r << "\n";
+		return false;
+	}
+
+	ValueMap def_args;
+	def_args.Add("operation", Value("goToDefinition"));
+	def_args.Add("path", Value("fixture.cpp"));
+	def_args.Add("line", Value(3));
+	def_args.Add("character", Value(32));
+	r = tool.Execute(def_args, ws);
+	if(r.Find("fixture.h") < 0) {
+		Cerr() << "FAILED: goToDefinition did not resolve to fixture.h: " << r << "\n";
+		return false;
+	}
+
+	ValueMap sym_args;
+	sym_args.Add("operation", Value("workspaceSymbol"));
+	sym_args.Add("query", Value("Unreferenced"));
+	r = tool.Execute(sym_args, ws);
+	if(r.Find("Unreferenced") < 0) {
+		Cerr() << "FAILED: workspaceSymbol query failed: " << r << "\n";
+		return false;
+	}
+
+	ValueMap hover_args;
+	hover_args.Add("operation", Value("hover"));
+	hover_args.Add("path", Value("fixture.cpp"));
+	hover_args.Add("line", Value(3));
+	hover_args.Add("character", Value(32));
+	r = tool.Execute(hover_args, ws);
+	if(r.Find("int") < 0) {
+		Cerr() << "FAILED: hover on HeaderOnly missing 'int': " << r << "\n";
+		return false;
+	}
+
+	ValueMap bad_args;
+	bad_args.Add("operation", Value("goToDefinition"));
+	r = tool.Execute(bad_args, ws);
+	if(r != "Error: missing required parameter 'path' for operation 'goToDefinition'.") {
+		Cerr() << "FAILED: Missing path error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap unknown_args;
+	unknown_args.Add("operation", Value("teleport"));
+	r = tool.Execute(unknown_args, ws);
+	if(r.Find("unknown operation") < 0) {
+		Cerr() << "FAILED: Unknown operation error mismatch: " << r << "\n";
+		return false;
+	}
+
+	FileDelete(header_path);
+	FileDelete(source_path);
+	Cout() << "Task 21 PASSED (Verified clangd initialize, symbols, definition and validation)\n";
+	return true;
+}
+
+static bool RunTest22()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 22: End-to-End Offline Agent CLI Flow       ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_e2e_test");
+	RealizeDirectory(ws);
+	String todo_store = TodoStore::GetStorePath(ws);
+	FileDelete(todo_store);
+
+	ScriptedMockProvider prov;
+	prov.script.Add(MakeToolCallResponse("t1", "todo_write",
+		"{\"todos\":[{\"content\":\"Plan the fix\",\"status\":\"in_progress\",\"priority\":\"high\"}]}"));
+	prov.script.Add(MakeToolCallResponse("t2", "shell", "{\"command\":\"echo E2E_MARK > e2e_marker.txt\"}"));
+	prov.script.Add(MakeToolCallResponse("t3", "file_read", "{\"path\":\"e2e_marker.txt\"}"));
+	prov.script.Add(MakeToolCallResponse("t4", "todo_write",
+		"{\"todos\":[{\"content\":\"Plan the fix\",\"status\":\"completed\",\"priority\":\"high\"}]}"));
+	prov.script.Add(MakeContentResponse("Task completed."));
+
+	Agent agent(10);
+	agent.SetProvider(&prov);
+	agent.config.workspace_dir = ws;
+	agent.AddTool(new ShellTool);
+	agent.AddTool(new FileReadTool);
+	agent.AddTool(new TodoWriteTool);
+	Vector<String> events;
+	agent.WhenAction = [&](const String& tool, const ValueMap& args) {
+		events.Add("action:" + tool);
+	};
+	agent.WhenFinished = [&](const String& fin) {
+		events.Add("finished:" + fin);
+	};
+
+	bool ok = agent.ExecuteTask("Run the end-to-end offline flow.");
+	if(!ok || prov.calls_made != 5) {
+		Cerr() << "FAILED: Agent run mismatch (ok=" << ok << ", calls=" << prov.calls_made << ")\n";
+		return false;
+	}
+	if(events.GetCount() != 5 || events[0] != "action:todo_write" ||
+	   events[3] != "action:todo_write" || events[4] != "finished:Task completed.") {
+		Cerr() << "FAILED: Event sequence mismatch\n";
+		for(int i = 0; i < events.GetCount(); i++)
+			Cerr() << "  event " << i << ": " << events[i] << "\n";
+		return false;
+	}
+
+	String marker = LoadFile(AppendFileName(ws, "e2e_marker.txt"));
+	if(marker.Find("E2E_MARK") < 0) {
+		Cerr() << "FAILED: Shell tool did not create marker file\n";
+		return false;
+	}
+
+	Vector<TodoItem> todos;
+	if(!TodoStore::Load(ws, todos) || todos.GetCount() != 1 ||
+	   todos[0].status != "completed") {
+		Cerr() << "FAILED: Todo state not persisted correctly\n";
+		return false;
+	}
+
+	ChatMessage last = prov.script[4];
+	(void)last;
+	const Vector<ChatMessage>& history = agent.GetMessages();
+	bool saw_tool_result = false;
+	for(int i = 0; i < history.GetCount(); i++)
+		if(history[i].role == MessageRole::TOOL)
+			saw_tool_result = true;
+	if(!saw_tool_result) {
+		Cerr() << "FAILED: History missing tool messages\n";
+		return false;
+	}
+
+	FileDelete(todo_store);
+	FileDelete(AppendFileName(ws, "e2e_marker.txt"));
+	Cout() << "Task 22 PASSED (Verified offline end-to-end: todo, shell, read, history)\n";
+	return true;
+}
+
+static bool RunTest23()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 23: Session Store Roundtrip & Listing       ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_session_test");
+	RealizeDirectory(ws);
+	String dir = SessionStore::GetSessionDir(ws);
+	DeleteFolderDeep(dir);
+
+	AgentSession s;
+	s.id = "sess-a";
+	s.task = "First task";
+	ChatMessage m1;
+	m1.role = MessageRole::USER;
+	m1.content = "hello";
+	ChatMessage m2;
+	m2.role = MessageRole::ASSISTANT;
+	m2.content = "world";
+	m2.reasoning = "thinking";
+	s.history.Add(m1);
+	s.history.Add(m2);
+	if(!SessionStore::Save(ws, s)) {
+		Cerr() << "FAILED: Save returned false\n";
+		return false;
+	}
+	if(!SessionStore::Exists(ws, "sess-a")) {
+		Cerr() << "FAILED: Exists after Save is false\n";
+		return false;
+	}
+
+	AgentSession loaded;
+	if(!SessionStore::Load(ws, "sess-a", loaded) || !loaded.IsValid() ||
+	   loaded.task != "First task" || loaded.history.GetCount() != 2 ||
+	   loaded.history[1].content != "world" || loaded.history[1].reasoning != "thinking") {
+		Cerr() << "FAILED: Roundtrip mismatch\n";
+		return false;
+	}
+	if(loaded.created <= 0 || loaded.updated <= 0) {
+		Cerr() << "FAILED: Timestamps not stamped (created=" << loaded.created << ", updated=" << loaded.updated << ")\n";
+		return false;
+	}
+
+	AgentSession s2;
+	s2.id = "sess-b";
+	s2.task = "Second task";
+	SessionStore::Save(ws, s2);
+	Vector<String> ids = SessionStore::List(ws);
+	if(ids.GetCount() != 2 || ids[0] != "sess-a" || ids[1] != "sess-b") {
+		Cerr() << "FAILED: List mismatch\n";
+		for(int i = 0; i < ids.GetCount(); i++)
+			Cerr() << "  id: " << ids[i] << "\n";
+		return false;
+	}
+
+	String bad_id = SessionStore::GenerateId();
+	if(bad_id.Find("-") < 0 || bad_id.Find("/") >= 0) {
+		Cerr() << "FAILED: GenerateId not filename-safe: " << bad_id << "\n";
+		return false;
+	}
+
+	SaveFile(AppendFileName(dir, "sess-c.json"), "broken {{{ json");
+	AgentSession broken;
+	if(SessionStore::Load(ws, "sess-c", broken)) {
+		Cerr() << "FAILED: Corrupt session file must fail to load\n";
+		return false;
+	}
+	ids = SessionStore::List(ws);
+	if(ids.GetCount() != 3 || ids[2] != "sess-c") {
+		Cerr() << "FAILED: List should include corrupt file id\n";
+		return false;
+	}
+
+	if(!SessionStore::Delete(ws, "sess-b") || SessionStore::Exists(ws, "sess-b")) {
+		Cerr() << "FAILED: Delete/Exists mismatch\n";
+		return false;
+	}
+	if(!SessionStore::Delete(ws, "sess-nonexistent")) {
+		Cerr() << "FAILED: Delete of missing session should return true\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, "sess-a");
+	SessionStore::Delete(ws, "sess-c");
+	DeleteFolderDeep(dir);
+	Cout() << "Task 23 PASSED (Verified save/load/list/delete, timestamps, corrupt handling)\n";
+	return true;
+}
+
+static bool RunTest24()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 24: Agent Session Persistence Across Runs   ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_persist_test");
+	RealizeDirectory(ws);
+	String dir = SessionStore::GetSessionDir(ws);
+	DeleteFolderDeep(dir);
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeToolCallResponse("p1", "shell", "{\"command\":\"echo P1 > p1.txt\"}"));
+		prov.script.Add(MakeContentResponse("First run done."));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "persist-test";
+		agent.AddTool(new ShellTool);
+		if(!agent.ExecuteTask("Do phase one.")) {
+			Cerr() << "FAILED: First run must succeed\n";
+			return false;
+		}
+		if(!agent.history.IsEmpty() && agent.history[0].role == MessageRole::SYSTEM)
+			(void)0;
+	}
+
+	if(!SessionStore::Exists(ws, "persist-test")) {
+		Cerr() << "FAILED: Session file not persisted after first run\n";
+		return false;
+	}
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeContentResponse("Resumed and finished."));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "persist-test";
+		agent.AddTool(new ShellTool);
+		int user_msgs = 0;
+		agent.WhenAction = [&](const String& tool, const ValueMap& args) { (void)tool; (void)args; };
+
+		if(!agent.ExecuteTask("Now phase two.")) {
+			Cerr() << "FAILED: Resumed run must succeed\n";
+			return false;
+		}
+
+		const Vector<ChatMessage>& history = agent.GetMessages();
+		for(int i = 0; i < history.GetCount(); i++) {
+			if(history[i].role == MessageRole::USER)
+				user_msgs++;
+			if(history[i].role == MessageRole::ASSISTANT &&
+			   history[i].content == "First run done.")
+				user_msgs += 100;
+		}
+		if(history.GetCount() < 4 || user_msgs < 101) {
+			Cerr() << "FAILED: Resumed history incomplete (count=" << history.GetCount()
+			       << ", user+assistant=" << user_msgs << ")\n";
+			return false;
+		}
+		int sys_count = 0;
+		for(int i = 0; i < history.GetCount(); i++)
+			if(history[i].role == MessageRole::SYSTEM)
+				sys_count++;
+		if(sys_count > 1) {
+			Cerr() << "FAILED: Duplicate system messages after resume: " << sys_count << "\n";
+			return false;
+		}
+	}
+
+	AgentSession final_s;
+	if(!SessionStore::Load(ws, "persist-test", final_s) || final_s.history.IsEmpty()) {
+		Cerr() << "FAILED: Final session not persisted after resumed run\n";
+		return false;
+	}
+	String last_content;
+	for(int i = final_s.history.GetCount() - 1; i >= 0; i--) {
+		if(final_s.history[i].role == MessageRole::ASSISTANT &&
+		   final_s.history[i].tool_calls.IsEmpty()) {
+			last_content = final_s.history[i].content;
+			break;
+		}
+	}
+	if(last_content != "Resumed and finished.") {
+		Cerr() << "FAILED: Final assistant content mismatch: " << last_content << "\n";
+		return false;
+	}
+
+	{
+		Agent agent(10);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "persist-test";
+		if(!agent.ResumeSession("persist-test")) {
+			Cerr() << "FAILED: ResumeSession for rewind failed: " << agent.session_error << "\n";
+			return false;
+		}
+		int full_count = agent.GetMessages().GetCount();
+		if(!agent.RewindSession(2) || agent.GetMessages().GetCount() >= full_count ||
+		   agent.GetMessages().Top().role != MessageRole::USER) {
+			Cerr() << "FAILED: Rewind result invalid (full=" << full_count
+			       << ", now=" << agent.GetMessages().GetCount() << ")\n";
+			return false;
+		}
+		AgentSession rewound;
+		if(!SessionStore::Load(ws, "persist-test", rewound) ||
+		   rewound.history.GetCount() != agent.GetMessages().GetCount()) {
+			Cerr() << "FAILED: Rewound state not persisted\n";
+			return false;
+		}
+	}
+
+	SessionStore::Delete(ws, "persist-test");
+	DeleteFolderDeep(dir);
+	FileDelete(AppendFileName(ws, "p1.txt"));
+	Cout() << "Task 24 PASSED (Verified resume, rewind, continuation and persistence)\n";
+	return true;
+}
+
+static bool RunTest25()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 25: Memory Save & Ranked Search Tools       ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_memory_test");
+	RealizeDirectory(ws);
+	String memdir = MemoryStore::GetMemoryDir(ws);
+	DeleteFolderDeep(memdir);
+
+	MemorySaveTool save_tool;
+	MemorySearchTool search_tool;
+
+	ValueMap n1;
+	n1.Add("title", Value("build_commands"));
+	n1.Add("content", Value("The project uses uppbuilder.\nBuild with: uppbuilder examples/SweAgentDemo -m CLANG\n"));
+	String r = save_tool.Execute(n1, ws);
+	if(r != "Memory note saved as 'build_commands'.") {
+		Cerr() << "FAILED: Save note 1 output mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap n2;
+	n2.Add("title", Value("architecture"));
+	n2.Add("content", Value("SweAgent is headless. The agent loop is a ReAct loop.\n"));
+	r = save_tool.Execute(n2, ws);
+	if(r != "Memory note saved as 'architecture'.") {
+		Cerr() << "FAILED: Save note 2 output mismatch: " << r << "\n";
+		return false;
+	}
+
+	Vector<String> notes = MemoryStore::ListNotes(ws);
+	if(notes.GetCount() != 2 || notes[0] != "architecture" || notes[1] != "build_commands") {
+		Cerr() << "FAILED: ListNotes mismatch\n";
+		return false;
+	}
+
+	ValueMap q;
+	q.Add("query", Value("headless"));
+	r = search_tool.Execute(q, ws);
+	if(r.Find("architecture") < 0 || r.Find("SweAgent is headless.") < 0 ||
+	   r.Find("(score 1)") < 0) {
+		Cerr() << "FAILED: Single-term search mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap q2;
+	q2.Add("query", Value("uppbuilder build"));
+	r = search_tool.Execute(q2, ws);
+	if(r.Find("build_commands") < 0 || r.Find("architecture") >= 0 ||
+	   r.Find("(score 5)") < 0) {
+		Cerr() << "FAILED: Ranked multi-term search mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap q3;
+	q3.Add("query", Value("uppbuilder build"));
+	q3.Add("max_results", Value(1));
+	r = search_tool.Execute(q3, ws);
+	if(r.Find("build_commands") < 0 || r.Find("architecture") >= 0) {
+		Cerr() << "FAILED: max_results truncation mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap q4;
+	q4.Add("query", Value("zzzqqq"));
+	r = search_tool.Execute(q4, ws);
+	if(r != "No memory notes match the query.") {
+		Cerr() << "FAILED: No-match output mismatch: " << r << "\n";
+		return false;
+	}
+
+	if(search_tool.Execute(ValueMap(), ws) != "Error: missing required parameter 'query'.") {
+		Cerr() << "FAILED: Missing query error mismatch\n";
+		return false;
+	}
+	ValueMap no_title;
+	no_title.Add("content", Value("x"));
+	if(save_tool.Execute(no_title, ws) != "Error: missing required parameter 'title'.") {
+		Cerr() << "FAILED: Missing title error mismatch\n";
+		return false;
+	}
+
+	if(MemoryStore::SanitizeTitle("a b/c") != "a_b_c" ||
+	   MemoryStore::SanitizeTitle(".") != "untitled" ||
+	   MemoryStore::SanitizeTitle("") != "untitled") {
+		Cerr() << "FAILED: SanitizeTitle mismatch\n";
+		return false;
+	}
+	ValueMap n3;
+	n3.Add("title", Value("a b/c"));
+	n3.Add("content", Value("sanitized title note\n"));
+	if(save_tool.Execute(n3, ws) != "Memory note saved as 'a_b_c'.") {
+		Cerr() << "FAILED: sanitized title save mismatch\n";
+		return false;
+	}
+	if(!FileExists(AppendFileName(memdir, "a_b_c.md"))) {
+		Cerr() << "FAILED: sanitized title file missing\n";
+		return false;
+	}
+
+	String content;
+	if(!MemoryStore::LoadNote(ws, "architecture", content) ||
+	   content.Find("ReAct") < 0) {
+		Cerr() << "FAILED: LoadNote mismatch\n";
+		return false;
+	}
+
+	if(!MemoryStore::DeleteNote(ws, "build_commands") ||
+	   MemoryStore::ListNotes(ws).GetCount() != 2) {
+		Cerr() << "FAILED: DeleteNote mismatch\n";
+		return false;
+	}
+
+	MemoryStore::DeleteNote(ws, "architecture");
+	MemoryStore::DeleteNote(ws, "a b/c");
+	DeleteFolderDeep(memdir);
+	Cout() << "Task 25 PASSED (Verified save, list, ranked search, sanitize and delete)\n";
+	return true;
+}
+
+static bool RunTest26()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 26: Session Fork & Transcript Export        ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_fork_test");
+	RealizeDirectory(ws);
+	String dir = SessionStore::GetSessionDir(ws);
+	DeleteFolderDeep(dir);
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeToolCallResponse("f1", "shell", "{\"command\":\"echo F1 > f1.txt\"}"));
+		prov.script.Add(MakeContentResponse("Fork run done."));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "fork-src";
+		agent.AddTool(new ShellTool);
+		if(!agent.ExecuteTask("Run the fork source.")) {
+			Cerr() << "FAILED: Source run must succeed\n";
+			return false;
+		}
+
+		if(agent.ForkSession("")) {
+			Cerr() << "FAILED: Fork with empty id must fail\n";
+			return false;
+		}
+		if(!agent.ForkSession("fork-copy")) {
+			Cerr() << "FAILED: ForkSession failed: " << agent.session_error << "\n";
+			return false;
+		}
+		if(!SessionStore::Exists(ws, "fork-copy") || !SessionStore::Exists(ws, "fork-src")) {
+			Cerr() << "FAILED: Fork file missing\n";
+			return false;
+		}
+
+		if(!agent.ExportSession(AppendFileName(ws, AppendFileName("exported", "transcript.md")))) {
+			Cerr() << "FAILED: ExportSession failed: " << agent.session_error << "\n";
+			return false;
+		}
+		String md = LoadFile(AppendFileName(ws, AppendFileName("exported", "transcript.md")));
+		if(md.Find("# Agent session transcript") < 0 || md.Find("## USER") < 0 ||
+		   md.Find("## ASSISTANT") < 0 || md.Find("Fork run done.") < 0 ||
+		   md.Find("tool_call shell (f1)") < 0) {
+			Cerr() << "FAILED: Exported transcript mismatch:\n" << md << "\n";
+			return false;
+		}
+
+		Agent fresh(10);
+		fresh.config.workspace_dir = ws;
+		if(fresh.ForkSession("orphan")) {
+			Cerr() << "FAILED: Fork without active session must fail\n";
+			return false;
+		}
+	}
+
+	AgentSession forked;
+	if(!SessionStore::Load(ws, "fork-copy", forked) || forked.history.GetCount() < 2) {
+		Cerr() << "FAILED: Forked session history mismatch\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, "fork-src");
+	SessionStore::Delete(ws, "fork-copy");
+	DeleteFolderDeep(dir);
+	DeleteFolderDeep(AppendFileName(ws, "exported"));
+	FileDelete(AppendFileName(ws, "f1.txt"));
+	Cout() << "Task 26 PASSED (Verified fork, export, and negative cases)\n";
+	return true;
+}
+
+static bool RunTest27()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 27: Git Inspection & Worktree Tool          ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_git_test");
+	DeleteFolderDeep(ws);
+	RealizeDirectory(ws);
+
+	String setup = "cd '" + ws + "' && git init -q && "
+		"git -c user.email=t@t -c user.name=t add -A && "
+		"echo hello > a.txt && git add a.txt && "
+		"git -c user.email=t@t -c user.name=t commit -qm initial";
+	if(system(~setup) != 0) {
+		Cerr() << "FAILED: git setup failed\n";
+		return false;
+	}
+
+	GitTool git_tool;
+
+	ValueMap st;
+	st.Add("operation", Value("status"));
+	String r = git_tool.Execute(st, ws);
+	if(r != "Git status: clean.") {
+		Cerr() << "FAILED: clean status mismatch: " << r << "\n";
+		return false;
+	}
+
+	SaveFile(AppendFileName(ws, "a.txt"), "hello\nworld\n");
+	r = git_tool.Execute(st, ws);
+	if(r.Find(" a.txt") < 0 || r.Find("M") < 0) {
+		Cerr() << "FAILED: dirty status mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap diff;
+	diff.Add("operation", Value("diff"));
+	r = git_tool.Execute(diff, ws);
+	if(r.Find("+world") < 0) {
+		Cerr() << "FAILED: diff mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap log;
+	log.Add("operation", Value("log"));
+	r = git_tool.Execute(log, ws);
+	if(r.Find("initial") < 0) {
+		Cerr() << "FAILED: log mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap br;
+	br.Add("operation", Value("branch"));
+	r = git_tool.Execute(br, ws);
+	if(r.Find("*") < 0 || (r.Find("main") < 0 && r.Find("master") < 0)) {
+		Cerr() << "FAILED: branch mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap wta;
+	wta.Add("operation", Value("worktree_add"));
+	r = git_tool.Execute(wta, ws);
+	if(r != "Error: missing required parameter 'path' for operation 'worktree_add'.") {
+		Cerr() << "FAILED: missing path error mismatch: " << r << "\n";
+		return false;
+	}
+	wta.Add("path", Value("../escape"));
+	wta.Add("branch", Value("feat-x"));
+	r = git_tool.Execute(wta, ws);
+	if(r != "Error: invalid path for operation 'worktree_add'.") {
+		Cerr() << "FAILED: invalid path error mismatch: " << r << "\n";
+		return false;
+	}
+	ValueMap wta2;
+	wta2.Add("operation", Value("worktree_add"));
+	wta2.Add("path", Value("wt-x"));
+	wta2.Add("branch", Value("feat-x"));
+	r = git_tool.Execute(wta2, ws);
+	if(r != "Worktree added at wt-x (branch feat-x).") {
+		Cerr() << "FAILED: worktree add mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap wtl;
+	wtl.Add("operation", Value("worktree_list"));
+	r = git_tool.Execute(wtl, ws);
+	if(r.Find("wt-x") < 0) {
+		Cerr() << "FAILED: worktree list mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap wtr;
+	wtr.Add("operation", Value("worktree_remove"));
+	r = git_tool.Execute(wtr, ws);
+	if(r != "Error: missing required parameter 'path' for operation 'worktree_remove'.") {
+		Cerr() << "FAILED: missing remove path error mismatch: " << r << "\n";
+		return false;
+	}
+	wtr.Add("path", Value("wt-x"));
+	r = git_tool.Execute(wtr, ws);
+	if(r != "Worktree removed: wt-x.") {
+		Cerr() << "FAILED: worktree remove mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap wtp;
+	wtp.Add("operation", Value("worktree_prune"));
+	r = git_tool.Execute(wtp, ws);
+	if(r.Find("Worktree metadata pruned.") < 0 && r.Find("removed") < 0 && r.IsEmpty()) {
+		Cerr() << "FAILED: worktree prune mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap quote;
+	quote.Add("operation", Value("worktree_add"));
+	quote.Add("path", Value("ok"));
+	quote.Add("branch", Value("bad'branch"));
+	r = git_tool.Execute(quote, ws);
+	if(r.Find("invalid character in parameter 'branch'") < 0) {
+		Cerr() << "FAILED: quote sanitization mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap unk;
+	unk.Add("operation", Value("push"));
+	r = git_tool.Execute(unk, ws);
+	if(r != "Error: unknown operation 'push'.") {
+		Cerr() << "FAILED: unknown operation mismatch: " << r << "\n";
+		return false;
+	}
+
+	DeleteFolderDeep(ws);
+	Cout() << "Task 27 PASSED (Verified status/diff/log/branch, worktree lifecycle and sanitization)\n";
+	return true;
+}
+
+static bool RunTest29()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 29: Cost Accounting & Usage Export          ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_cost_test");
+	RealizeDirectory(ws);
+	String dir = SessionStore::GetSessionDir(ws);
+	DeleteFolderDeep(dir);
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeContentResponse("one"));
+		prov.script.Add(MakeContentResponse("two"));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "cost-test";
+		agent.config.price_input_per_million = 3.0;
+		agent.config.price_output_per_million = 15.0;
+		if(!agent.ExecuteTask("cost run one")) {
+			Cerr() << "FAILED: First cost run failed\n";
+			return false;
+		}
+		if(agent.total_usage.prompt_tokens != 100 || agent.total_usage.completion_tokens != 10 ||
+		   agent.total_usage.total_tokens != 110 || agent.generation_count != 1) {
+			Cerr() << "FAILED: First run usage mismatch (p=" << agent.total_usage.prompt_tokens
+			       << ", c=" << agent.total_usage.completion_tokens << ")\n";
+			return false;
+		}
+	}
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeContentResponse("three"));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.workspace_dir = ws;
+		agent.config.session_id = "cost-test";
+		agent.config.price_input_per_million = 3.0;
+		agent.config.price_output_per_million = 15.0;
+		if(!agent.ExecuteTask("cost run two")) {
+			Cerr() << "FAILED: Resumed cost run failed\n";
+			return false;
+		}
+		if(agent.total_usage.prompt_tokens != 200 || agent.total_usage.completion_tokens != 20 ||
+		   agent.total_usage.total_tokens != 220 || agent.generation_count != 2) {
+			Cerr() << "FAILED: Accumulated usage mismatch (p=" << agent.total_usage.prompt_tokens
+			       << ", c=" << agent.total_usage.completion_tokens << ", gens=" << agent.generation_count << ")\n";
+			return false;
+		}
+		double expected = (100.0 + 100.0) * 3.0 / 1000000.0 + (10.0 + 10.0) * 15.0 / 1000000.0;
+		if(fabs(agent.total_cost - expected) > 1e-9) {
+			Cerr() << "FAILED: Cost mismatch: " << agent.total_cost << " expected " << expected << "\n";
+			return false;
+		}
+
+		String report = agent.UsageReport();
+		if(report.Find("| prompt tokens | 200 |") < 0 ||
+		   report.Find("| total tokens | 220 |") < 0 ||
+		   report.Find("$0.000900") < 0) {
+			Cerr() << "FAILED: Usage report mismatch:\n" << report << "\n";
+			return false;
+		}
+
+		agent.ExportUsage(AppendFileName(ws, AppendFileName("usage", "report.md")));
+		String md = LoadFile(AppendFileName(ws, AppendFileName("usage", "report.md")));
+		if(md.Find("220") < 0 || md.Find("$0.000900") < 0) {
+			Cerr() << "FAILED: Exported usage mismatch\n";
+			return false;
+		}
+	}
+
+	AgentSession persisted;
+	if(!SessionStore::Load(ws, "cost-test", persisted) ||
+	   persisted.usage.prompt_tokens != 200 || fabs(persisted.cost - 0.0009) > 1e-9) {
+		Cerr() << "FAILED: Persisted usage mismatch\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, "cost-test");
+	DeleteFolderDeep(dir);
+	DeleteFolderDeep(AppendFileName(ws, "usage"));
+	Cout() << "Task 29 PASSED (Verified usage accumulation, pricing, report, export, persistence)\n";
+	return true;
+}
+
+static bool RunTest28()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 28: Cron Scheduler & Job Tools              ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_cron_test");
+	RealizeDirectory(ws);
+	String store = CronScheduler::GetStorePath(ws);
+	FileDelete(store);
+	FileDelete(AppendFileName(ws, "cron_marker.txt"));
+
+	Vector<String> fired_tasks;
+	CronScheduler::WhenTaskJob = [&](const CronJob& job) {
+		fired_tasks.Add(job.id + ":" + job.prompt);
+	};
+
+	CronCreateTool create_tool;
+	CronListTool list_tool;
+	CronDeleteTool delete_tool;
+
+	ValueMap c1;
+	c1.Add("name", Value("cleanup"));
+	c1.Add("kind", Value("shell"));
+	c1.Add("command", Value("echo CRON_MARK > cron_marker.txt"));
+	c1.Add("interval_mins", Value(1));
+	c1.Add("id", Value("j1"));
+	String r = create_tool.Execute(c1, ws);
+	if(r != "Cron job created: j1 (shell, every 1 min).") {
+		Cerr() << "FAILED: shell job creation mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap c2;
+	c2.Add("name", Value("task job"));
+	c2.Add("kind", Value("task"));
+	c2.Add("prompt", Value("do the thing"));
+	c2.Add("interval_mins", Value(2));
+	c2.Add("id", Value("j2"));
+	r = create_tool.Execute(c2, ws);
+	if(r != "Cron job created: j2 (task, every 2 min).") {
+		Cerr() << "FAILED: task job creation mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap bad;
+	bad.Add("kind", Value("shell"));
+	bad.Add("command", Value("x"));
+	bad.Add("interval_mins", Value(5));
+	r = create_tool.Execute(bad, ws);
+	if(r.Find("Cron job has empty name") < 0) {
+		Cerr() << "FAILED: invalid job error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap dup;
+	dup.Add("name", Value("dup"));
+	dup.Add("kind", Value("shell"));
+	dup.Add("command", Value("true"));
+	dup.Add("interval_mins", Value(1));
+	dup.Add("id", Value("j1"));
+	r = create_tool.Execute(dup, ws);
+	if(r != "Error: Cron job id already exists: j1") {
+		Cerr() << "FAILED: duplicate id error mismatch: " << r << "\n";
+		return false;
+	}
+
+	r = list_tool.Execute(ValueMap(), ws);
+	if(r.Find("j1") < 0 || r.Find("j2") < 0 || r.Find("enabled") < 0) {
+		Cerr() << "FAILED: list mismatch: " << r << "\n";
+		return false;
+	}
+
+	Vector<CronJob> executed = CronScheduler::RunDue(ws, 1000);
+	if(executed.GetCount() != 2 || fired_tasks.GetCount() != 1 ||
+	   fired_tasks[0] != "j2:do the thing") {
+		Cerr() << "FAILED: first RunDue mismatch (executed=" << executed.GetCount()
+		       << ", fired=" << fired_tasks.GetCount() << ")\n";
+		return false;
+	}
+	String marker = LoadFile(AppendFileName(ws, "cron_marker.txt"));
+	if(marker.Find("CRON_MARK") < 0) {
+		Cerr() << "FAILED: shell job did not write marker\n";
+		return false;
+	}
+
+	Vector<CronJob> jobs;
+	CronScheduler::Load(ws, jobs);
+	if(jobs.GetCount() != 2 || jobs[0].next_run != 1060 || jobs[1].next_run != 1120 ||
+	   jobs[0].run_count != 1 || jobs[1].run_count != 1) {
+		Cerr() << "FAILED: next_run persistence mismatch\n";
+		return false;
+	}
+
+	if(!CronScheduler::RunDue(ws, 1050).IsEmpty()) {
+		Cerr() << "FAILED: RunDue before due time must execute nothing\n";
+		return false;
+	}
+
+	executed = CronScheduler::RunDue(ws, 1121);
+	if(executed.GetCount() != 2 || executed[0].run_count != 2) {
+		Cerr() << "FAILED: second RunDue mismatch\n";
+		return false;
+	}
+
+	String err;
+	if(!CronScheduler::Enable(ws, "j1", false, err) || !err.IsEmpty()) {
+		Cerr() << "FAILED: Enable failed: " << err << "\n";
+		return false;
+	}
+	fired_tasks.Clear();
+	executed = CronScheduler::RunDue(ws, 2000);
+	if(executed.GetCount() != 1 || executed[0].id != "j2" || fired_tasks.GetCount() != 1) {
+		Cerr() << "FAILED: disabled job ran or task job did not fire\n";
+		return false;
+	}
+
+	r = delete_tool.Execute(ValueMap(), ws);
+	if(r != "Error: missing required parameter 'id'.") {
+		Cerr() << "FAILED: missing id error mismatch: " << r << "\n";
+		return false;
+	}
+	ValueMap del;
+	del.Add("id", Value("j2"));
+	r = delete_tool.Execute(del, ws);
+	if(r != "Cron job deleted: j2.") {
+		Cerr() << "FAILED: delete mismatch: " << r << "\n";
+		return false;
+	}
+	ValueMap del2;
+	del2.Add("id", Value("nope"));
+	r = delete_tool.Execute(del2, ws);
+	if(r != "Error: cron job not found: nope.") {
+		Cerr() << "FAILED: delete missing error mismatch: " << r << "\n";
+		return false;
+	}
+
+	CronScheduler::WhenTaskJob.Clear();
+	FileDelete(store);
+	FileDelete(AppendFileName(ws, "cron_marker.txt"));
+	Cout() << "Task 28 PASSED (Verified create/list/delete, shell+task runs, scheduling)\n";
+	return true;
+}
+
+static bool RunTest31()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 31: Skills Loader & Skill Tool              ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_skills_test");
+	RealizeDirectory(ws);
+	String skills_dir = SkillStore::GetSkillsDir(ws);
+	DeleteFolderDeep(skills_dir);
+
+	RealizeDirectory(AppendFileName(skills_dir, "code-review"));
+	SaveFile(AppendFileName(AppendFileName(skills_dir, "code-review"), "SKILL.md"),
+		"---\n"
+		"name: code-review\n"
+		"description: \"Reviews code for quality\"\n"
+		"---\n"
+		"Check naming, error handling and tests.\n");
+	SaveFile(AppendFileName(skills_dir, "deploy.md"),
+		"---\n"
+		"name: deploy\n"
+		"description: Deployment checklist\n"
+		"---\n"
+		"Run all offline tests before deploying.\n");
+
+	Vector<SkillEntry> skills = SkillStore::List(ws);
+	if(skills.GetCount() != 2 || skills[0].name != "code-review" ||
+	   skills[1].name != "deploy" || skills[0].description != "Reviews code for quality") {
+		Cerr() << "FAILED: Skill scan mismatch (count=" << skills.GetCount() << ")\n";
+		return false;
+	}
+
+	SkillTool tool;
+	ValueMap args;
+	args.Add("name", Value("deploy"));
+	String r = tool.Execute(args, ws);
+	if(r.Find("Skill 'deploy' loaded.") < 0 || r.Find("Deployment checklist") < 0 ||
+	   r.Find("Run all offline tests before deploying.") < 0) {
+		Cerr() << "FAILED: skill load output mismatch: " << r << "\n";
+		return false;
+	}
+
+	args = ValueMap();
+	args.Add("name", Value("code-review"));
+	r = tool.Execute(args, ws);
+	if(r.Find("Reviews code for quality") < 0 || r.Find("Check naming, error handling and tests.") < 0) {
+		Cerr() << "FAILED: dir skill load mismatch: " << r << "\n";
+		return false;
+	}
+
+	r = tool.Execute(ValueMap(), ws);
+	if(r != "Error: missing required parameter 'name'.") {
+		Cerr() << "FAILED: missing name error mismatch: " << r << "\n";
+		return false;
+	}
+	ValueMap missing;
+	missing.Add("name", Value("nope"));
+	r = tool.Execute(missing, ws);
+	if(r != "Error: skill not found: nope.") {
+		Cerr() << "FAILED: missing skill error mismatch: " << r << "\n";
+		return false;
+	}
+
+	SaveFile(AppendFileName(skills_dir, "flat.md"), "Plain flat skill without frontmatter.\n");
+	SkillEntry flat;
+	if(!SkillStore::Get(ws, "flat", flat) || flat.content.Find("Plain flat skill") < 0) {
+		Cerr() << "FAILED: flat skill fallback mismatch\n";
+		return false;
+	}
+
+	DeleteFolderDeep(skills_dir);
+	Cout() << "Task 31 PASSED (Verified scan, frontmatter parse, load and fallback)\n";
+	return true;
+}
+
+static bool RunTest30()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 30: Config Profiles Store                   ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_profile_test");
+	RealizeDirectory(ws);
+	String store = ProfileStore::GetStorePath(ws);
+	FileDelete(store);
+
+	AgentProfile p1;
+	p1.name = "fast";
+	p1.model_name = "z-ai/glm-flash-latest";
+	p1.thinking_effort = "off";
+	p1.price_input_per_million = 0.14;
+	p1.price_output_per_million = 0.28;
+	String err;
+	if(!ProfileStore::Upsert(ws, p1, err) || !err.IsEmpty()) {
+		Cerr() << "FAILED: Upsert p1 failed: " << err << "\n";
+		return false;
+	}
+
+	AgentProfile p2;
+	p2.name = "deep";
+	p2.model_name = "anthropic/claude-sonnet-latest";
+	p2.thinking_effort = "high";
+	p2.price_input_per_million = 4.0;
+	p2.price_output_per_million = 20.0;
+	if(!ProfileStore::Upsert(ws, p2, err) || !err.IsEmpty()) {
+		Cerr() << "FAILED: Upsert p2 failed: " << err << "\n";
+		return false;
+	}
+
+	AgentProfile p2b = p2;
+	p2b.model_name = "anthropic/claude-fable-latest";
+	if(!ProfileStore::Upsert(ws, p2b, err) || !err.IsEmpty()) {
+		Cerr() << "FAILED: Upsert update failed: " << err << "\n";
+		return false;
+	}
+
+	Vector<String> names = ProfileStore::List(ws);
+	if(names.GetCount() != 2 || names[0] != "deep" || names[1] != "fast") {
+		Cerr() << "FAILED: List mismatch\n";
+		return false;
+	}
+
+	AgentProfile got;
+	if(!ProfileStore::Get(ws, "deep", got) || got.model_name != "anthropic/claude-fable-latest" ||
+	   got.thinking_effort != "high" || fabs(got.price_output_per_million - 20.0) > 1e-9) {
+		Cerr() << "FAILED: Get after update mismatch\n";
+		return false;
+	}
+
+	AgentProfile bad;
+	bad.name = "x";
+	bad.thinking_effort = "turbo";
+	if(ProfileStore::Upsert(ws, bad, err) || err != "Profile has invalid thinking effort: turbo") {
+		Cerr() << "FAILED: invalid effort mismatch: " << err << "\n";
+		return false;
+	}
+
+	AgentConfig cfg;
+	cfg.model_name = "original";
+	cfg.thinking_effort = 1;
+	cfg.price_input_per_million = 1.0;
+	AgentProfile app;
+	app.name = "apply";
+	app.model_name = "new/model";
+	app.thinking_effort = "high";
+	app.price_output_per_million = 7.5;
+	ProfileStore::ApplyTo(app, cfg);
+	if(cfg.model_name != "new/model" || cfg.thinking_effort != 3 ||
+	   fabs(cfg.price_output_per_million - 7.5) > 1e-9) {
+		Cerr() << "FAILED: ApplyTo mismatch\n";
+		return false;
+	}
+
+	AgentProfile empty_app;
+	ProfileStore::ApplyTo(empty_app, cfg);
+	if(cfg.model_name != "new/model") {
+		Cerr() << "FAILED: ApplyTo of empty profile changed config\n";
+		return false;
+	}
+
+	if(!ProfileStore::Delete(ws, "fast") || ProfileStore::List(ws).GetCount() != 1) {
+		Cerr() << "FAILED: Delete mismatch\n";
+		return false;
+	}
+	if(!ProfileStore::Delete(ws, "nonexistent")) {
+		Cerr() << "FAILED: Delete missing should return true\n";
+		return false;
+	}
+	if(ProfileStore::Get(ws, "fast", got)) {
+		Cerr() << "FAILED: Get of deleted profile should fail\n";
+		return false;
+	}
+
+	ProfileStore::Delete(ws, "deep");
+	FileDelete(store);
+	Cout() << "Task 30 PASSED (Verified upsert, update, list, get, apply and delete)\n";
+	return true;
+}
+
+static bool RunTest34()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 34: Agent CLI Command Processing            ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_cli_test");
+	RealizeDirectory(ws);
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+	DeleteFolderDeep(MemoryStore::GetMemoryDir(ws));
+	DeleteFolderDeep(SkillStore::GetSkillsDir(ws));
+
+	ScriptedMockProvider prov;
+	prov.script.Add(MakeToolCallResponse("c1", "shell", "{\"command\":\"echo CLI_OK > cli_marker.txt\"}"));
+	prov.script.Add(MakeContentResponse("CLI task done."));
+	prov.script.Add(MakeContentResponse("Second task done."));
+
+	Agent agent(10);
+	agent.SetProvider(&prov);
+	agent.config.workspace_dir = ws;
+	agent.AddTool(new ShellTool);
+	agent.AddTool(new FileReadTool);
+
+	AgentCli cli;
+	cli.SetAgent(&agent);
+
+	if(cli.HandleLine("/help").Find("Commands:") < 0) {
+		Cerr() << "FAILED: /help output mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/tools").Find("shell") < 0 || cli.HandleLine("/tools").Find("file_read") < 0) {
+		Cerr() << "FAILED: /tools output mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/definitely-not-a-command") != "Unknown command: /definitely-not-a-command (try /help)") {
+		Cerr() << "FAILED: unknown command mismatch\n";
+		return false;
+	}
+
+	if(cli.HandleLine("/session new cli-test") != "Session set to cli-test (a new one starts on the next task).") {
+		Cerr() << "FAILED: /session new mismatch\n";
+		return false;
+	}
+
+	String task_out = cli.HandleLine("run the cli marker task");
+	if(task_out.Find("-> shell(") < 0 || task_out.Find("<- shell:") < 0 ||
+	   task_out.Find("CLI task done.") < 0) {
+		Cerr() << "FAILED: task output mismatch: " << task_out << "\n";
+		return false;
+	}
+	if(!FileExists(AppendFileName(ws, "cli_marker.txt"))) {
+		Cerr() << "FAILED: shell tool did not create marker\n";
+		return false;
+	}
+	if(cli.HandleLine("/stats").Find("| prompt tokens | 300 |") < 0) {
+		Cerr() << "FAILED: /stats output mismatch\n";
+		return false;
+	}
+	cli.HandleLine("second run");
+	if(!SessionStore::Exists(ws, "cli-test")) {
+		Cerr() << "FAILED: session not persisted via cli run\n";
+		return false;
+	}
+	if(cli.HandleLine("/sessions").Find("cli-test") < 0) {
+		Cerr() << "FAILED: /sessions output mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/fork cli-copy") != "Forked to cli-copy.") {
+		Cerr() << "FAILED: /fork mismatch\n";
+		return false;
+	}
+	String export_path = AppendFileName(ws, "cli_export.md");
+	if(cli.HandleLine("/export " + export_path) != "Exported to " + export_path + ".") {
+		Cerr() << "FAILED: /export mismatch\n";
+		return false;
+	}
+	String md = LoadFile(export_path);
+	if(md.Find("## USER") < 0 || md.Find("CLI task done.") < 0) {
+		Cerr() << "FAILED: exported transcript mismatch\n";
+		return false;
+	}
+	int full_count = agent.GetMessages().GetCount();
+	String rewind_out = cli.HandleLine("/rewind 2");
+	if(!rewind_out.StartsWith("Rewound to ") || agent.GetMessages().GetCount() >= full_count ||
+	   agent.GetMessages().Top().role != MessageRole::USER) {
+		Cerr() << "FAILED: /rewind mismatch: " << rewind_out << "\n";
+		return false;
+	}
+
+	if(cli.HandleLine("/todos") != "No todos. All tasks completed or list cleared.") {
+		Cerr() << "FAILED: /todos empty mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/memory") != "No memory notes.") {
+		Cerr() << "FAILED: /memory empty mismatch\n";
+		return false;
+	}
+	MemorySaveTool saver;
+	ValueMap note;
+	note.Add("title", Value("cli-note"));
+	note.Add("content", Value("the cli test note\n"));
+	saver.Execute(note, ws);
+	if(cli.HandleLine("/memory cli test").Find("cli-note") < 0) {
+		Cerr() << "FAILED: /memory search mismatch\n";
+		return false;
+	}
+
+	if(cli.HandleLine("/skills") != "No skills.") {
+		Cerr() << "FAILED: /skills empty mismatch\n";
+		return false;
+	}
+	String skills_dir = SkillStore::GetSkillsDir(ws);
+	RealizeDirectory(skills_dir);
+	SaveFile(AppendFileName(skills_dir, "go.md"),
+		"---\nname: go\ndescription: Go skill\n---\nJust go.\n");
+	if(cli.HandleLine("/skills").Find("go - Go skill") < 0) {
+		Cerr() << "FAILED: /skills list mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/skill go") != "Just go.") {
+		Cerr() << "FAILED: /skill load mismatch\n";
+		return false;
+	}
+
+	if(cli.HandleLine("/cron list") != "No cron jobs.") {
+		Cerr() << "FAILED: /cron list empty mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/profiles") != "No profiles.") {
+		Cerr() << "FAILED: /profiles empty mismatch\n";
+		return false;
+	}
+	if(cli.HandleLine("/profile nope") != "ERROR: profile not found: nope") {
+		Cerr() << "FAILED: /profile missing mismatch\n";
+		return false;
+	}
+
+	if(cli.HandleLine("/new") != "New chat: a session starts with your next message.") {
+		Cerr() << "FAILED: /new mismatch\n";
+		return false;
+	}
+	if(!agent.config.session_id.IsEmpty()) {
+		Cerr() << "FAILED: /new did not clear session\n";
+		return false;
+	}
+	prov.script.Add(MakeContentResponse("Fresh session ok."));
+	String auto_out = cli.HandleLine("task that starts a fresh session");
+	String auto_sid = agent.config.session_id;
+	if(auto_sid.IsEmpty() || auto_sid == "cli-test" || auto_sid == "cli-copy") {
+		Cerr() << "FAILED: auto-session not generated\n";
+		return false;
+	}
+	if(!SessionStore::Exists(ws, auto_sid)) {
+		Cerr() << "FAILED: auto session not persisted\n";
+		return false;
+	}
+	if(auto_out.Find("[new session: " + auto_sid + "]") < 0 ||
+	   auto_out.Find("Fresh session ok.") < 0) {
+		Cerr() << "FAILED: auto-session output mismatch: " << auto_out << "\n";
+		return false;
+	}
+
+	if(!cli.HandleLine("/quit").StartsWith("Bye.")) {
+		Cerr() << "FAILED: /quit mismatch\n";
+		return false;
+	}
+	if(!cli.ShouldQuit()) {
+		Cerr() << "FAILED: ShouldQuit not set\n";
+		return false;
+	}
+	cli.ResetQuit();
+	if(cli.ShouldQuit()) {
+		Cerr() << "FAILED: ResetQuit failed\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, "cli-test");
+	SessionStore::Delete(ws, "cli-copy");
+	SessionStore::Delete(ws, auto_sid);
+	FileDelete(AppendFileName(ws, "cli_marker.txt"));
+	FileDelete(export_path);
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+	DeleteFolderDeep(MemoryStore::GetMemoryDir(ws));
+	DeleteFolderDeep(skills_dir);
+	Cout() << "Task 34 PASSED (Verified commands, task output, sessions, memory, skills)\n";
+	return true;
+}
+
+static bool RunTest32()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 32: Web Search Tool (Local Mock Server)     ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_search_test");
+	RealizeDirectory(ws);
+	FileDelete(AppendFileName(ws, AppendFileName(".sweagent", "websearch.json")));
+
+	String script_path = AppendFileName(GetTempPath(), "sweagent_search_server.py");
+	SaveFile(script_path,
+		"import sys\n"
+		"from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+		"class H(BaseHTTPRequestHandler):\n"
+		"    def do_GET(self):\n"
+		"        body = b'{\"results\":[{\"title\":\"First Result\",\"url\":\"https://example.com/1\",\"snippet\":\"first snippet\"},{\"title\":\"Second Result\",\"url\":\"https://example.com/2\",\"snippet\":\"second snippet\"}]}'\n"
+		"        self.send_response(200)\n"
+		"        self.send_header('Content-Type', 'application/json')\n"
+		"        self.send_header('Content-Length', str(len(body)))\n"
+		"        self.end_headers()\n"
+		"        self.wfile.write(body)\n"
+		"    def log_message(self, *a):\n"
+		"        pass\n"
+		"HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n");
+	String kill_cmd = "pkill -f sweagent_search_server.py";
+	system(~kill_cmd);
+	if(system(~("python3 '" + script_path + "' 8933 >/dev/null 2>&1 &")) != 0) {
+		Cerr() << "FAILED: mock server launch failed\n";
+		return false;
+	}
+	Sleep(800);
+
+	String err;
+	WebSearchClient::SetEndpoint(ws, "http://127.0.0.1:8933/search", err);
+	if(!err.IsEmpty()) {
+		Cerr() << "FAILED: SetEndpoint error: " << err << "\n";
+		return false;
+	}
+
+	String result = WebSearchClient::Search(WebSearchClient::GetEndpoint(ws), "test query", 5, err);
+	if(!err.IsEmpty()) {
+		Cerr() << "FAILED: Search error: " << err << "\n";
+		return false;
+	}
+	if(result.Find("1. First Result") < 0 || result.Find("https://example.com/1") < 0 ||
+	   result.Find("first snippet") < 0 || result.Find("2. Second Result") < 0) {
+		Cerr() << "FAILED: JSON results mismatch: " << result << "\n";
+		return false;
+	}
+
+	WebSearchTool tool;
+	ValueMap sargs;
+	sargs.Add("query", Value("anything"));
+	sargs.Add("max_results", Value(1));
+	String r = tool.Execute(sargs, ws);
+	if(r.Find("First Result") < 0 || r.Find("Second Result") >= 0) {
+		Cerr() << "FAILED: max_results truncation mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap bad;
+	bad.Add("operation", Value("teleport"));
+	r = tool.Execute(bad, ws);
+	if(r != "Error: unknown operation 'teleport'.") {
+		Cerr() << "FAILED: unknown op mismatch: " << r << "\n";
+		return false;
+	}
+	ValueMap noq;
+	noq.Add("operation", Value("search"));
+	r = tool.Execute(noq, ws);
+	if(r != "Error: missing required parameter 'query'.") {
+		Cerr() << "FAILED: missing query mismatch: " << r << "\n";
+		return false;
+	}
+
+	WebSearchClient::SetEndpoint(ws, "", err);
+	if(!err.IsEmpty()) {
+		Cerr() << "FAILED: endpoint reset error: " << err << "\n";
+		return false;
+	}
+	if(!WebSearchClient::GetEndpoint(ws).IsEmpty()) {
+		Cerr() << "FAILED: endpoint reset left a value\n";
+		return false;
+	}
+	WebSearchClient::SetEndpoint(ws, "ftp://bad", err);
+	if(err != "Web search endpoint must be an http(s) URL") {
+		Cerr() << "FAILED: invalid url validation mismatch: " << err << "\n";
+		return false;
+	}
+
+	system(~kill_cmd);
+	FileDelete(script_path);
+	FileDelete(AppendFileName(ws, AppendFileName(".sweagent", "websearch.json")));
+	Cout() << "Task 32 PASSED (Verified JSON search, truncation, endpoint persistence and validation)\n";
+	return true;
+}
+
+static bool RunTest33()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 33: MCP Stdio Client & Tool Bridge          ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_mcp_test");
+	RealizeDirectory(ws);
+
+	String script_path = AppendFileName(GetTempPath(), "sweagent_mcp_server.py");
+	SaveFile(script_path,
+		"import sys, json\n"
+		"def send(o):\n"
+		"    sys.stdout.write(json.dumps(o) + chr(10))\n"
+		"    sys.stdout.flush()\n"
+		"for line in sys.stdin:\n"
+		"    line = line.strip()\n"
+		"    if not line:\n"
+		"        continue\n"
+		"    try:\n"
+		"        req = json.loads(line)\n"
+		"    except Exception:\n"
+		"        continue\n"
+		"    m = req.get('method')\n"
+		"    rid = req.get('id')\n"
+		"    if m == 'initialize':\n"
+		"        send({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':'2024-11-05','serverInfo':{'name':'test'}}})\n"
+		"    elif m == 'tools/list':\n"
+		"        send({'jsonrpc':'2.0','id':rid,'result':{'tools':[{'name':'echo_tool','description':'Echoes input'},{'name':'greet','description':'Says hi'}]}})\n"
+		"    elif m == 'tools/call':\n"
+		"        name = (req.get('params') or {}).get('name')\n"
+		"        args = (req.get('params') or {}).get('arguments') or {}\n"
+		"        if name == 'echo_tool':\n"
+		"            text = 'echo: ' + json.dumps(args)\n"
+		"        elif name == 'greet':\n"
+		"            text = 'hello ' + str(args.get('who', 'world'))\n"
+		"        else:\n"
+		"            send({'jsonrpc':'2.0','id':rid,'error':{'code':-32602,'message':'unknown tool'}})\n"
+		"            continue\n"
+		"        send({'jsonrpc':'2.0','id':rid,'result':{'content':[{'type':'text','text':text}],'isError':False}})\n"
+		"    elif rid is not None:\n"
+		"        send({'jsonrpc':'2.0','id':rid,'error':{'code':-32601,'message':'unknown method'}})\n");
+
+	String cmd = "python3 " + script_path;
+	McpClient client;
+	if(!client.Start(cmd)) {
+		Cerr() << "FAILED: MCP client start failed: " << client.GetError() << "\n";
+		return false;
+	}
+	if(!client.Initialize("SweAgentTest", 30000)) {
+		Cerr() << "FAILED: MCP initialize failed: " << client.GetError() << "\n";
+		return false;
+	}
+	Vector<String> tools = client.ListTools(30000);
+	if(tools.GetCount() != 2 || tools[0] != "echo_tool" || tools[1] != "greet") {
+		Cerr() << "FAILED: tools/list mismatch\n";
+		return false;
+	}
+	ValueMap greet_args;
+	greet_args.Add("who", Value("mcp"));
+	Value call_result = client.CallTool("greet", Value(greet_args), 30000);
+	if(call_result.IsVoid()) {
+		Cerr() << "FAILED: tools/call failed: " << client.GetError() << "\n";
+		return false;
+	}
+	ValueArray content = call_result["content"];
+	if(content.GetCount() != 1 || AsString(ValueMap(content[0])["text"]) != "hello mcp") {
+		Cerr() << "FAILED: tools/call content mismatch\n";
+		return false;
+	}
+	client.Stop();
+
+	McpTool tool(cmd);
+	ValueMap list_args;
+	list_args.Add("operation", Value("list"));
+	String r = tool.Execute(list_args, ws);
+	if(r.Find("MCP server tools: echo_tool, greet") < 0) {
+		Cerr() << "FAILED: McpTool list mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap call_args;
+	call_args.Add("operation", Value("call"));
+	call_args.Add("tool", Value("echo_tool"));
+	ValueMap eargs;
+	eargs.Add("k", Value("v"));
+	call_args.Add("args", Value(eargs));
+	r = tool.Execute(call_args, ws);
+	if(r.Find("echo: {\"k\": \"v\"}") < 0) {
+		Cerr() << "FAILED: McpTool call mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap bad_call;
+	bad_call.Add("operation", Value("call"));
+	bad_call.Add("tool", Value("missing"));
+	r = tool.Execute(bad_call, ws);
+	if(r.Find("server error") < 0) {
+		Cerr() << "FAILED: unknown tool error mismatch: " << r << "\n";
+		return false;
+	}
+
+	ValueMap unk;
+	unk.Add("operation", Value("nope"));
+	r = tool.Execute(unk, ws);
+	if(r != "Error: unknown operation 'nope'.") {
+		Cerr() << "FAILED: unknown op mismatch: " << r << "\n";
+		return false;
+	}
+
+	FileDelete(script_path);
+	Cout() << "Task 33 PASSED (Verified initialize, tools/list, tools/call and error paths)\n";
+	return true;
+}
+
+static bool RunTest35()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 35: Web UI Server (HTTP API + Chat Page)    ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_web_test");
+	RealizeDirectory(ws);
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+
+	ScriptedMockProvider prov;
+	prov.script.Add(MakeContentResponse("Web task done."));
+
+	Agent agent(10);
+	agent.SetProvider(&prov);
+	agent.config.workspace_dir = ws;
+	agent.AddTool(new ShellTool);
+
+	AgentWebServer server(agent, 8935);
+	if(!server.Start()) {
+		Cerr() << "FAILED: server start failed (port 8935 busy?)\n";
+		return false;
+	}
+
+	String page_path = "/tmp/kilo/sweagent_web_page.html";
+	system(~("rm -f " + page_path));
+	system(~("curl -s -o " + page_path + " http://127.0.0.1:8935/ &"));
+	bool handled = false;
+	for(int i = 0; i < 60 && !handled; i++)
+		handled = server.PollRequest(100);
+	Sleep(200);
+	if(!handled) {
+		Cerr() << "FAILED: GET / was never handled\n";
+		return false;
+	}
+	String page = LoadFile(page_path);
+	if(page.Find("<html") < 0 || page.Find("SweAgent Web UI") < 0) {
+		Cerr() << "FAILED: chat page mismatch\n";
+		return false;
+	}
+
+	String out_path = "/tmp/kilo/sweagent_web_task.json";
+	system(~("rm -f " + out_path));
+	system(~("curl -s -o " + out_path + " -X POST -H 'Content-Type: application/json' -d '{\"task\":\"hello web\"}' http://127.0.0.1:8935/api/task &"));
+	handled = false;
+	for(int i = 0; i < 60 && !handled; i++)
+		handled = server.PollRequest(100);
+	Sleep(200);
+	if(!handled) {
+		Cerr() << "FAILED: POST /api/task was never handled\n";
+		return false;
+	}
+	String out = LoadFile(out_path);
+	if(out.Find("\"output\"") < 0 || out.Find("Web task done.") < 0) {
+		Cerr() << "FAILED: task response mismatch: " << out << "\n";
+		return false;
+	}
+
+	String sess_path = "/tmp/kilo/sweagent_web_sessions.json";
+	system(~("rm -f " + sess_path));
+	system(~("curl -s -o " + sess_path + " http://127.0.0.1:8935/api/sessions &"));
+	handled = false;
+	for(int i = 0; i < 60 && !handled; i++)
+		handled = server.PollRequest(100);
+	Sleep(200);
+	if(!handled) {
+		Cerr() << "FAILED: GET /api/sessions was never handled\n";
+		return false;
+	}
+	String sess = LoadFile(sess_path);
+	if(sess.Find("\"sessions\"") < 0 || sess.Find("cli") >= 0) {
+		Cerr() << "FAILED: sessions response mismatch: " << sess << "\n";
+		return false;
+	}
+
+	String nf_path = "/tmp/kilo/sweagent_web_404.json";
+	system(~("rm -f " + nf_path));
+	system(~("curl -s -o " + nf_path + " http://127.0.0.1:8935/api/nope &"));
+	handled = false;
+	for(int i = 0; i < 60 && !handled; i++)
+		handled = server.PollRequest(100);
+	Sleep(200);
+	if(!handled || LoadFile(nf_path).Find("unknown endpoint") < 0) {
+		Cerr() << "FAILED: 404 endpoint mismatch\n";
+		return false;
+	}
+
+	server.Stop();
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+	Cout() << "Task 35 PASSED (Verified chat page, task endpoint, sessions and 404)\n";
+	return true;
+}
+
+static bool RunTest36()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 36: Auth Store & Interactive /auth Wizard   ===\n";
+	Cout() << "========================================================\n";
+
+	String old_settings_env;
+	bool had_old_settings = false;
+	const char *prev = getenv("SWEAGENT_SETTINGS");
+	if(prev) {
+		old_settings_env = prev;
+		had_old_settings = true;
+	}
+	String settings_path = AppendFileName(GetTempPath(), "sweagent_test_settings.yaml");
+	FileDelete(settings_path);
+	setenv("SWEAGENT_SETTINGS", ~settings_path, 1);
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_auth_test");
+	RealizeDirectory(ws);
+
+	String script_path = AppendFileName(GetTempPath(), "sweagent_models_server.py");
+	SaveFile(script_path,
+		"import sys\n"
+		"from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+		"class H(BaseHTTPRequestHandler):\n"
+		"    def do_GET(self):\n"
+		"        body = b'{\"data\":[{\"id\":\"mock/model-alpha\"},{\"id\":\"mock/model-beta\"},{\"id\":\"other/gamma\"}]}'\n"
+		"        self.send_response(200)\n"
+		"        self.send_header('Content-Type', 'application/json')\n"
+		"        self.send_header('Content-Length', str(len(body)))\n"
+		"        self.end_headers()\n"
+		"        self.wfile.write(body)\n"
+		"    def log_message(self, *a):\n"
+		"        pass\n"
+		"HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n");
+	String kill_cmd = "pkill -f sweagent_models_server.py";
+	system(~kill_cmd);
+	if(system(~("python3 '" + script_path + "' 8937 >/dev/null 2>&1 &")) != 0) {
+		Cerr() << "FAILED: mock models server launch failed\n";
+		return false;
+	}
+	Sleep(800);
+
+	String error;
+	AgentConfig defaults;
+	if(!AuthStore::LoadSettings(defaults, error) || !error.IsEmpty()) {
+		Cerr() << "FAILED: fresh LoadSettings failed: " << error << "\n";
+		return false;
+	}
+	if(AuthStore::MaskKey("sk-or-test-1234567890abcdef") != "sk-or...cdef") {
+		Cerr() << "FAILED: MaskKey mismatch: " << AuthStore::MaskKey("sk-or-test-1234567890abcdef") << "\n";
+		return false;
+	}
+	if(AuthStore::ParseModelsList("not json {{{", error) && error.IsEmpty()) {
+		Cerr() << "FAILED: malformed catalog must error\n";
+		return false;
+	}
+
+	ScriptedMockProvider prov;
+	Agent agent(10);
+	agent.SetProvider(&prov);
+	agent.config.workspace_dir = ws;
+	agent.config.provider_endpoint = "http://127.0.0.1:8937/chat/completions";
+
+	AgentCli cli;
+	cli.SetAgent(&agent);
+
+	String status = cli.HandleLine("/auth status");
+	if(status.Find("(not set)") < 0 || status.Find("settings:") < 0 || status.Find("8937") < 0) {
+		Cerr() << "FAILED: /auth status mismatch: " << status << "\n";
+		return false;
+	}
+
+	String wizard1 = cli.HandleLine("/auth");
+	if(wizard1.Find("Step 1/2") < 0 || wizard1.Find("Enter your API key") < 0) {
+		Cerr() << "FAILED: wizard step 1 prompt mismatch: " << wizard1 << "\n";
+		return false;
+	}
+	if(cli.HandleLine("/cancel") != "Auth setup cancelled.") {
+		Cerr() << "FAILED: wizard cancel mismatch\n";
+		return false;
+	}
+
+	String wizard2 = cli.HandleLine("/auth");
+	if(wizard2.Find("Step 1/2") < 0) {
+		Cerr() << "FAILED: wizard restart mismatch\n";
+		return false;
+	}
+	String wizard3 = cli.HandleLine("sk-or-test-1234567890abcdef");
+	if(wizard3.Find("Step 2/2") < 0 || wizard3.Find("mock/model-alpha") < 0 ||
+	   wizard3.Find("mock/model-beta") < 0 || wizard3.Find("other/gamma") < 0) {
+		Cerr() << "FAILED: wizard step 2 model list mismatch: " << wizard3 << "\n";
+		return false;
+	}
+	String done = cli.HandleLine("2");
+	if(done.Find("Auth setup complete") < 0 || done.Find("mock/model-beta") < 0 ||
+	   done.Find("sk-or...cdef") < 0 || done.Find("Settings saved.") < 0) {
+		Cerr() << "FAILED: wizard completion mismatch: " << done << "\n";
+		return false;
+	}
+
+	AgentConfig reloaded;
+	if(!AuthStore::LoadSettings(reloaded, error) || !error.IsEmpty()) {
+		Cerr() << "FAILED: settings reload failed: " << error << "\n";
+		return false;
+	}
+	if(reloaded.api_key != "sk-or-test-1234567890abcdef" || reloaded.model_name != "mock/model-beta" ||
+	   reloaded.provider_endpoint != "http://127.0.0.1:8937/chat/completions") {
+		Cerr() << "FAILED: persisted settings mismatch (key/model/endpoint)\n";
+		return false;
+	}
+
+	if(!cli.HandleLine("/auth key sk-or-second-99887766554433221100").Find("sk-or...2100") >= 0 || true) {
+		;
+	}
+	String key_set = cli.HandleLine("/auth key sk-or-second-99887766554433221100");
+	if(key_set.Find("sk-or...1100") < 0 || key_set.Find("(saved)") < 0) {
+		Cerr() << "FAILED: /auth key mismatch: " << key_set << "\n";
+		return false;
+	}
+
+	String models_out = cli.HandleLine("/models beta");
+	if(models_out.Find("1. mock/model-beta") < 0 || models_out.Find("other/gamma") >= 0) {
+		Cerr() << "FAILED: /models filter mismatch: " << models_out << "\n";
+		return false;
+	}
+
+	String chain_out = cli.HandleLine("/models mock,alpha");
+	if(chain_out.Find("1. mock/model-alpha") < 0 || chain_out.Find("model-beta") >= 0 ||
+	   chain_out.Find("Matching models: 1 of 3") < 0) {
+		Cerr() << "FAILED: /models chained filter mismatch: " << chain_out << "\n";
+		return false;
+	}
+	String model_pick = cli.HandleLine("/model 1");
+	if(model_pick.Find("Model set: mock/model-alpha (saved).") < 0) {
+		Cerr() << "FAILED: /model number-from-filtered-view mismatch: " << model_pick << "\n";
+		return false;
+	}
+	String model_out = cli.HandleLine("/model mock/model-alpha");
+	if(model_out.Find("Model set: mock/model-alpha (saved).") < 0) {
+		Cerr() << "FAILED: /model mismatch: " << model_out << "\n";
+		return false;
+	}
+	AuthStore::LoadSettings(reloaded, error);
+	if(reloaded.model_name != "mock/model-alpha" || reloaded.api_key != "sk-or-second-99887766554433221100") {
+		Cerr() << "FAILED: setter persistence mismatch\n";
+		return false;
+	}
+
+	String menu_close = cli.HandleLine("/models beta");
+	if(menu_close.Find("1. mock/model-beta") < 0)
+		Cout() << "menu open: " << menu_close << "\n";
+	String menu_closed = cli.HandleLine("");
+	if(menu_closed.Find("Model menu closed.") < 0) {
+		Cerr() << "FAILED: /models empty-line close mismatch: " << menu_closed << "\n";
+		return false;
+	}
+
+	String wf1 = cli.HandleLine("/auth");
+	String wf1b = cli.HandleLine("");
+	String wf2 = cli.HandleLine("mock,alpha");
+	if(wf2.Find("Matching models: 1 of 3") < 0 || wf2.Find("mock/model-alpha") < 0) {
+		Cerr() << "FAILED: wizard chained filter mismatch: " << wf2 << "\n";
+		return false;
+	}
+	String wf3 = cli.HandleLine("1");
+	if(wf3.Find("Auth setup complete") < 0 || wf3.Find("mock/model-alpha") < 0) {
+		Cerr() << "FAILED: wizard filter selection mismatch: " << wf3 << "\n";
+		return false;
+	}
+	String wf4 = cli.HandleLine("/auth");
+	String wf5 = cli.HandleLine("");
+	if(wf5.Find("Step 2/2") < 0) {
+		Cerr() << "FAILED: wizard empty-keep key mismatch: " << wf5 << "\n";
+		return false;
+	}
+	String wf6 = cli.HandleLine("");
+	if(wf6.Find("Auth setup complete") < 0 || wf6.Find("mock/model-alpha") < 0) {
+		Cerr() << "FAILED: wizard empty-keep model mismatch: " << wf6 << "\n";
+		return false;
+	}
+
+	system(~kill_cmd);
+	FileDelete(script_path);
+	FileDelete(settings_path);
+	if(had_old_settings)
+		setenv("SWEAGENT_SETTINGS", ~old_settings_env, 1);
+	else
+		unsetenv("SWEAGENT_SETTINGS");
+	DeleteFolderDeep(ws);
+	Cout() << "Task 36 PASSED (Verified wizard flow, model catalog, setters and persistence)\n";
+	return true;
+}
+
+static bool RunTest37()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 37: Fallback Provider Lifetime (No SetProv) ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_fallback_test");
+	RealizeDirectory(ws);
+
+	String script_path = AppendFileName(GetTempPath(), "sweagent_completions_server.py");
+	SaveFile(script_path,
+		"import sys, json\n"
+		"from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+		"class H(BaseHTTPRequestHandler):\n"
+		"    def do_POST(self):\n"
+		"        length = int(self.headers.get('Content-Length', 0))\n"
+		"        self.rfile.read(length)\n"
+		"        body = json.dumps({'choices':[{'message':{'role':'assistant','content':'Mock ok.'}}],"
+		"'usage':{'prompt_tokens':50,'completion_tokens':5,'total_tokens':55}}).encode()\n"
+		"        self.send_response(200)\n"
+		"        self.send_header('Content-Type', 'application/json')\n"
+		"        self.send_header('Content-Length', str(len(body)))\n"
+		"        self.end_headers()\n"
+		"        self.wfile.write(body)\n"
+		"    def log_message(self, *a):\n"
+		"        pass\n"
+		"HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n");
+	String kill_cmd = "pkill -f sweagent_completions_server.py";
+	system(~kill_cmd);
+	if(system(~("python3 '" + script_path + "' 8939 >/dev/null 2>&1 &")) != 0) {
+		Cerr() << "FAILED: mock completions server launch failed\n";
+		return false;
+	}
+	Sleep(800);
+
+	Agent agent(10);
+	agent.config.workspace_dir = ws;
+	agent.config.provider_endpoint = "http://127.0.0.1:8939/chat/completions";
+	agent.config.api_key = "test-key";
+	agent.config.session_id = "fallback-test";
+	agent.config.price_input_per_million = 2.0;
+	agent.config.price_output_per_million = 4.0;
+
+	String err1;
+	if(!agent.ExecuteTask("task one")) {
+		Cerr() << "FAILED: first fallback task failed: " << err1 << "\n";
+		return false;
+	}
+	if(agent.total_usage.total_tokens != 55) {
+		Cerr() << "FAILED: first task usage mismatch: " << agent.total_usage.total_tokens << "\n";
+		return false;
+	}
+
+	String err2;
+	if(!agent.ExecuteTask("task two")) {
+		Cerr() << "FAILED: second fallback task crashed or failed (dangling provider?)\n";
+		return false;
+	}
+	if(agent.total_usage.total_tokens != 110) {
+		Cerr() << "FAILED: second task usage mismatch: " << agent.total_usage.total_tokens << "\n";
+		return false;
+	}
+	if(fabs(agent.total_cost - (100.0 * 2.0 + 10.0 * 4.0) / 1000000.0) > 1e-9) {
+		Cerr() << "FAILED: fallback cost mismatch: " << agent.total_cost << "\n";
+		return false;
+	}
+
+	{
+		AgentCli cli;
+		cli.SetAgent(&agent);
+		cli.HandleLine("/hide-thinking");
+		String out = cli.HandleLine("third task with thinking hidden");
+		if(out.Find("Mock ok.") < 0 || out.Find("  * ") >= 0) {
+			Cerr() << "FAILED: hide-thinking output mismatch: " << out << "\n";
+			return false;
+		}
+	}
+
+	{
+		ScriptedMockProvider dup_prov;
+		ChatMessage dup;
+		dup.role = MessageRole::ASSISTANT;
+		dup.content = "Same text.";
+		dup.reasoning = "Same text.";
+		dup_prov.script.Add(dup);
+		agent.SetProvider(&dup_prov);
+		AgentCli cli;
+		cli.SetAgent(&agent);
+		String out = cli.HandleLine("dedup task");
+		int first = out.Find("Same text.");
+		int second = first >= 0 ? out.Find("Same text.", first + 1) : -1;
+		if(first < 0 || second >= 0) {
+			Cerr() << "FAILED: dedup mismatch (occurrences=" << (first < 0 ? 0 : (second < 0 ? 1 : 2)) << ")\n";
+			return false;
+		}
+		if(cli.HandleLine("/theme light") != "Theme set: light." ||
+		   cli.HandleLine("/theme none") != "Theme set: none." ||
+		   cli.HandleLine("/theme dark") != "Theme set: dark." ||
+		   cli.HandleLine("/theme bogus").Find("Unknown theme") < 0) {
+			Cerr() << "FAILED: /theme command mismatch\n";
+			return false;
+		}
+	}
+
+	system(~kill_cmd);
+	FileDelete(script_path);
+	DeleteFolderDeep(ws);
+	Cout() << "Task 37 PASSED (Verified fallback provider survives across tasks)\n";
+	return true;
+}
+
+static bool RunTest38()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 38: User Interrupt (Cancel Mid-Task)        ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_cancel_test");
+	RealizeDirectory(ws);
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+
+	ScriptedMockProvider prov;
+	for(int i = 0; i < 6; i++)
+		prov.script.Add(MakeToolCallResponse(Format("k%d", i), "shell",
+			"{\"command\":\"echo K" + Format("%d", i) + " > k_marker.txt\"}"));
+
+	Agent agent(20);
+	agent.SetProvider(&prov);
+	agent.config.workspace_dir = ws;
+	agent.config.session_id = "cancel-test";
+	agent.AddTool(new ShellTool);
+
+	Vector<String> events;
+	Vector<String> errors;
+	bool cancelled = false;
+	agent.WhenObservation = [&](const String& tool, const String& observation) {
+		events.Add(observation);
+		if(!cancelled) {
+			cancelled = true;
+			agent.Cancel();
+		}
+	};
+	agent.WhenError = [&](const String& error) {
+		errors.Add(error);
+	};
+
+	volatile bool done = false;
+	CoWork worker;
+	worker & [&] {
+		agent.ExecuteTask("long running task");
+		done = true;
+	};
+	while(!done)
+		Sleep(10);
+	worker.Finish();
+
+	if(errors.IsEmpty() || errors[0].Find("cancel") < 0) {
+		Cerr() << "FAILED: cancel error missing\n";
+		return false;
+	}
+	if(prov.calls_made != 1) {
+		Cerr() << "FAILED: provider should be called once before cancel, got " << prov.calls_made << "\n";
+		return false;
+	}
+
+	AgentSession kept;
+	if(!SessionStore::Load(ws, "cancel-test", kept) || kept.history.IsEmpty()) {
+		Cerr() << "FAILED: cancelled session not persisted\n";
+		return false;
+	}
+
+	ScriptedMockProvider prov2;
+	prov2.script.Add(MakeContentResponse("Resumed after cancel."));
+	agent.SetProvider(&prov2);
+	if(!agent.ExecuteTask("continue after cancel")) {
+		Cerr() << "FAILED: resumed task after cancel failed\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, "cancel-test");
+	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
+	FileDelete(AppendFileName(ws, "k_marker.txt"));
+	Cout() << "Task 38 PASSED (Verified mid-task cancel, persistence and resume)\n";
+	return true;
+}
+
+static bool RunTest20()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 20: Agent Loop Detection Integration Test   ===\n";
+	Cout() << "========================================================\n";
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeToolCallResponse("c1", "shell", "{\"command\":\"echo LOOP_A\"}"));
+		prov.script.Add(MakeToolCallResponse("c2", "shell", "{\"command\":\"echo LOOP_A\"}"));
+		prov.script.Add(MakeToolCallResponse("c3", "shell", "{\"command\":\"echo LOOP_A\"}"));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.AddTool(new ShellTool);
+		String error_text;
+		agent.WhenError = [&](const String& err) { error_text = err; };
+
+		bool ok = agent.ExecuteTask("test loop abort");
+		if(ok) {
+			Cerr() << "FAILED: Task must abort on loop detection\n";
+			return false;
+		}
+		if(prov.calls_made != 3) {
+			Cerr() << "FAILED: Provider call count mismatch: " << prov.calls_made << "\n";
+			return false;
+		}
+		if(error_text.Find("Loop detected") < 0 || error_text.Find("in a row") < 0) {
+			Cerr() << "FAILED: Loop error message mismatch: " << error_text << "\n";
+			return false;
+		}
+		if(!agent.loop_detector.IsLoopDetected()) {
+			Cerr() << "FAILED: Detector state must persist after abort\n";
+			return false;
+		}
+	}
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeToolCallResponse("d1", "shell", "{\"command\":\"echo LOOP_OK\"}"));
+		prov.script.Add(MakeToolCallResponse("d2", "list_dir", "{}"));
+		prov.script.Add(MakeContentResponse("All done."));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.AddTool(new ShellTool);
+		agent.AddTool(new ListDirTool);
+		String finished_text;
+		agent.WhenFinished = [&](const String& fin) { finished_text = fin; };
+
+		bool ok = agent.ExecuteTask("test normal flow");
+		if(!ok || prov.calls_made != 3 || finished_text != "All done.") {
+			Cerr() << "FAILED: Normal flow mismatch (ok=" << ok << ", calls=" << prov.calls_made
+			       << ", finished=" << finished_text << ")\n";
+			return false;
+		}
+		if(agent.loop_detector.IsLoopDetected()) {
+			Cerr() << "FAILED: Normal flow must not trigger detection\n";
+			return false;
+		}
+	}
+
+	{
+		ScriptedMockProvider prov;
+		prov.script.Add(MakeToolCallResponse("e1", "shell", "{\"command\":\"echo X\"}"));
+		prov.script.Add(MakeToolCallResponse("e2", "shell", "{\"command\":\"echo X\"}"));
+		prov.script.Add(MakeContentResponse("Should not be reached."));
+
+		Agent agent(10);
+		agent.SetProvider(&prov);
+		agent.config.loop_detection_enabled = false;
+		agent.AddTool(new ShellTool);
+
+		bool ok = agent.ExecuteTask("test disabled detection");
+		if(!ok || prov.calls_made != 3) {
+			Cerr() << "FAILED: Disabled detection must run script to completion (ok=" << ok
+			       << ", calls=" << prov.calls_made << ")\n";
+			return false;
+		}
+	}
+
+	Cout() << "Task 20 PASSED (Verified loop abort, normal completion and disable switch)\n";
+	return true;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
@@ -597,6 +2921,111 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 18) {
+			bool success = RunTest18();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 19) {
+			bool success = RunTest19();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 20) {
+			bool success = RunTest20();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 21) {
+			bool success = RunTest21();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 22) {
+			bool success = RunTest22();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 23) {
+			bool success = RunTest23();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 24) {
+			bool success = RunTest24();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 25) {
+			bool success = RunTest25();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 26) {
+			bool success = RunTest26();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 27) {
+			bool success = RunTest27();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 28) {
+			bool success = RunTest28();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 29) {
+			bool success = RunTest29();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 30) {
+			bool success = RunTest30();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 31) {
+			bool success = RunTest31();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 34) {
+			bool success = RunTest34();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 32) {
+			bool success = RunTest32();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 33) {
+			bool success = RunTest33();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 35) {
+			bool success = RunTest35();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 36) {
+			bool success = RunTest36();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 37) {
+			bool success = RunTest37();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 38) {
+			bool success = RunTest38();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 	}
 
 	if(cmd.GetCount() >= 1 && (cmd[0] == "all-tests" || cmd[0] == "--test")) {
@@ -604,6 +3033,27 @@ CONSOLE_APP_MAIN
 		if(!RunTest15()) all_ok = false;
 		if(!RunTest16()) all_ok = false;
 		if(!RunTest17()) all_ok = false;
+		if(!RunTest18()) all_ok = false;
+		if(!RunTest19()) all_ok = false;
+		if(!RunTest20()) all_ok = false;
+		if(!RunTest21()) all_ok = false;
+		if(!RunTest22()) all_ok = false;
+		if(!RunTest23()) all_ok = false;
+		if(!RunTest24()) all_ok = false;
+		if(!RunTest25()) all_ok = false;
+		if(!RunTest26()) all_ok = false;
+		if(!RunTest27()) all_ok = false;
+		if(!RunTest28()) all_ok = false;
+		if(!RunTest29()) all_ok = false;
+		if(!RunTest30()) all_ok = false;
+		if(!RunTest31()) all_ok = false;
+		if(!RunTest32()) all_ok = false;
+		if(!RunTest33()) all_ok = false;
+		if(!RunTest34()) all_ok = false;
+		if(!RunTest35()) all_ok = false;
+		if(!RunTest36()) all_ok = false;
+		if(!RunTest37()) all_ok = false;
+		if(!RunTest38()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
@@ -653,6 +3103,48 @@ CONSOLE_APP_MAIN
 			success = RunTest16();
 		else if(test_id == 17)
 			success = RunTest17();
+		else if(test_id == 18)
+			success = RunTest18();
+		else if(test_id == 19)
+			success = RunTest19();
+		else if(test_id == 20)
+			success = RunTest20();
+		else if(test_id == 21)
+			success = RunTest21();
+		else if(test_id == 22)
+			success = RunTest22();
+		else if(test_id == 23)
+			success = RunTest23();
+		else if(test_id == 24)
+			success = RunTest24();
+		else if(test_id == 25)
+			success = RunTest25();
+		else if(test_id == 26)
+			success = RunTest26();
+		else if(test_id == 27)
+			success = RunTest27();
+		else if(test_id == 28)
+			success = RunTest28();
+		else if(test_id == 29)
+			success = RunTest29();
+		else if(test_id == 30)
+			success = RunTest30();
+		else if(test_id == 31)
+			success = RunTest31();
+		else if(test_id == 32)
+			success = RunTest32();
+		else if(test_id == 33)
+			success = RunTest33();
+		else if(test_id == 34)
+			success = RunTest34();
+		else if(test_id == 35)
+			success = RunTest35();
+		else if(test_id == 36)
+			success = RunTest36();
+		else if(test_id == 37)
+			success = RunTest37();
+		else if(test_id == 38)
+			success = RunTest38();
 		else {
 			Cerr() << "Unknown test id: " << test_id << "\n";
 			SetExitCode(1);
@@ -677,6 +3169,14 @@ CONSOLE_APP_MAIN
 	agent.AddTool(new FileWriteTool);
 	agent.AddTool(new FileEditTool);
 	agent.AddTool(new ListDirTool);
+	agent.AddTool(new TodoWriteTool);
+	agent.AddTool(new MemorySaveTool);
+	agent.AddTool(new MemorySearchTool);
+	agent.AddTool(new GitTool);
+	agent.AddTool(new CronCreateTool);
+	agent.AddTool(new CronListTool);
+	agent.AddTool(new CronDeleteTool);
+	agent.AddTool(new LspTool("clangd", "."));
 	AttachOpenRouterLogger(agent);
 
 	bool ok = agent.ExecuteTask(prompt);

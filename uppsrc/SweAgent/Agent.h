@@ -5,11 +5,19 @@ class Agent {
 public:
 	AgentConfig    config;
 	LlmProvider*   provider = nullptr;
+	One<OpenAiCompatibleProvider> fallback_provider;
 	Array<Tool>    owned_tools;
 	Vector<Tool*>  tools;
 	Vector<ChatMessage> history;
+	LoopDetector   loop_detector;
 	int            max_steps = 10;
 	int            step = 0;
+	volatile bool  cancel_requested = false;
+	String         current_task;
+	String         session_error;
+	GenerationUsage total_usage;
+	double         total_cost = 0.0;
+	int            generation_count = 0;
 
 	// Event callbacks for ReAct loop
 	Event<const String&>                  WhenReasoning;
@@ -25,6 +33,15 @@ public:
 
 	void AddTool(Tool* tool);
 	void SetProvider(LlmProvider* prov);
+	void Cancel() { cancel_requested = true; }
+	bool ResumeSession(const String& session_id);
+	bool RewindSession(int keep_messages);
+	bool ForkSession(const String& new_id);
+	bool ExportSession(const String& md_path);
+	void PersistSession();
+	void ResetUsage();
+	String UsageReport() const;
+	void ExportUsage(const String& md_path) const;
 
 	bool ExecuteTask(const String& instructions);
 	const Vector<ChatMessage>& GetMessages() const { return history; }
