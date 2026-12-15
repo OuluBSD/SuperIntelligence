@@ -22,6 +22,7 @@ public:
 	void   SetStatus(const String& s, bool ok = true);
 	void   Test();
 	void   Shutdown()                                { jobs_.Cancel(3000); }
+	bool   AcceptEdit()                              { return list_.AcceptEnter(); }   // commits a cell being edited
 
 private:
 	BackgroundJobs     jobs_;
