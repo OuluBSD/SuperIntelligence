@@ -323,12 +323,20 @@ GUI_APP_MAIN {
 		}
 		if(!shot_dir.IsEmpty()) {
 			RealizeDirectory(shot_dir);
+			win.SetRect(0, 0, 1024, 700);
 			win.Open();
-			win.SetRect(0, 0, win.GetSize().cx, win.GetSize().cy);
 			win.Layout();
 			Ctrl::ProcessEvents();
+			Size shot_size = win.GetRect().GetSize();
+			if(shot_size.cx < 1024 || shot_size.cy < 700) {
+				Cerr() << "Playground: screenshot window is only "
+				       << shot_size.cx << " x " << shot_size.cy << "\n";
+				SetExitCode(1);
+				win.Close();
+				return;
+			}
 			ASSERT(win.app.GetSize().cx > 0 && win.app.GetSize().cy > 0);
-			ImageDraw image(win.GetSize());
+			ImageDraw image(shot_size);
 			win.DrawCtrl(image);
 			bool saved = PNGEncoder().SaveFile(AppendFileName(shot_dir, "playground.png"), image);
 			win.Close();

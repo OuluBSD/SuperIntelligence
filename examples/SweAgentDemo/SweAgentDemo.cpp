@@ -608,6 +608,19 @@ public:
 	GenerationUsage GetLastUsage() const override { return last_usage; }
 };
 
+class RecordingScriptedMockProvider : public ScriptedMockProvider {
+public:
+	Vector<ChatMessage> last_request;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String& model, ChatMessage& response_msg) override {
+		last_request.Clear();
+		for(const ChatMessage& message : messages)
+			last_request.Add(message);
+		return ScriptedMockProvider::ChatCompletion(messages, tools, model, response_msg);
+	}
+};
+
 static ChatMessage MakeToolCallResponse(const String& id, const String& name, const String& args_json)
 {
 	ChatMessage m;
@@ -2987,6 +3000,70 @@ static bool RunTest38()
 	return true;
 }
 
+static bool RunTest39()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 39: Legacy Session Resume Through Agent      ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_legacy_resume_test");
+	String dir = SessionStore::GetSessionDir(ws);
+	DeleteFolderDeep(dir);
+	RealizeDirectory(dir);
+
+	String id = "legacy-agent-resume";
+	String legacy_json =
+		"{\"id\":\"legacy-agent-resume\",\"task\":\"legacy task\",\"created\":1,\"updated\":2,\"history\":["
+		"{\"role\":0,\"content\":\"legacy system\"},"
+		"{\"role\":1,\"content\":\"legacy user request\"},"
+		"{\"role\":2,\"content\":\"\",\"reasoning\":\"legacy reasoning\","
+		"\"tool_calls\":[{\"id\":\"legacy-call\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"echo legacy\\\"}\"}]},"
+		"{\"role\":3,\"content\":\"legacy tool result\",\"tool_call_id\":\"legacy-call\"}]}";
+	if(!SaveFile(AppendFileName(dir, id + ".json"), legacy_json)) {
+		Cerr() << "FAILED: Could not write synthetic legacy session fixture\n";
+		return false;
+	}
+
+	RecordingScriptedMockProvider provider;
+	provider.script.Add(MakeContentResponse("Resumed from legacy session."));
+	Agent agent(10);
+	agent.SetProvider(&provider);
+	agent.config.workspace_dir = ws;
+	agent.config.session_id = id;
+	agent.config.system_prompt = "legacy system";
+	if(!agent.ExecuteTask("continue legacy session")) {
+		Cerr() << "FAILED: Agent did not resume the legacy session\n";
+		return false;
+	}
+
+	const Vector<ChatMessage>& prompt = provider.last_request;
+	if(provider.calls_made != 1 || prompt.GetCount() != 5 ||
+	   prompt[0].role != MessageRole::SYSTEM || prompt[0].content != "legacy system" ||
+	   prompt[1].role != MessageRole::USER || prompt[1].content != "legacy user request" ||
+	   prompt[2].role != MessageRole::ASSISTANT || prompt[2].reasoning != "legacy reasoning" ||
+	   prompt[2].tool_calls.GetCount() != 1 || prompt[2].tool_calls[0].id != "legacy-call" ||
+	   prompt[3].role != MessageRole::TOOL || prompt[3].tool_call_id != "legacy-call" ||
+	   prompt[3].content != "legacy tool result" ||
+	   prompt[4].role != MessageRole::USER || prompt[4].content != "continue legacy session") {
+		Cerr() << "FAILED: Agent prompt did not preserve the converted legacy transcript\n";
+		return false;
+	}
+
+	String saved_json = LoadFile(AppendFileName(dir, id + ".json"));
+	AgentSession saved;
+	if(saved_json.Find("\"conversation\"") < 0 || saved_json.Find("\"history\"") >= 0 ||
+	   !SessionStore::Load(ws, id, saved) || saved.GetMessages().GetCount() != 6 ||
+	   saved.GetMessages()[5].content != "Resumed from legacy session.") {
+		Cerr() << "FAILED: Agent did not persist the resumed session in Conversation format\n";
+		return false;
+	}
+
+	SessionStore::Delete(ws, id);
+	DeleteFolderDeep(dir);
+	Cout() << "Task 39 PASSED (Legacy history converted, resumed by Agent, and re-saved as Conversation; no live provider)\n";
+	return true;
+}
+
 static bool RunTest20()
 {
 	Cout() << "========================================================\n";
@@ -3198,6 +3275,11 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 39) {
+			bool success = RunTest39();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 41) {
 			bool success = RunTest41();
 			SetExitCode(success ? 0 : 1);
@@ -3231,6 +3313,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest36()) all_ok = false;
 		if(!RunTest37()) all_ok = false;
 		if(!RunTest38()) all_ok = false;
+		if(!RunTest39()) all_ok = false;
 		if(!RunTest41()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
@@ -3323,6 +3406,8 @@ CONSOLE_APP_MAIN
 			success = RunTest37();
 		else if(test_id == 38)
 			success = RunTest38();
+		else if(test_id == 39)
+			success = RunTest39();
 		else if(test_id == 41)
 			success = RunTest41();
 		else {

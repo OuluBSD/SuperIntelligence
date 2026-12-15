@@ -1,6 +1,8 @@
 description "SuperIntelligence AI Playground GUI Workbench\377B128,0,0";
 
 uses
+	Core/Ext,
+	Docking,
 	Vfs/Ctrl,
 	SuperIntelligence/Provider,
 	SuperIntelligence/ConversationCtrl,

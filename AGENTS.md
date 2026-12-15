@@ -9,7 +9,7 @@
 
 1. **Headless / GUI Dual Purpose (`ai/rules/headless-gui-dual-purpose.md`)**:
    - `SweAgent` and `SuperIntelligence/Provider` are strictly headless and rely only on `BazaarCore` (`Core`, `Core/SSL`). They have ZERO GUI dependencies so that `OuluBSD/IDE` and command-line runners can link them directly.
-   - `SuperIntelligence/Ctrl` contains the GUI presentation layer (`CompletionCtrl`, `ChatAiCtrl`, `AiSetupDlg`, `PlaygroundWindow`) and inherits from `Vfs/Ctrl` (`VfsTreeAppWindow`).
+   - `SuperIntelligence/Ctrl` contains the GUI presentation layer (`CompletionCtrl`, `ChatAiCtrl`, `AiSetupDlg`, `AgentTeamCtrl`, `PlaygroundWindow`). The Playground uses a `DockWindow` shell, embeds `VfsTreeApp` from `Vfs/Ctrl` as its Workspace dock, and keeps the reusable agent dashboard and chat in main tabs.
 
 2. **AI Playground Reusable Workbench (`OuluBSD/VFS`)**:
    - Uses `OuluBSD/VFS` as the virtual filesystem and dynamic workbench tree template.
@@ -30,7 +30,7 @@
 | `SuperIntelligence/Provider` | `uppsrc/SuperIntelligence/Provider` | Library (Headless) | Chat client: messages, `AiProvider`/`AiManager()`, `ChatCompletion()`, SSE, models |
 | `SuperIntelligence/Conversation` | `uppsrc/SuperIntelligence/Conversation` | Library (Headless) | Branching chat transcripts and their folder store |
 | `SuperIntelligence/ConversationCtrl` | `uppsrc/SuperIntelligence/ConversationCtrl` | Library (GUI) | The one chat GUI: conversation view (Pages, Bubbles, Log, Trace x Classic, Flat, Dark), chat ctrl, provider editor |
-| `SuperIntelligence/Ctrl` | `uppsrc/SuperIntelligence/Ctrl` | Library (GUI) | Completion, Chat, and Provider setup views |
+| `SuperIntelligence/Ctrl` | `uppsrc/SuperIntelligence/Ctrl` | Library (GUI) | DockWindow Playground, VFS agent-team workflow, dashboard, chat, and provider setup views |
 | `examples/SweAgentDemo` | `examples/SweAgentDemo` | Console App | SWE-agent test suite and runner |
 | `examples/Playground` | `examples/Playground` | GUI App | Standalone AI Playground workbench |
 | `AgentSessionManager` | `uppsrc/AgentSessionManager` | Console App | AI agent CLI session inspector and converter (Claude, Kilo, Antigravity) |

@@ -2,6 +2,7 @@
 #define _SuperIntelligence_Ctrl_h_
 
 #include <Vfs/Ctrl/Ctrl.h>
+#include <Docking/Docking.h>
 #include <SuperIntelligence/Provider/Provider.h>
 #include <SweAgent/SweAgent.h>
 #include <SuperIntelligence/ConversationCtrl/ConversationCtrl.h>
