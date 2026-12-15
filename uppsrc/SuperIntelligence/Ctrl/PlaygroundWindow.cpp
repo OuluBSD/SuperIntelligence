@@ -2,6 +2,65 @@
 
 NAMESPACE_UPP
 
+static Conversation sAgentDemoConversation(const String& task, const String& tool, const String& result)
+{
+	Conversation c;
+	c.title = task;
+	c.system = "You are a demo agent.";
+	int user = c.Add(-1, "user", task).id;
+	ChatResult step;
+	step.ok = true;
+	step.model = "demo/agent";
+	step.reasoning = "Inspect the relevant information before reporting progress.";
+	step.finish_reason = "tool_calls";
+	ToolCall& call = step.tool_calls.Add();
+	call.id = "demo-call";
+	call.name = tool;
+	call.arguments = "{}";
+	int assistant = c.AddResult(user, step).id;
+	c.AddToolResult(assistant, call.id, result);
+	return c;
+}
+
+class AgentDashboardDemo : public TopWindow {
+public:
+	typedef AgentDashboardDemo CLASSNAME;
+
+	AgentDashboardCtrl dashboard;
+	Conversation planner;
+	Conversation researcher;
+
+	AgentDashboardDemo()
+	{
+		Title("Agent dashboard preview");
+		SetRect(0, 0, 1240, 760);
+		Add(dashboard.SizePos());
+		planner = sAgentDemoConversation("Plan the implementation", "list_tasks", "Review the task and define a small sequence of steps.");
+		researcher = sAgentDemoConversation("Inspect the APIs", "read_api", "ConversationView renders the agent trace without an input composer.");
+		dashboard.SetAgent("planner", "Planner", "Planning", planner);
+		dashboard.SetAgent("researcher", "API researcher", "Inspecting", researcher);
+		SetTimeCallback(-1200, THISBACK(CompleteAgents));
+	}
+
+	~AgentDashboardDemo()
+	{
+		KillTimeCallback();
+	}
+
+	void CompleteAgents()
+	{
+		int p = planner.GetLast();
+		ConversationMessage& pm = planner.Add(p, "assistant", "Plan ready: inspect, implement, verify.");
+		pm.reasoning = "The available task APIs make this sequence safe.";
+		dashboard.SetAgent("planner", "Planner", "Complete", planner);
+
+		int r = researcher.GetLast();
+		ConversationMessage& rm = researcher.Add(r, "assistant", "The shared Trace view can show reasoning, tool calls and results.");
+		rm.reasoning = "The view is display-only, so multiple workers can be inspected at once.";
+		dashboard.SetAgent("researcher", "API researcher", "Complete", researcher);
+	}
+};
+
 void RegisterPlaygroundComponents() {
 	static bool registered = false;
 	if (registered) return;
@@ -39,6 +98,7 @@ void PlaygroundWindow::MainMenu(Bar& bar) {
 }
 
 void PlaygroundWindow::AiMenu(Bar& bar) {
+	bar.Add("Agent dashboard preview...", [] { AgentDashboardDemo().Run(); });
 	bar.Add("AI Accounts & Providers...", [this] {
 		RunAiSetupModal();
 	});

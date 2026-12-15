@@ -12,6 +12,8 @@ file
 	ChatStyle.cpp,
 	ConversationView.h,
 	ConversationView.cpp,
+	AgentDashboard.h,
+	AgentDashboard.cpp,
 	ConvCtrl.h,
 	ConversationCtrl.cpp,
 	ProviderEditor.h,

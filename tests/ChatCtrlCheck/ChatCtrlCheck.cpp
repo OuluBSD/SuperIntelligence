@@ -8,6 +8,32 @@
 
 using namespace Upp;
 
+#if defined(_DEBUG) && defined(GUI_GTK)
+// Keep GTK process-global startup allocations out of this GUI test's leak check.
+#undef GUI_APP_MAIN
+#define GUI_APP_MAIN \
+void GuiMainFn_(); \
+\
+int main(int argc, char **argv, const char **envptr) { \
+	UPP::AppInit__(argc, (const char **)argv, envptr); \
+	GUI_APP_MAIN_HOOK \
+	UPP::MemoryIgnoreLeaksBegin(); \
+	if(!UPP::InitGtkApp(argc, argv, envptr)) { \
+		UPP::MemoryIgnoreLeaksEnd(); \
+		return -1; \
+	} \
+	UPP::MemoryIgnoreLeaksEnd(); \
+	UPP::AppExecute__(GuiMainFn_); \
+	UPP::Ctrl::CloseTopCtrls(); \
+	UPP::ExitGtkApp(); \
+	UPP::Ctrl::ShutdownThreads(); \
+	UPP::AppExit__(); \
+	return UPP::GetExitCode(); \
+} \
+\
+void GuiMainFn_()
+#endif
+
 static int sFailures;
 
 #define CHECK(cond, msg) \
@@ -134,6 +160,67 @@ GUI_APP_MAIN
 		CHECK(row && row->GetRect().Height() < StdFont().GetCy() * 3, "log: a collapsed row is one line");
 		w.Close();
 	}
+
+	// Side-by-side agent traces accept independent live snapshots -------------------------------
+	{
+		TopWindow w;
+		AgentDashboardCtrl dashboard;
+		w.Add(dashboard.SizePos());
+		w.SetRect(0, 0, 1000, 720);
+		w.Open();
+		Conversation a = sSample();
+		Conversation b = sSample();
+		CHECK(dashboard.SetAgent("planner", "Planner", "Running", a), "add planner to agent dashboard");
+		CHECK(dashboard.SetAgent("worker", "Worker", "Reading", b), "add worker to agent dashboard");
+		CHECK(dashboard.SetAgent("reviewer", "Reviewer", "Waiting", a), "add reviewer to agent dashboard");
+		CHECK(dashboard.SetAgent("tester", "Test runner", "Running", b), "add test runner to agent dashboard");
+		sPump(100);
+		ConversationView *av = dashboard.GetView("planner");
+		ConversationView *bv = dashboard.GetView("worker");
+		Rect ar = av && av->GetParent() ? av->GetParent()->GetRect() : Rect(0, 0, 0, 0);
+		Rect br = bv && bv->GetParent() ? bv->GetParent()->GetRect() : Rect(0, 0, 0, 0);
+		ConversationView *rv = dashboard.GetView("reviewer");
+		ConversationView *tv = dashboard.GetView("tester");
+		Rect rr = rv && rv->GetParent() ? rv->GetParent()->GetRect() : Rect(0, 0, 0, 0);
+		Rect tr = tv && tv->GetParent() ? tv->GetParent()->GetRect() : Rect(0, 0, 0, 0);
+		CHECK(dashboard.GetCount() == 4 && av && bv && rv && tv &&
+		      av->GetLayout() == CHAT_TRACE && bv->GetLayout() == CHAT_TRACE &&
+		      av->GetCount() == a.GetPath().GetCount() && bv->GetCount() == b.GetPath().GetCount() &&
+		      ar.left < br.left && rr.top > ar.top && tr.left > rr.left &&
+		      dashboard.GetAgentLabel("planner") == "Planner | Running" && av->GetRect().top >= Zy(28),
+		      "four independent, tiled read-only Trace views");
+		if(shots.GetCount()) {
+			ImageDraw iw(w.GetSize());
+			w.DrawCtrl(iw);
+			PNGEncoder().SaveFile(AppendFileName(shots, "agent-dashboard.png"), iw);
+		}
+
+		Conversation next = a;
+		next.Add(next.GetLast(), "assistant", "Planner completed the plan.");
+		Thread update;
+		update.Run([&] { dashboard.PostAgentUpdate("planner", "Planner", "Done", next); });
+		update.Wait();
+		bool delivered = sPumpUntil([&] {
+			const Conversation *c = dashboard.GetConversation("planner");
+			return c && c->GetLast() == next.GetLast();
+		}, 2000);
+		const Conversation *worker = dashboard.GetConversation("worker");
+		const Conversation *reviewer = dashboard.GetConversation("reviewer");
+		CHECK(delivered && worker && worker->GetLast() == b.GetLast() &&
+		      reviewer && reviewer->GetLast() == a.GetLast() &&
+		      dashboard.GetAgentLabel("planner") == "Planner | Done" &&
+		      dashboard.GetView("planner")->GetLayout() == CHAT_TRACE,
+		      "posted snapshot updates only its agent on the GUI thread");
+		CHECK(dashboard.RemoveAgent("planner") && dashboard.GetCount() == 3 && !dashboard.RemoveAgent("missing"),
+		      "remove an agent without affecting the others");
+		w.Close();
+	}
+	{
+		AgentDashboardCtrl closing;
+		closing.PostAgentUpdate("late", "Late worker", "Done", sSample());
+	}
+	sPump(50);
+	CHECK(true, "queued dashboard update is harmless after control teardown");
 
 	// Streaming from a fake server, into a conversation in a store ----------------------------------
 	TcpSocket listener;
