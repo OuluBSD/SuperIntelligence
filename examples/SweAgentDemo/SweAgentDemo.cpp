@@ -1207,6 +1207,51 @@ static bool RunTest24()
 	SessionStore::Delete(ws, "persist-test");
 	DeleteFolderDeep(dir);
 	FileDelete(AppendFileName(ws, "p1.txt"));
+
+	// Legacy `history` sessions must also resume through the normal agent workflow.
+	String legacy_ws = AppendFileName(GetTempPath(), "sweagent_legacy_session_workflow");
+	String legacy_dir = SessionStore::GetSessionDir(legacy_ws);
+	DeleteFolderDeep(legacy_dir);
+	RealizeDirectory(legacy_dir);
+	SaveFile(AppendFileName(legacy_dir, "legacy.json"),
+	         "{\"id\":\"legacy\",\"task\":\"Legacy task\",\"history\":["
+	         "{\"role\":0,\"content\":\"Legacy system\"},"
+	         "{\"role\":1,\"content\":\"Prior request\"},"
+	         "{\"role\":2,\"content\":\"\",\"reasoning\":\"Legacy reasoning\","
+	         "\"tool_calls\":[{\"id\":\"legacy-call\",\"name\":\"read_file\",\"arguments\":\"{}\"}]},"
+	         "{\"role\":3,\"content\":\"Legacy tool result\",\"tool_call_id\":\"legacy-call\"},"
+	         "{\"role\":2,\"content\":\"Prior response\"}]} ");
+	ScriptedMockProvider legacy_provider;
+	legacy_provider.script.Add(MakeContentResponse("Legacy session continued."));
+	Agent legacy_agent(2);
+	legacy_agent.SetProvider(&legacy_provider);
+	legacy_agent.config.workspace_dir = legacy_ws;
+	legacy_agent.config.system_prompt = "Current system";
+	legacy_agent.config.model_name = "demo/model";
+	if(!legacy_agent.ResumeSession("legacy")) {
+		Cerr() << "FAILED: ResumeSession rejected legacy history: " << legacy_agent.session_error << "\n";
+		return false;
+	}
+	Vector<ChatMessage> legacy_messages = legacy_agent.GetMessages();
+	if(legacy_messages.GetCount() != 5 || legacy_messages[1].content != "Prior request" ||
+	   legacy_messages[2].reasoning != "Legacy reasoning" ||
+	   legacy_messages[2].tool_calls.GetCount() != 1 ||
+	   legacy_messages[3].tool_call_id != "legacy-call" || legacy_messages[4].content != "Prior response") {
+		Cerr() << "FAILED: ResumeSession lost converted legacy transcript fields\n";
+		return false;
+	}
+	if(!legacy_agent.ExecuteTask("Continue the legacy task") || legacy_provider.calls_made != 1) {
+		Cerr() << "FAILED: legacy session did not continue with the scripted provider\n";
+		return false;
+	}
+	AgentSession migrated;
+	if(!SessionStore::Load(legacy_ws, "legacy", migrated) ||
+	   migrated.GetMessages().Top().content != "Legacy session continued." ||
+	   LoadFile(AppendFileName(legacy_dir, "legacy.json")).Find("\"conversation\"") < 0) {
+		Cerr() << "FAILED: resumed legacy session was not persisted in the new format\n";
+		return false;
+	}
+	DeleteFolderDeep(legacy_dir);
 	Cout() << "Task 24 PASSED (Verified resume, rewind, continuation and persistence)\n";
 	return true;
 }

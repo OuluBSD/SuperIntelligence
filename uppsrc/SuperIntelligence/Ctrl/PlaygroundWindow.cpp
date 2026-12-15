@@ -82,6 +82,8 @@ PlaygroundWindow::PlaygroundWindow() {
 
 	Title("AI Playground - SuperIntelligence");
 	SetRect(0, 0, 1024, 700);
+	// VfsTreeAppWindow constrains the workbench vertically; set its missing horizontal bounds.
+	app.HSizePos();
 
 	InitDemoWorkspace();
 }

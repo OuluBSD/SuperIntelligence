@@ -1,4 +1,5 @@
 #include <SuperIntelligence/Ctrl/Ctrl.h>
+#include <plugin/png/png.h>
 #include <math.h>
 
 namespace Upp {
@@ -282,6 +283,25 @@ GUI_APP_MAIN {
 		}
 
 		Cout() << "Playground: Automated self-test passed successfully!\n";
+		String shot_dir;
+		for(int i = 1; i < cmd.GetCount(); i++) {
+			if(cmd[i].StartsWith("--shots="))
+				shot_dir = cmd[i].Mid(8);
+		}
+		if(!shot_dir.IsEmpty()) {
+			RealizeDirectory(shot_dir);
+			win.Open();
+			win.SetRect(0, 0, win.GetSize().cx, win.GetSize().cy);
+			win.Layout();
+			Ctrl::ProcessEvents();
+			ASSERT(win.app.GetSize().cx > 0 && win.app.GetSize().cy > 0);
+			ImageDraw image(win.GetSize());
+			win.DrawCtrl(image);
+			bool saved = PNGEncoder().SaveFile(AppendFileName(shot_dir, "playground.png"), image);
+			win.Close();
+			ASSERT(saved);
+			Cout() << "  Saved Playground screenshot via DrawCtrl.\n";
+		}
 		win.app.ClearExtensionCtrl();
 		win.app.GetRoot().sub.Clear();
 #ifdef UPP_HEAP
