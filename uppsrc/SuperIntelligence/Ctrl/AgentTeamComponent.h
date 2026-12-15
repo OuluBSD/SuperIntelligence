@@ -70,6 +70,7 @@ public:
 	int GetDashboardCount() const { return dashboard.GetCount(); }
 	void Paint(Draw& draw) override;
 	void StartRun();
+	void StopRun();
 
 protected:
 	virtual std::shared_ptr<LlmProvider> ResolveProvider(String& model_name, String& error);
@@ -83,7 +84,6 @@ private:
 	bool running = false;
 
 	void SyncToThread();
-	void StopRun();
 	void UpdateControls();
 	void RefreshTodos();
 	void SetStatus(const String& text);

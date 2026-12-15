@@ -1337,29 +1337,63 @@ static bool RunTest41()
 	ScriptedMockProvider cancel_provider;
 	cancel_provider.script.Add(MakeContentResponse(
 		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
-	cancel_provider.script.Add(MakeToolCallResponse("cancel-write", "shell",
-		"{\"command\":\"printf unsafe > cancelled.txt\"}"));
+	cancel_provider.script.Add(MakeToolCallResponse("cancel-sleep", "shell", "{\"command\":\"exec sleep 10\"}"));
 	AgentTeamRunner cancel_runner;
 	cancel_runner.provider = &cancel_provider;
 	std::atomic<bool> cancel(false);
-	cancel_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
-		int last = c.GetLast();
-		if(id == "worker-task-1" && last >= 0 && c.Get(last).tool_calls.GetCount())
-			cancel.store(true);
-	};
 	String cancel_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_cancel_test");
 	DeleteFolderDeep(cancel_ws);
 	RealizeDirectory(cancel_ws);
 	AgentTeamConfig cancel_config = config;
 	cancel_config.workspace_dir = cancel_ws;
+	cancel_config.tool_timeout_seconds = 5;
+	Thread cancel_thread;
+	int64 cancel_started = msecs();
+	cancel_thread.Run([&] {
+		Sleep(250);
+		cancel.store(true);
+	});
 	AgentTeamResult stopped = cancel_runner.Run(cancel_config, [&] { return cancel.load(); });
-	if(stopped.success || stopped.status != "Stopped" || cancel_provider.calls_made != 2 ||
-	   FileExists(AppendFileName(cancel_ws, "cancelled.txt"))) {
-		Cerr() << "FAILED: Agent team executed a shell tool after cancellation\n";
+	cancel_thread.Wait();
+	int64 cancel_elapsed = msecs() - cancel_started;
+	if(stopped.success || stopped.status != "Stopped" || cancel_provider.calls_made != 2 || cancel_elapsed > 3000) {
+		Cerr() << "FAILED: Agent Team did not terminate an active shell on Stop (" << cancel_elapsed << " ms)\n";
 		DeleteFolderDeep(cancel_ws);
 		return false;
 	}
 	DeleteFolderDeep(cancel_ws);
+
+	ScriptedMockProvider timeout_provider;
+	timeout_provider.script.Add(MakeContentResponse(
+		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
+	timeout_provider.script.Add(MakeToolCallResponse("timeout-sleep", "shell", "{\"command\":\"exec sleep 10\"}"));
+	timeout_provider.script.Add(MakeContentResponse("The timed-out command was stopped safely."));
+	AgentTeamRunner timeout_runner;
+	timeout_runner.provider = &timeout_provider;
+	bool saw_tool_timeout = false;
+	timeout_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
+		if(id != "worker-task-1")
+			return;
+		for(const ChatMessage& message : c.BuildPrompt())
+			if(message.role == MessageRole::TOOL && message.content.Find("timed out after 1 seconds") >= 0)
+				saw_tool_timeout = true;
+	};
+	String timeout_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_timeout_test");
+	DeleteFolderDeep(timeout_ws);
+	RealizeDirectory(timeout_ws);
+	AgentTeamConfig timeout_config = config;
+	timeout_config.workspace_dir = timeout_ws;
+	timeout_config.tool_timeout_seconds = 1;
+	int64 timeout_started = msecs();
+	std::atomic<bool> never_cancel_timeout(false);
+	AgentTeamResult timed_tool = timeout_runner.Run(timeout_config, [&] { return never_cancel_timeout.load(); });
+	int64 tool_elapsed = msecs() - timeout_started;
+	if(!timed_tool.success || timeout_provider.calls_made != 3 || !saw_tool_timeout || tool_elapsed > 3000) {
+		Cerr() << "FAILED: Agent Team shell tool did not honor its timeout (" << tool_elapsed << " ms)\n";
+		DeleteFolderDeep(timeout_ws);
+		return false;
+	}
+	DeleteFolderDeep(timeout_ws);
 
 	ScriptedMockProvider deadline_provider;
 	deadline_provider.script.Add(MakeContentResponse(
@@ -1379,7 +1413,7 @@ static bool RunTest41()
 		Cerr() << "FAILED: Agent team did not enforce its global deadline\n";
 		return false;
 	}
-	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool use and cancellation)\n";
+	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool timeout and cancellation)\n";
 	return true;
 }
 

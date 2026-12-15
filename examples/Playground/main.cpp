@@ -56,9 +56,9 @@ protected:
 };
 
 GUI_APP_MAIN {
-	PlaygroundWindow win;
-
 	const Vector<String>& cmd = CommandLine();
+
+	PlaygroundWindow win;
 	if (cmd.GetCount() > 0 && cmd[0] == "--test") {
 		Cout() << "Playground: Running automated self-test...\n";
 
@@ -115,6 +115,61 @@ GUI_APP_MAIN {
 			ASSERT(team->state.todos[0].status == "completed" && team->state.todos[1].status == "completed");
 			ASSERT(team->state.agents.GetCount() == 3 && team_ctrl.GetDashboardCount() == 3);
 			team_ctrl.ext = nullptr;
+			DeleteFolderDeep(workspace);
+		}
+		{
+			Cout() << "  Testing Agent Team shutdown during a shell operation...\n";
+			String workspace = AppendFileName(GetTempPath(), "playground_agent_team_shutdown_test");
+			DeleteFolderDeep(workspace);
+			RealizeDirectory(workspace);
+			VfsValue node;
+			AgentTeamThread thread(node);
+			thread.goal = "Start a long shell command in this temporary workspace.";
+			thread.workspace_dir = workspace;
+			thread.max_run_seconds = 30;
+			thread.max_steps = 3;
+			thread.SyncToNode();
+			auto provider = std::make_shared<PlaygroundScriptedProvider>();
+			ChatMessage plan;
+			plan.role = MessageRole::ASSISTANT;
+			plan.content = "[{\"title\":\"Long command\",\"task\":\"Start the slow command\",\"role\":\"Worker\"}]";
+			provider->script.Add(plan);
+			ChatMessage tool_call;
+			tool_call.role = MessageRole::ASSISTANT;
+			ToolCall& shell = tool_call.tool_calls.Add();
+			shell.id = "shutdown-sleep";
+			shell.name = "shell";
+			shell.arguments = "{\"command\":\"exec sleep 10\"}";
+			provider->script.Add(tool_call);
+			int64 shutdown_ms = 0;
+			bool tool_started = false;
+			{
+				auto team_ctrl = std::make_unique<PlaygroundTestAgentTeamCtrl>();
+				team_ctrl->provider = provider;
+				team_ctrl->ext = &thread;
+				team_ctrl->Data();
+				team_ctrl->StartRun();
+				int64 wait_end = msecs() + 3000;
+				while(team_ctrl->IsRunning() && !tool_started && msecs() < wait_end) {
+					Ctrl::ProcessEvents();
+					for(const AgentTeamTranscript& agent : thread.state.agents)
+						for(const ChatMessage& message : agent.conversation.BuildPrompt())
+							if(message.role == MessageRole::ASSISTANT && message.tool_calls.GetCount())
+								tool_started = true;
+					if(!tool_started)
+						Sleep(5);
+				}
+				if(tool_started) {
+					Sleep(100);
+					int64 shutdown_started = msecs();
+					team_ctrl->ext = nullptr;
+					team_ctrl.reset();
+					shutdown_ms = msecs() - shutdown_started;
+				}
+				else
+					team_ctrl->StopRun();
+			}
+			ASSERT(tool_started && provider->calls_made.load() == 2 && shutdown_ms < 3000);
 			DeleteFolderDeep(workspace);
 		}
 
