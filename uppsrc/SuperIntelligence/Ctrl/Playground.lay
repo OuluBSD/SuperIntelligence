@@ -36,6 +36,23 @@ LAYOUT(ChatAiLayout, 700, 480)
 	ITEM(Upp::Button, clear_chat, SetLabel(t_("Clear conversation")).LeftPosZ(16, 224).TopPosZ(268, 24))
 END_LAYOUT
 
+LAYOUT(AgentTeamLayout, 1024, 700)
+	ITEM(Upp::LabelBox, config_box, SetLabel(t_("Agent Team")).LeftPosZ(8, 240).VSizePosZ(8, 8))
+	ITEM(Upp::Label, goal_label, SetLabel(t_("Goal:")).LeftPosZ(16, 208).TopPosZ(28, 20))
+	ITEM(Upp::DocEdit, goal, LeftPosZ(16, 224).TopPosZ(50, 128))
+	ITEM(Upp::Label, workspace_label, SetLabel(t_("Workspace:")).LeftPosZ(16, 80).TopPosZ(188, 20))
+	ITEM(Upp::EditString, workspace_dir, LeftPosZ(16, 224).TopPosZ(210, 24))
+	ITEM(Upp::Label, duration_label, SetLabel(t_("Deadline (sec):")).LeftPosZ(16, 96).TopPosZ(242, 20))
+	ITEM(Upp::EditIntSpin, max_run_seconds, LeftPosZ(120, 120).TopPosZ(240, 24))
+	ITEM(Upp::Label, steps_label, SetLabel(t_("Worker steps:")).LeftPosZ(16, 96).TopPosZ(272, 20))
+	ITEM(Upp::EditIntSpin, max_steps, LeftPosZ(120, 120).TopPosZ(270, 24))
+	ITEM(Upp::Button, start, SetLabel(t_("Start team")).LeftPosZ(16, 104).TopPosZ(310, 28))
+	ITEM(Upp::Button, stop, SetLabel(t_("Stop")).LeftPosZ(128, 104).TopPosZ(310, 28))
+	ITEM(Upp::Label, status, LeftPosZ(16, 224).TopPosZ(348, 36))
+	ITEM(Upp::ArrayCtrl, todos, HSizePosZ(256, 8).TopPosZ(8, 150))
+	ITEM(Upp::ParentCtrl, dashboard_host, HSizePosZ(256, 8).VSizePosZ(166, 8))
+END_LAYOUT
+
 LAYOUT(SetupAiLayout, 760, 420)
 	ITEM(Upp::Button, ok, SetLabel(t_("OK")).RightPosZ(16, 80).BottomPosZ(10, 26))
 	ITEM(Upp::Button, cancel, SetLabel(t_("Cancel")).RightPosZ(104, 80).BottomPosZ(10, 26))

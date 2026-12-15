@@ -19,9 +19,19 @@ GUI_APP_MAIN {
 
 		VfsValue& root = win.app.GetRoot();
 		ASSERT(root.id == "Playground");
-		ASSERT(root.sub.GetCount() >= 2);
+		ASSERT(root.sub.GetCount() >= 3);
 		ASSERT(root.sub[0].id == "Text Completion");
 		ASSERT(root.sub[1].id == "General Chat");
+		ASSERT(root.sub[2].id == "Agent Team");
+		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[2].ext);
+		ASSERT(team != nullptr && team->goal.IsEmpty() && team->state.todos.IsEmpty());
+		{
+			AgentTeamCtrl team_ctrl;
+			team_ctrl.ext = team;
+			team_ctrl.Data();
+			ASSERT(!team_ctrl.IsRunning());
+			team_ctrl.ext = nullptr;
+		}
 
 		// Test Completion component
 		ASSERT(~root.sub[0].ext != nullptr);
@@ -160,12 +170,35 @@ GUI_APP_MAIN {
 
 			// Test tree save/load
 			String temp_file = ConfigFile("test_playground_workspace.json");
+			team->goal = "Persist the agent plan";
+			team->workspace_dir = ".";
+			team->state.status = "Complete";
+			AgentTeamTodo persisted_todo;
+			persisted_todo.id = "task-1";
+			persisted_todo.title = "Inspect sources";
+			persisted_todo.task = "List the source files";
+			persisted_todo.role = "Reviewer";
+			persisted_todo.status = "completed";
+			team->state.todos.Add(persisted_todo);
+			AgentTeamTranscript persisted_agent;
+			persisted_agent.id = "worker-task-1";
+			persisted_agent.title = "Reviewer: Inspect sources";
+			persisted_agent.status = "Complete";
+			persisted_agent.conversation.Add(-1, "user", "List the source files");
+			team->state.agents.Add(persisted_agent);
+			team->SyncToNode();
 			bool save_ok = win.app.SaveTree(temp_file);
 			ASSERT(save_ok);
 
 			bool load_ok = win.app.LoadTree(temp_file);
 			ASSERT(load_ok);
 			ASSERT(win.app.GetRoot().id == "Playground");
+			ASSERT(win.app.GetRoot().sub.GetCount() >= 3);
+			AgentTeamThread loaded_team(win.app.GetRoot().sub[2]);
+			ASSERT(loaded_team.goal == "Persist the agent plan" && loaded_team.state.status == "Complete");
+			ASSERT(loaded_team.state.todos.GetCount() == 1 && loaded_team.state.todos[0].status == "completed");
+			ASSERT(loaded_team.state.agents.GetCount() == 1 &&
+			       loaded_team.state.agents[0].conversation.GetPath().GetCount() == 1);
 
 			DeleteFile(temp_file);
 		}
@@ -300,6 +333,24 @@ GUI_APP_MAIN {
 			bool saved = PNGEncoder().SaveFile(AppendFileName(shot_dir, "playground.png"), image);
 			win.Close();
 			ASSERT(saved);
+
+			AgentTeamThread team_data(win.app.GetRoot().sub[2]);
+			TopWindow team_window;
+			AgentTeamCtrl team_ctrl;
+			team_ctrl.ext = &team_data;
+			team_ctrl.Data();
+			team_window.SetRect(0, 0, 1024, 700);
+			team_window.Add(team_ctrl.SizePos());
+			team_window.Open();
+			team_window.SetRect(0, 0, team_window.GetSize().cx, team_window.GetSize().cy);
+			team_window.Layout();
+			Ctrl::ProcessEvents();
+			ImageDraw team_image(team_window.GetSize());
+			team_window.DrawCtrl(team_image);
+			bool team_saved = PNGEncoder().SaveFile(AppendFileName(shot_dir, "agent-team.png"), team_image);
+			team_window.Close();
+			team_ctrl.ext = nullptr;
+			ASSERT(team_saved);
 			Cout() << "  Saved Playground screenshot via DrawCtrl.\n";
 		}
 		win.app.ClearExtensionCtrl();

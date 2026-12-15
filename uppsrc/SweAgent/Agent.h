@@ -27,6 +27,7 @@ public:
 	Event<const String&>                  WhenFinished;
 	Event<const String&>                  WhenError;
 	Event<const ChatResult&>          WhenGeneration;
+	Event<const Conversation&>         WhenConversationChanged;
 
 	Agent(int max_steps_ = 10);
 	~Agent() {}
@@ -46,11 +47,12 @@ public:
 	bool ExecuteTask(const String& instructions);
 	// The transcript as wire messages (system prompt first), as sent to the model.
 	Vector<ChatMessage> GetMessages() const { return conversation.BuildPrompt(); }
-	void ClearMessages() { conversation = Conversation(); }
+	void ClearMessages() { conversation = Conversation(); NotifyConversationChanged(); }
 
 private:
 	Tool* FindTool(const String& name);
 	ValueMap ParseArgs(const String& raw_args);
+	void NotifyConversationChanged();
 };
 
 #endif

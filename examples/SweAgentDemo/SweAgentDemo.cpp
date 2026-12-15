@@ -1256,6 +1256,120 @@ static bool RunTest24()
 	return true;
 }
 
+static bool RunTest41()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 41: Agent Team Plan, Workers and Cancellation ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_team_runner_test");
+	DeleteFolderDeep(ws);
+	RealizeDirectory(ws);
+	ScriptedMockProvider provider;
+	provider.script.Add(MakeContentResponse(
+		"[{\"title\":\"Inspect fixture\",\"task\":\"Inspect the fixture\",\"role\":\"Reviewer\"},"
+		"{\"title\":\"Run checks\",\"task\":\"Run the focused checks\",\"role\":\"Tester\"}]"));
+	provider.script.Add(MakeToolCallResponse("review-write", "shell", "{\"command\":\"printf reviewer > reviewer.txt\"}"));
+	provider.script.Add(MakeContentResponse("Fixture inspected."));
+	provider.script.Add(MakeToolCallResponse("test-write", "shell", "{\"command\":\"printf tester > tester.txt\"}"));
+	provider.script.Add(MakeContentResponse("Checks completed."));
+
+	AgentTeamConfig config;
+	config.goal = "Review the fixture and run focused checks.";
+	config.workspace_dir = ws;
+	config.model_name = "demo/model";
+	config.planner_max_steps = 1;
+	config.worker_max_steps = 3;
+	config.max_run_seconds = 30;
+	AgentTeamRunner runner;
+	runner.provider = &provider;
+	Vector<AgentTeamTodo> plan;
+	Vector<String> todo_events;
+	Vector<String> agent_ids;
+	int conversation_updates = 0;
+	bool saw_nonempty_snapshot = false;
+	runner.WhenPlan = [&](const Vector<AgentTeamTodo>& tasks) { plan = clone(tasks); };
+	runner.WhenTodo = [&](int i, const AgentTeamTodo& todo) {
+		todo_events.Add(Format("%d:%s", i, todo.status));
+	};
+	runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& conversation) {
+		conversation_updates++;
+		bool seen = false;
+		for(const String& existing : agent_ids)
+			if(existing == id)
+				seen = true;
+		if(!seen)
+			agent_ids.Add(id);
+		if(!conversation.GetPath().IsEmpty())
+			saw_nonempty_snapshot = true;
+	};
+	std::atomic<bool> stop_requested(false);
+	AgentTeamResult result = runner.Run(config, [&] { return stop_requested.load(); });
+	if(!result.success || result.status != "Complete" || provider.calls_made != 5 || plan.GetCount() != 2 ||
+	   plan[0].title != "Inspect fixture" || plan[0].status != "pending" ||
+	   plan[1].title != "Run checks" || plan[1].status != "pending" ||
+	   result.todos.GetCount() != 2 || result.todos[0].status != "completed" ||
+	   result.todos[1].status != "completed" ||
+	   todo_events.GetCount() != 4 || todo_events[0] != "0:in_progress" || todo_events[1] != "0:completed" ||
+	   todo_events[2] != "1:in_progress" || todo_events[3] != "1:completed" ||
+	   agent_ids.GetCount() != 3 || conversation_updates < 10 || !saw_nonempty_snapshot ||
+	   TrimBoth(LoadFile(AppendFileName(ws, "reviewer.txt"))) != "reviewer" ||
+	   TrimBoth(LoadFile(AppendFileName(ws, "tester.txt"))) != "tester") {
+		Cerr() << "FAILED: Agent team did not plan and execute the scripted tasks correctly (" << result.status << ")\n";
+		DeleteFolderDeep(ws);
+		return false;
+	}
+	DeleteFolderDeep(ws);
+
+	ScriptedMockProvider cancel_provider;
+	cancel_provider.script.Add(MakeContentResponse(
+		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
+	cancel_provider.script.Add(MakeToolCallResponse("cancel-write", "shell",
+		"{\"command\":\"printf unsafe > cancelled.txt\"}"));
+	AgentTeamRunner cancel_runner;
+	cancel_runner.provider = &cancel_provider;
+	std::atomic<bool> cancel(false);
+	cancel_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
+		int last = c.GetLast();
+		if(id == "worker-task-1" && last >= 0 && c.Get(last).tool_calls.GetCount())
+			cancel.store(true);
+	};
+	String cancel_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_cancel_test");
+	DeleteFolderDeep(cancel_ws);
+	RealizeDirectory(cancel_ws);
+	AgentTeamConfig cancel_config = config;
+	cancel_config.workspace_dir = cancel_ws;
+	AgentTeamResult stopped = cancel_runner.Run(cancel_config, [&] { return cancel.load(); });
+	if(stopped.success || stopped.status != "Stopped" || cancel_provider.calls_made != 2 ||
+	   FileExists(AppendFileName(cancel_ws, "cancelled.txt"))) {
+		Cerr() << "FAILED: Agent team executed a shell tool after cancellation\n";
+		DeleteFolderDeep(cancel_ws);
+		return false;
+	}
+	DeleteFolderDeep(cancel_ws);
+
+	ScriptedMockProvider deadline_provider;
+	deadline_provider.script.Add(MakeContentResponse(
+		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
+	AgentTeamRunner deadline_runner;
+	deadline_runner.provider = &deadline_provider;
+	deadline_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
+		int last = c.GetLast();
+		if(id == "planner" && last >= 0 && c.Get(last).role == "user")
+			Sleep(1050);
+	};
+	AgentTeamConfig deadline_config = config;
+	deadline_config.max_run_seconds = 1;
+	std::atomic<bool> never_cancel(false);
+	AgentTeamResult timed_out = deadline_runner.Run(deadline_config, [&] { return never_cancel.load(); });
+	if(timed_out.success || timed_out.status != "Deadline exceeded" || deadline_provider.calls_made != 1) {
+		Cerr() << "FAILED: Agent team did not enforce its global deadline\n";
+		return false;
+	}
+	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool use and cancellation)\n";
+	return true;
+}
+
 static bool RunTest25()
 {
 	Cout() << "========================================================\n";
@@ -3084,6 +3198,11 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 41) {
+			bool success = RunTest41();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 	}
 
 	if(cmd.GetCount() >= 1 && (cmd[0] == "all-tests" || cmd[0] == "--test")) {
@@ -3112,6 +3231,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest36()) all_ok = false;
 		if(!RunTest37()) all_ok = false;
 		if(!RunTest38()) all_ok = false;
+		if(!RunTest41()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
@@ -3203,6 +3323,8 @@ CONSOLE_APP_MAIN
 			success = RunTest37();
 		else if(test_id == 38)
 			success = RunTest38();
+		else if(test_id == 41)
+			success = RunTest41();
 		else {
 			Cerr() << "Unknown test id: " << test_id << "\n";
 			SetExitCode(1);

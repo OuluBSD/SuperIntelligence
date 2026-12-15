@@ -71,6 +71,9 @@ void RegisterPlaygroundComponents() {
 
 	VfsValueExtFactory::Register<ChatThread>("ChatAI", VFSEXT_COMPONENT, "chat_ai", "AI Models");
 	VfsValueExtFactory::RegisterCtrl<ChatThread, ChatAiCtrl>("ChatAiCtrl");
+
+	VfsValueExtFactory::Register<AgentTeamThread>("AgentTeamThread", VFSEXT_COMPONENT, "agent_team", "AI Models");
+	VfsValueExtFactory::RegisterCtrl<AgentTeamThread, AgentTeamCtrl>("AgentTeamCtrl");
 }
 
 INITIALIZER(PlaygroundComponents) {
@@ -112,6 +115,7 @@ void PlaygroundWindow::InitDemoWorkspace() {
 
 	hash_t comp_th = TypedStringHasher<CompletionThread>("Completion");
 	hash_t chat_th = TypedStringHasher<ChatThread>("ChatAI");
+	hash_t agent_team_th = TypedStringHasher<AgentTeamThread>("AgentTeamThread");
 
 	app.AddNode(&root, "Text Completion", comp_th);
 	if (root.sub.GetCount() > 0 && root.sub[0].ext) {
@@ -129,6 +133,7 @@ void PlaygroundWindow::InitDemoWorkspace() {
 			th->conversation.Add(u, "assistant", "Hello! How can I assist you today?");
 		}
 	}
+	app.AddNode(&root, "Agent Team", agent_team_th);
 
 	app.SyncTree();
 }

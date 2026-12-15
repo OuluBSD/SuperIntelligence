@@ -24,6 +24,7 @@ NAMESPACE_UPP
 #include "Provider.h"
 #include "AuthStore.h"
 #include "Agent.h"
+#include "TeamRunner.h"
 #include "AgentCli.h"
 #include "AgentWebServer.h"
 

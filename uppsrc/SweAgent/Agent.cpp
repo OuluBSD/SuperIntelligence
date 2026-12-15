@@ -21,6 +21,12 @@ void Agent::SetProvider(LlmProvider* prov)
 	provider = prov;
 }
 
+void Agent::NotifyConversationChanged()
+{
+	if(WhenConversationChanged)
+		WhenConversationChanged(conversation);
+}
+
 static String SessionRoleLabel(MessageRole role) {
 	switch(role) {
 	case MessageRole::SYSTEM:
@@ -113,6 +119,7 @@ bool Agent::RewindSession(int keep_messages)
 		keep--;                                               // no tool calls without their results
 	if(keep < path.GetCount())
 		conversation.Remove(path[keep]);
+	NotifyConversationChanged();
 	PersistSession();
 	return true;
 }
@@ -179,6 +186,7 @@ bool Agent::ResumeSession(const String& id)
 	total_usage = s.usage;
 	total_cost = s.cost;
 	generation_count = s.generation_count;
+	NotifyConversationChanged();
 	return true;
 }
 
@@ -263,6 +271,7 @@ bool Agent::ExecuteTask(const String& instructions)
 	if(IsNull(conversation.created))
 		conversation.created = GetSysTime();
 	conversation.Add(conversation.GetLast(), "user", instructions);
+	NotifyConversationChanged();
 
 	String model = config.model_name;
 	String env_model = GetEnv("OPENROUTER_MODEL");
@@ -305,6 +314,7 @@ bool Agent::ExecuteTask(const String& instructions)
 			rm.finish = op->last_result.finish_reason;
 		}
 		rm.usage = used;
+		NotifyConversationChanged();
 
 		if(!response.reasoning.IsEmpty()) {
 			if(WhenReasoning)
@@ -322,8 +332,16 @@ bool Agent::ExecuteTask(const String& instructions)
 			PersistSession();
 			return true;
 		}
+		if(cancel_requested) {
+			if(WhenError)
+				WhenError("Task cancelled by user");
+			PersistSession();
+			return false;
+		}
 
 		for(int i = 0; i < response.tool_calls.GetCount(); i++) {
+			if(cancel_requested)
+				break;
 			const ToolCall& tc = response.tool_calls[i];
 			Tool* tool = FindTool(tc.name);
 			ValueMap args = ParseArgs(tc.arguments);
@@ -338,6 +356,7 @@ bool Agent::ExecuteTask(const String& instructions)
 					loop_msg.tool_call_id = tc.id;
 					loop_msg.content = loop_reason;
 					conversation.Append(loop_msg);
+					NotifyConversationChanged();
 					if(WhenError)
 						WhenError(loop_reason);
 					PersistSession();
@@ -347,6 +366,8 @@ bool Agent::ExecuteTask(const String& instructions)
 
 			if(WhenAction)
 				WhenAction(tc.name, args);
+			if(cancel_requested)
+				break;
 
 			String observation;
 			if(!tool) {
@@ -365,6 +386,7 @@ bool Agent::ExecuteTask(const String& instructions)
 			tool_msg.tool_call_id = tc.id;
 			tool_msg.content = observation;
 			conversation.Append(tool_msg);
+			NotifyConversationChanged();
 			if(cancel_requested)
 				break;
 		}

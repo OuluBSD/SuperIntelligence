@@ -42,6 +42,8 @@ file
 	Provider.cpp,
 	Agent.h,
 	Agent.cpp,
+	TeamRunner.h,
+	TeamRunner.cpp,
 	AgentCli.h,
 	AgentCli.cpp,
 	AuthStore.h,

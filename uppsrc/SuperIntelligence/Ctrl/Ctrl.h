@@ -12,6 +12,7 @@
 #include "AiSetupCtrl.h"
 #include "CompletionComponent.h"
 #include "ChatAiComponent.h"
+#include "AgentTeamComponent.h"
 #include "PlaygroundWindow.h"
 
 #endif
