@@ -1203,7 +1203,7 @@ static bool RunTest25()
 
 	String ws = AppendFileName(GetTempPath(), "sweagent_memory_test");
 	RealizeDirectory(ws);
-	String memdir = MemoryStore::GetMemoryDir(ws);
+	String memdir = SweMemoryStore::GetMemoryDir(ws);
 	DeleteFolderDeep(memdir);
 
 	MemorySaveTool save_tool;
@@ -1227,7 +1227,7 @@ static bool RunTest25()
 		return false;
 	}
 
-	Vector<String> notes = MemoryStore::ListNotes(ws);
+	Vector<String> notes = SweMemoryStore::ListNotes(ws);
 	if(notes.GetCount() != 2 || notes[0] != "architecture" || notes[1] != "build_commands") {
 		Cerr() << "FAILED: ListNotes mismatch\n";
 		return false;
@@ -1279,9 +1279,9 @@ static bool RunTest25()
 		return false;
 	}
 
-	if(MemoryStore::SanitizeTitle("a b/c") != "a_b_c" ||
-	   MemoryStore::SanitizeTitle(".") != "untitled" ||
-	   MemoryStore::SanitizeTitle("") != "untitled") {
+	if(SweMemoryStore::SanitizeTitle("a b/c") != "a_b_c" ||
+	   SweMemoryStore::SanitizeTitle(".") != "untitled" ||
+	   SweMemoryStore::SanitizeTitle("") != "untitled") {
 		Cerr() << "FAILED: SanitizeTitle mismatch\n";
 		return false;
 	}
@@ -1298,20 +1298,20 @@ static bool RunTest25()
 	}
 
 	String content;
-	if(!MemoryStore::LoadNote(ws, "architecture", content) ||
+	if(!SweMemoryStore::LoadNote(ws, "architecture", content) ||
 	   content.Find("ReAct") < 0) {
 		Cerr() << "FAILED: LoadNote mismatch\n";
 		return false;
 	}
 
-	if(!MemoryStore::DeleteNote(ws, "build_commands") ||
-	   MemoryStore::ListNotes(ws).GetCount() != 2) {
+	if(!SweMemoryStore::DeleteNote(ws, "build_commands") ||
+	   SweMemoryStore::ListNotes(ws).GetCount() != 2) {
 		Cerr() << "FAILED: DeleteNote mismatch\n";
 		return false;
 	}
 
-	MemoryStore::DeleteNote(ws, "architecture");
-	MemoryStore::DeleteNote(ws, "a b/c");
+	SweMemoryStore::DeleteNote(ws, "architecture");
+	SweMemoryStore::DeleteNote(ws, "a b/c");
 	DeleteFolderDeep(memdir);
 	Cout() << "Task 25 PASSED (Verified save, list, ranked search, sanitize and delete)\n";
 	return true;
@@ -1950,7 +1950,7 @@ static bool RunTest34()
 	String ws = AppendFileName(GetTempPath(), "sweagent_cli_test");
 	RealizeDirectory(ws);
 	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
-	DeleteFolderDeep(MemoryStore::GetMemoryDir(ws));
+	DeleteFolderDeep(SweMemoryStore::GetMemoryDir(ws));
 	DeleteFolderDeep(SkillStore::GetSkillsDir(ws));
 
 	ScriptedMockProvider prov;
@@ -2123,7 +2123,7 @@ static bool RunTest34()
 	FileDelete(AppendFileName(ws, "cli_marker.txt"));
 	FileDelete(export_path);
 	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
-	DeleteFolderDeep(MemoryStore::GetMemoryDir(ws));
+	DeleteFolderDeep(SweMemoryStore::GetMemoryDir(ws));
 	DeleteFolderDeep(skills_dir);
 	Cout() << "Task 34 PASSED (Verified commands, task output, sessions, memory, skills)\n";
 	return true;
@@ -2547,9 +2547,6 @@ static bool RunTest36()
 		return false;
 	}
 
-	if(!cli.HandleLine("/auth key sk-or-second-99887766554433221100").Find("sk-or...2100") >= 0 || true) {
-		;
-	}
 	String key_set = cli.HandleLine("/auth key sk-or-second-99887766554433221100");
 	if(key_set.Find("sk-or...1100") < 0 || key_set.Find("(saved)") < 0) {
 		Cerr() << "FAILED: /auth key mismatch: " << key_set << "\n";
