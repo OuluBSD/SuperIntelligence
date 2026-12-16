@@ -10,16 +10,27 @@ public:
 	virtual String GetDescription() const = 0;
 	virtual ValueMap GetParametersSchema() const = 0;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const = 0;
+	virtual Value ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
+	                                std::atomic<bool>* cancel) const {
+		if(cancel && cancel->load())
+			return "Error: tool cancelled before execution.";
+		return Execute(args, workspace_dir);
+	}
 };
 
 // OpenRouter shell tool (alias: bash)
 class ShellTool : public Tool {
 public:
+	int timeout_seconds = 0;
+	Vector<String> environment;
+	void SetEnvironment(const String& name, const String& value);
 	virtual String GetName() const override { return "shell"; }
 	virtual Vector<String> GetAliases() const override;
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+	virtual Value ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
+	                                std::atomic<bool>* cancel) const override;
 };
 typedef ShellTool BashTool;
 

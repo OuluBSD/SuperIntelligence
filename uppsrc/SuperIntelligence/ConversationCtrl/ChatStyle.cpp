@@ -2,8 +2,8 @@
 
 NAMESPACE_UPP
 
-static const char *sLayoutId[] = { "pages", "bubbles", "log", "trace" };
-static const char *sLayoutLabel[] = { "Pages", "Bubbles", "Log", "Agent trace" };
+static const char *sLayoutId[] = { "pages", "bubbles", "log", "trace", "terminal" };
+static const char *sLayoutLabel[] = { "Pages", "Bubbles", "Log", "Agent trace", "Terminal REPL" };
 
 String ChatLayoutId(int layout)
 {
@@ -161,9 +161,9 @@ static String sToggle(int id, bool expanded, const String& label, const ChatStyl
 }
 
 String ChatMessageQtf(const ConversationMessage& m, const String& text, bool pending, const ChatStyle& s,
-                      bool trace, bool expanded, bool summary)
+                      bool trace, bool expanded, bool summary, bool terminal)
 {
-	String ink = "[@" + QtfColor(s.text) + " ";
+	String ink = terminal ? "[C@" + QtfColor(s.text) + " " : "[@" + QtfColor(s.text) + " ";
 	if(summary) {
 		String first = TrimBoth(text);
 		int nl = first.Find('\n');
@@ -192,7 +192,7 @@ String ChatMessageQtf(const ConversationMessage& m, const String& text, bool pen
 	if(trace && m.role == "tool") {
 		int lines = Split(text, '\n', false).GetCount();
 		body = sTextQtf(text, s, expanded ? INT_MAX : 4);
-		body = "[C1@" + QtfColor(s.code) + " " + body + "]";
+		body = "[C@" + QtfColor(s.code) + " " + body + "]";
 		if(lines > 4)
 			body << "&" << sToggle(m.id, expanded, expanded ? "less" : Format("%d more lines", lines - 4), s);
 	}
@@ -205,7 +205,7 @@ String ChatMessageQtf(const ConversationMessage& m, const String& text, bool pen
 			args = args.Left(120) + "...";
 		if(qtf.GetCount())
 			qtf << "&";
-		qtf << "[C1@" << QtfColor(s.accent_tool) << " \xe2\x86\x92 " << DeQtf(c.name) << "(" << DeQtf(args) << ")]";
+		qtf << "[C@" << QtfColor(s.accent_tool) << " \xe2\x86\x92 " << DeQtf(c.name) << "(" << DeQtf(args) << ")]";
 	}
 	if(m.tool_log.GetCount()) {
 		String log;

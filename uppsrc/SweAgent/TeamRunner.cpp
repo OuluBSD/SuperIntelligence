@@ -1,11 +1,189 @@
 #include "SweAgent.h"
 #ifdef PLATFORM_LINUX
+#include <errno.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #endif
 
 NAMESPACE_UPP
 
 namespace {
+
+#ifdef PLATFORM_LINUX
+String CanonicalPath(const String& path)
+{
+	char resolved[PATH_MAX];
+	if(!realpath(~path, resolved))
+		return Null;
+	return NormalizePath(String(resolved));
+}
+
+bool IsWithinWorkspace(const String& root, const String& path)
+{
+	if(root == "/")
+		return path.StartsWith("/");
+	return path == root || path.StartsWith(root + "/");
+}
+
+bool HasParentComponent(const String& path)
+{
+	int start = 0;
+	for(int i = 0; i <= path.GetCount(); i++) {
+		if(i == path.GetCount() || path[i] == '/' || path[i] == '\\') {
+			if(path.Mid(start, i - start) == "..")
+				return true;
+			start = i + 1;
+		}
+	}
+	return false;
+}
+
+bool ResolveTeamPath(const String& workspace, String path, bool allow_missing_leaf,
+	                 String& resolved, String& error)
+{
+	String root = CanonicalPath(workspace);
+	if(root.IsEmpty() || !DirectoryExists(root)) {
+		error = "Error: Agent Team workspace is unavailable.";
+		return false;
+	}
+	if(path.IsEmpty()) {
+		error = "Error: path is required.";
+		return false;
+	}
+	if(IsFullPath(path) || HasParentComponent(path)) {
+		error = "Error: Agent Team paths must be relative and cannot contain '..'.";
+		return false;
+	}
+	String candidate = NormalizePath(AppendFileName(root, path));
+	if(!IsWithinWorkspace(root, candidate)) {
+		error = "Error: path is outside the Agent Team workspace.";
+		return false;
+	}
+	struct stat info;
+	if(lstat(~candidate, &info) == 0) {
+		String real = CanonicalPath(candidate);
+		if(real.IsEmpty() || !IsWithinWorkspace(root, real)) {
+			error = "Error: symlink target is outside the Agent Team workspace.";
+			return false;
+		}
+		resolved = real;
+		return true;
+	}
+	if(errno != ENOENT) {
+		error = "Error: path cannot be checked safely.";
+		return false;
+	}
+	if(!allow_missing_leaf) {
+		error = "Error: path does not exist inside the Agent Team workspace.";
+		return false;
+	}
+	String parent = GetFileFolder(candidate);
+	String real_parent = CanonicalPath(parent);
+	if(real_parent.IsEmpty() || !IsWithinWorkspace(root, real_parent)) {
+		error = "Error: parent directory must exist inside the Agent Team workspace.";
+		return false;
+	}
+	resolved = AppendFileName(real_parent, GetFileName(candidate));
+	if(!IsWithinWorkspace(root, resolved)) {
+		error = "Error: path is outside the Agent Team workspace.";
+		return false;
+	}
+	return true;
+}
+#endif
+
+class AgentTeamFileReadTool : public FileReadTool {
+public:
+	Value Execute(const ValueMap& args, const String& workspace) const override
+	{
+		String path = args["path"];
+		if(path.IsEmpty())
+			path = args["file"];
+		String resolved, error;
+#ifdef PLATFORM_LINUX
+		if(!ResolveTeamPath(workspace, path, false, resolved, error))
+			return error;
+#else
+		return "Error: Agent Team file access requires a supported workspace sandbox.";
+#endif
+		ValueMap safe_args = args;
+		safe_args.Set("path", resolved);
+		return FileReadTool::Execute(safe_args, String());
+	}
+};
+
+class AgentTeamFileWriteTool : public FileWriteTool {
+public:
+	Value Execute(const ValueMap& args, const String& workspace) const override
+	{
+		String path = args["path"];
+		String resolved, error;
+#ifdef PLATFORM_LINUX
+		if(!ResolveTeamPath(workspace, path, true, resolved, error))
+			return error;
+#else
+		return "Error: Agent Team file access requires a supported workspace sandbox.";
+#endif
+		ValueMap safe_args = args;
+		safe_args.Set("path", resolved);
+		return FileWriteTool::Execute(safe_args, String());
+	}
+};
+
+class AgentTeamFileEditTool : public FileEditTool {
+public:
+	Value Execute(const ValueMap& args, const String& workspace) const override
+	{
+		String path = args["path"];
+		if(path.IsEmpty())
+			path = args["file"];
+		String resolved, error;
+#ifdef PLATFORM_LINUX
+		if(!ResolveTeamPath(workspace, path, false, resolved, error))
+			return error;
+#else
+		return "Error: Agent Team file access requires a supported workspace sandbox.";
+#endif
+		ValueMap safe_args = args;
+		safe_args.Set("path", resolved);
+		return FileEditTool::Execute(safe_args, String());
+	}
+};
+
+class AgentTeamListDirTool : public ListDirTool {
+public:
+	Value Execute(const ValueMap& args, const String& workspace) const override
+	{
+		String path = args["path"];
+		if(path.IsEmpty())
+			path = ".";
+		String resolved, error;
+#ifdef PLATFORM_LINUX
+		if(!ResolveTeamPath(workspace, path, false, resolved, error))
+			return error;
+#else
+		return "Error: Agent Team file access requires a supported workspace sandbox.";
+#endif
+		ValueMap safe_args = args;
+		safe_args.Set("path", resolved);
+		return ListDirTool::Execute(safe_args, String());
+	}
+};
+
+String ShellQuote(const String& value)
+{
+	String quoted = "'";
+	for(int i = 0; i < value.GetCount(); i++) {
+		if(value[i] == '\'')
+			quoted << "'\\''";
+		else
+			quoted.Cat(value[i]);
+	}
+	quoted << "'";
+	return quoted;
+}
 
 void AppendToolOutput(String& out, const String& chunk, bool& truncated)
 {
@@ -48,32 +226,77 @@ public:
 
 	Value Execute(const ValueMap& args, const String& workspace_dir) const override
 	{
+		return ExecuteCancellable(args, workspace_dir, nullptr);
+	}
+
+	Value ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
+	                         std::atomic<bool>* cancel) const override
+	{
 		String command = args["command"];
 		if(command.IsEmpty())
 			command = args["cmd"];
 		if(command.IsEmpty())
 			return "Error: missing required parameter 'command'.";
+#ifdef PLATFORM_LINUX
+		String root = CanonicalPath(workspace_dir);
+		if(root.IsEmpty() || !DirectoryExists(root))
+			return "Error: Agent Team workspace is unavailable.";
+		String bwrap = GetFileOnPath("bwrap", GetEnv("PATH"), false);
+		if(bwrap.IsEmpty())
+			return "Error: bwrap sandbox is unavailable; Agent Team shell execution is disabled.";
 
-		Vector<String> shell_args;
-		shell_args.Add("-c");
-		shell_args.Add(command);
+		Vector<String> bwrap_args;
+		bwrap_args.Add(bwrap);
+		bwrap_args.Add("--die-with-parent");
+		bwrap_args.Add("--unshare-all");
+		bwrap_args.Add("--unshare-net");
+		bwrap_args.Add("--ro-bind");
+		bwrap_args.Add("/usr");
+		bwrap_args.Add("/usr");
+		bwrap_args.Add("--symlink");
+		bwrap_args.Add("/usr/bin");
+		bwrap_args.Add("/bin");
+		if(DirectoryExists("/usr/lib")) {
+			bwrap_args.Add("--symlink");
+			bwrap_args.Add("/usr/lib");
+			bwrap_args.Add("/lib");
+		}
+		if(DirectoryExists("/usr/lib64")) {
+			bwrap_args.Add("--symlink");
+			bwrap_args.Add("/usr/lib64");
+			bwrap_args.Add("/lib64");
+		}
+		bwrap_args.Add("--dev");
+		bwrap_args.Add("/dev");
+		bwrap_args.Add("--proc");
+		bwrap_args.Add("/proc");
+		bwrap_args.Add("--tmpfs");
+		bwrap_args.Add("/tmp");
+		bwrap_args.Add("--dir");
+		bwrap_args.Add("/workspace");
+		bwrap_args.Add("--bind");
+		bwrap_args.Add(root);
+		bwrap_args.Add("/workspace");
+		bwrap_args.Add("--chdir");
+		bwrap_args.Add("/workspace");
+		bwrap_args.Add("--");
+		bwrap_args.Add("/usr/bin/env");
+		bwrap_args.Add("-i");
+		bwrap_args.Add("PATH=/usr/bin:/bin");
+		bwrap_args.Add("HOME=/tmp");
+		bwrap_args.Add("LANG=C");
+		bwrap_args.Add("/bin/bash");
+		bwrap_args.Add("-c");
+		bwrap_args.Add(command);
+		static const char sandbox_env[] = "PATH=/usr/bin:/bin\0HOME=/tmp\0LANG=C\0\0";
 		LocalProcess process;
-		const char *cwd = workspace_dir.IsEmpty() ? NULL : ~workspace_dir;
-#ifdef PLATFORM_LINUX
-		Vector<String> setsid_args;
-		setsid_args.Add("bash");
-		setsid_args.Add("-c");
-		setsid_args.Add(command);
-		if(!process.Start("setsid", setsid_args, NULL, cwd))
+		if(!process.Start2("setsid", bwrap_args, sandbox_env, NULL))
 #else
-		if(!process.Start("bash", shell_args, NULL, cwd))
+		return "Error: Agent Team shell sandbox is only supported on Linux.";
 #endif
-			return "Error: failed to start shell.";
-
-		int pid = 0;
+		return "Error: failed to start bwrap sandbox.";
 #ifdef PLATFORM_LINUX
-		pid = process.GetPid();
-#endif
+		int pid = process.GetPid();
 		int64 started = msecs();
 		String output;
 		bool truncated = false;
@@ -82,7 +305,7 @@ public:
 			process.Read2(out, err);
 			AppendToolOutput(output, out, truncated);
 			AppendToolOutput(output, err, truncated);
-			if(should_stop && should_stop()) {
+			if((cancel && cancel->load()) || (should_stop && should_stop())) {
 				TerminateTeamShell(process, pid);
 				if(truncated)
 					output << "\n[command output truncated]";
@@ -105,6 +328,7 @@ public:
 		if(exit_code != 0)
 			return "Exit code " + Format("%d", exit_code) + ":\n" + output;
 		return output.IsEmpty() ? "(command completed with no output)" : output;
+#endif
 	}
 };
 
@@ -226,10 +450,10 @@ AgentTeamResult AgentTeamRunner::Run(const AgentTeamConfig& config, Function<boo
 		shell->timeout_seconds = max(1, config.tool_timeout_seconds);
 		shell->should_stop = [&] { return Stopped(config, started, cancel_requested, result); };
 		worker.AddTool(shell);
-		worker.AddTool(new FileReadTool);
-		worker.AddTool(new FileWriteTool);
-		worker.AddTool(new FileEditTool);
-		worker.AddTool(new ListDirTool);
+		worker.AddTool(new AgentTeamFileReadTool);
+		worker.AddTool(new AgentTeamFileWriteTool);
+		worker.AddTool(new AgentTeamFileEditTool);
+		worker.AddTool(new AgentTeamListDirTool);
 		String worker_id = "worker-" + todo.id;
 		String title = todo.role + ": " + todo.title;
 		worker.WhenConversationChanged = [&](const Conversation& c) {

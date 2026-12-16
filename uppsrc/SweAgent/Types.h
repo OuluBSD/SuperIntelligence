@@ -10,6 +10,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 	Vector<String> fallback_models;
 	int max_steps = 20;
 	int timeout_secs = 120;
+	int tool_timeout_secs = 0;
+	bool use_environment_model = true;
 	int thinking_effort = 0;
 	String workspace_dir = ".";
 	String system_prompt;
@@ -35,6 +37,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  fallback_models(clone(o.fallback_models)),
 		  max_steps(o.max_steps),
 		  timeout_secs(o.timeout_secs),
+		  tool_timeout_secs(o.tool_timeout_secs),
+		  use_environment_model(o.use_environment_model),
 		  thinking_effort(o.thinking_effort),
 		  workspace_dir(o.workspace_dir),
 		  system_prompt(o.system_prompt),
@@ -59,6 +63,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		fallback_models = clone(o.fallback_models);
 		max_steps = o.max_steps;
 		timeout_secs = o.timeout_secs;
+		tool_timeout_secs = o.tool_timeout_secs;
+		use_environment_model = o.use_environment_model;
 		thinking_effort = o.thinking_effort;
 		workspace_dir = o.workspace_dir;
 		system_prompt = o.system_prompt;
@@ -86,6 +92,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 			("fallback_models", fallback_models)
 			("max_steps", max_steps)
 			("timeout_secs", timeout_secs)
+			("tool_timeout_secs", tool_timeout_secs)
+			("use_environment_model", use_environment_model)
 			("thinking_effort", thinking_effort)
 			("workspace_dir", workspace_dir)
 			("system_prompt", system_prompt)
@@ -111,6 +119,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		   ("fallback_models", fallback_models)
 		   ("max_steps", max_steps)
 		   ("timeout_secs", timeout_secs)
+		   ("tool_timeout_secs", tool_timeout_secs)
+		   ("use_environment_model", use_environment_model)
 		   ("thinking_effort", thinking_effort)
 		   ("workspace_dir", workspace_dir)
 		   ("system_prompt", system_prompt)

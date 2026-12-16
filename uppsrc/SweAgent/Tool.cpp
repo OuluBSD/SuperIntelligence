@@ -1,4 +1,7 @@
 #include "SweAgent.h"
+#ifdef PLATFORM_LINUX
+#include <signal.h>
+#endif
 
 NAMESPACE_UPP
 
@@ -34,34 +37,146 @@ Vector<String> ShellTool::GetAliases() const {
 }
 
 String ShellTool::GetDescription() const {
-	return "Execute a shell command inside the workspace and return its output.";
+	return "Execute a shell command with the selected workspace as the working directory. "
+	       "Host access is unrestricted and not sandboxed.";
 }
 
 ValueMap ShellTool::GetParametersSchema() const {
 	ValueMap properties;
-	properties.Add("command", SweAgentStringParam("Shell command to execute inside the workspace."));
+	properties.Add("command", SweAgentStringParam("Shell command to execute; the selected workspace is only the working directory, "
+	                                             "with unrestricted host access and no sandbox."));
 	ValueArray required;
 	required.Add("command");
 	return SweAgentToolJsonSchema(properties, required);
 }
 
-Value ShellTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+static void AppendShellOutput(String& output, const String& chunk, bool& truncated)
+{
+	const int max_output = 256 * 1024;
+	int room = max_output - output.GetCount();
+	if(room <= 0) {
+		truncated = true;
+		return;
+	}
+	int take = min(room, chunk.GetCount());
+	if(take)
+		output.Cat(~chunk, take);
+	if(take < chunk.GetCount())
+		truncated = true;
+}
+
+static void TerminateShell(LocalProcess& process, int pid)
+{
+#ifdef PLATFORM_LINUX
+	if(pid > 0) {
+		if(::kill(-pid, SIGTERM) < 0) {
+			process.Kill();
+			return;
+		}
+		int64 grace_end = msecs() + 500;
+		while(process.IsRunning() && msecs() < grace_end)
+			Sleep(10);
+		if(process.IsRunning() && ::kill(-pid, SIGKILL) < 0)
+			process.Kill();
+		return;
+	}
+#endif
+	process.Kill();
+}
+
+static String ShellQuote(const String& value)
+{
+	String quoted = "'";
+	for(int i = 0; i < value.GetCount(); i++) {
+		if(value[i] == '\'')
+			quoted << "'\\''";
+		else
+			quoted.Cat(value[i]);
+	}
+	quoted << "'";
+	return quoted;
+}
+
+void ShellTool::SetEnvironment(const String& name, const String& value)
+{
+	if(name.IsEmpty())
+		return;
+	for(int i = 0; i < name.GetCount(); i++)
+		if(!IsAlNum(name[i]) && name[i] != '_')
+			return;
+	environment.Add(name + "=" + value);
+}
+
+Value ShellTool::Execute(const ValueMap& args, const String& workspace_dir) const
+{
+	return ExecuteCancellable(args, workspace_dir, nullptr);
+}
+
+Value ShellTool::ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
+	                                std::atomic<bool>* cancel) const {
 	String command = args["command"];
 	if(command.IsEmpty())
 		command = args["cmd"];
 	if(command.IsEmpty())
 		return "Error: missing required parameter 'command'.";
+	if(!environment.IsEmpty()) {
+		String prefixed;
+		for(const String& entry : environment) {
+			int eq = entry.Find('=');
+			if(eq > 0)
+				prefixed << "export " << entry.Left(eq) << "=" << ShellQuote(entry.Mid(eq + 1)) << "; ";
+		}
+		command = prefixed + command;
+	}
 
 	LocalProcess process;
-	Vector<String> bash_args;
-	bash_args.Add("-c");
-	bash_args.Add(command);
+	Vector<String> shell_args;
+	const char* shell = "bash";
+#ifdef PLATFORM_LINUX
+	Vector<String> args2;
+	args2.Add("bash");
+	args2.Add("-c");
+	args2.Add(command);
+	shell = "setsid";
+	shell_args = pick(args2);
+#else
+	shell_args.Add("-c");
+	shell_args.Add(command);
+#endif
 	const char* cd = workspace_dir.IsEmpty() ? NULL : ~workspace_dir;
-	if(!process.Start("bash", bash_args, NULL, cd))
+	if(!process.Start2(shell, shell_args, NULL, cd))
 		return "Error: failed to start shell.";
 
+	int pid = 0;
+#ifdef PLATFORM_LINUX
+	pid = process.GetPid();
+#endif
+	int64 started = msecs();
 	String out;
-	int exit_code = process.Finish(out);
+	bool truncated = false;
+	while(process.IsRunning()) {
+		String stdout_chunk, stderr_chunk;
+		process.Read2(stdout_chunk, stderr_chunk);
+		AppendShellOutput(out, stdout_chunk, truncated);
+		AppendShellOutput(out, stderr_chunk, truncated);
+		bool timed_out = timeout_seconds > 0 && msecs() - started >= (int64)timeout_seconds * 1000;
+		if((cancel && cancel->load()) || timed_out) {
+			TerminateShell(process, pid);
+			String tail;
+			process.Finish(tail);
+			AppendShellOutput(out, tail, truncated);
+			if(truncated)
+				out << "\n[command output truncated]";
+			return (timed_out ? "Error: shell command timed out after " + Format("%d", timeout_seconds) + " seconds.\n"
+			                  : "Error: shell command cancelled.\n") + out;
+		}
+		Sleep(10);
+	}
+	String tail;
+	int exit_code = process.Finish(tail);
+	AppendShellOutput(out, tail, truncated);
+	if(truncated)
+		out << "\n[command output truncated]";
 	if(exit_code != 0)
 		return "Exit code " + Format("%d", exit_code) + ":\n" + out;
 	return out.IsEmpty() ? "(command completed with no output)" : out;

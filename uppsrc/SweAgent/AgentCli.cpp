@@ -284,7 +284,7 @@ String AgentCli::AuthWizardStep(const String& line) {
 		if(!models_err.IsEmpty())
 			sb << "(model catalog unavailable: " << models_err << " - type a slug manually)\n";
 		if(models.GetCount() > 0) {
-			sb << "Catalog has " << models.GetCount() << " models. Enter a number from the list, an exact model slug,\n"
+			sb << "Catalog has " << models.GetCount() << " text-output models. Enter a number from the list, an exact model slug,\n"
 				<< "or a search text to filter (comma chains filters, e.g. 'free,google').\n";
 			int shown = min(20, auth_view.GetCount());
 			for(int i = 0; i < shown; i++)
@@ -577,7 +577,7 @@ String AgentCli::CmdHelp(const Vector<String>&) {
 		<< "  /tools                         List registered agent tools.\n"
 		<< "  /auth                          Interactive auth setup (API key + model).\n"
 		<< "  /auth status | key <k> | endpoint <u> | model <s> | cancel\n"
-		<< "  /models [filter]               List the model catalog; comma chains filters.\n"
+		<< "  /models [filter]               List text-output models; comma chains filters.\n"
 		<< "  /model <n | exact-slug>        Set and save the model.\n"
 		<< "  /show-thinking | /hide-thinking  Toggle indented intermediate thinking lines.\n"
 		<< "  /theme dark | light | none     Font-color theme (dark default; NO_COLOR honored).\n"

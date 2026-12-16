@@ -261,6 +261,28 @@ GUI_APP_MAIN
 			         "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n");
 			s.Close();
 		};
+		auto serve_text = [&](const String& content) {
+			TcpSocket s;
+			if(!s.Accept(listener))
+				return;
+			s.Timeout(5000);
+			String hdr;
+			while(hdr.Find("\r\n\r\n") < 0 && !s.IsEof() && !s.IsError())
+				hdr.Cat(s.Get(1));
+			int len = 0;
+			for(const String& ln : Split(hdr, '\n'))
+				if(ToLower(ln).StartsWith("content-length:"))
+					len = StrInt(TrimBoth(ln.Mid(15)));
+			s.GetAll(len);
+			s.PutAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+			String event = "data: {\"model\":\"fake/model\",\"choices\":[{\"delta\":{\"content\":" +
+			               AsJSON(Value(content)) + "},\"finish_reason\":null}]}\n\n";
+			s.PutAll(event);
+			s.PutAll("data: {\"model\":\"fake/model\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
+			         "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5}}\n\n"
+			         "data: [DONE]\n\n");
+			s.Close();
+		};
 		String store = AppendFileName(work, "store");
 		{
 			TestWin w;
@@ -286,6 +308,25 @@ GUI_APP_MAIN
 			CHECK(LoadConversation(AppendFileName(store, w.chat.GetConversationPath()), l) && l.messages.GetCount() == 2
 			      && l.Get(l.GetLast()).content == last.content, "and saved in the store");
 			CHECK(w.chat.GetStatus().StartsWith("Answered by fake/model"), "status: " + w.chat.GetStatus());
+
+			std::atomic<int> tool_calls{0};
+			w.chat.WhenTools = [](const Conversation&) {
+				return "[{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"parameters\":{\"type\":\"object\"}}}]";
+			};
+			w.chat.WhenToolCall = [&](const String&, const ToolCall&, bool& ok, std::atomic<bool>&) {
+				tool_calls++;
+				ok = true;
+				return String();
+			};
+			String marker = AppendFileName(work, "markdown-shell-executed");
+			String code_block = "```bash\ntouch " + marker + "\n```";
+			th.Run([&] { serve_text(code_block); });
+			w.chat.InsertInput("Explain this command without running it");
+			w.chat.Send();
+			bool markdown_done = sPumpUntil([&] { return !w.chat.IsBusy(); }, 8000);
+			th.Wait();
+			CHECK(markdown_done && tool_calls.load() == 0 && !FileExists(marker),
+			      "assistant Markdown shell blocks are not executed as tools");
 
 			// Stop while streaming.
 			th.Run([&] { serve(40, 100); });

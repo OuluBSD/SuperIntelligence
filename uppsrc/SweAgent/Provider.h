@@ -19,6 +19,7 @@ public:
 
 	virtual bool LoadApiKey() = 0;
 	virtual Vector<String> GetAllowedModels() = 0;
+	virtual void SetCancelToken(std::atomic<bool>*) {}
 
 	virtual GenerationUsage GetLastUsage() const { return GenerationUsage(); }
 };
@@ -36,6 +37,8 @@ public:
 	int timeout_secs;
 	int thinking_effort;               // 0 = model default, 1 low, 2 medium, 3 high (reasoning text returned)
 	bool drop_params;
+	bool allow_text_action_fallback = true;
+	std::atomic<bool>* cancel_token = nullptr;
 	double temperature;                // < 0 = server default
 	ChatResult last_result;            // the last request: generation id, served model, usage, attempts
 
@@ -53,6 +56,7 @@ public:
 
 	virtual bool LoadApiKey() override;
 	virtual Vector<String> GetAllowedModels() override;
+	virtual void SetCancelToken(std::atomic<bool>* token) override { cancel_token = token; }
 
 	static String NormalizeModelSlug(const String& model);
 	static Vector<String> ExtractTextActions(const String& content);

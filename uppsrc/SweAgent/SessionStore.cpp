@@ -33,7 +33,23 @@ bool SessionStore::Save(const String& workspace_dir, const AgentSession& session
 	if(copy.created <= 0)
 		copy.created = now;
 	copy.updated = now;
-	return SaveFile(path, StoreAsJson(copy));
+	String tmp = path + ".tmp";
+	if(!SaveFile(tmp, StoreAsJson(copy)))
+		return false;
+#ifdef PLATFORM_POSIX
+	if(!FileMove(tmp, path)) {
+		FileDelete(tmp);
+		return false;
+	}
+	return true;
+#else
+	if(!SaveFile(path, StoreAsJson(copy))) {
+		FileDelete(tmp);
+		return false;
+	}
+	FileDelete(tmp);
+	return true;
+#endif
 }
 
 bool SessionStore::Load(const String& workspace_dir, const String& id, AgentSession& session) {

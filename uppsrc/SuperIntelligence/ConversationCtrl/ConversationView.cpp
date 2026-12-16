@@ -69,7 +69,7 @@ void ChatFlow::Arrange()
 	int gap = Zx(s.gap);
 	int rad = Zx(s.radius);
 	int inset = layout == CHAT_BUBBLES ? max(rad / 2, Zx(2)) : 0;
-	int hh = s.header_font.GetCy() + Zy(2);
+	int hh = (layout == CHAT_TERMINAL ? Monospace() : s.header_font).GetCy() + Zy(2);
 	int y = gap;
 	for(int i = 0; i < places.GetCount() && i < views->GetCount(); i++) {
 		Place& p = places[i];
@@ -94,7 +94,7 @@ void ChatFlow::Arrange()
 			p.body = p.box;
 			y = p.box.bottom + 1;
 		}
-		else {                                     // trace
+		else if(layout == CHAT_TRACE) {
 			int bar = Zx(4);
 			p.header = Point(gap + bar + Zx(4), y);
 			y += hh;
@@ -102,6 +102,15 @@ void ChatFlow::Arrange()
 			int bh = v.HeightFor(bw - bar - Zx(2));
 			p.box = RectC(gap, y, bw, bh);
 			p.body = Rect(p.box.left + bar + Zx(2), p.box.top, p.box.right, p.box.bottom);
+			y = p.box.bottom + gap;
+		}
+		else {
+			p.header = Point(gap, y);
+			y += hh;
+			int bw = W - 2 * gap;
+			int bh = v.HeightFor(bw);
+			p.box = RectC(gap, y, bw, bh);
+			p.body = p.box;
 			y = p.box.bottom + gap;
 		}
 	}
@@ -140,13 +149,16 @@ void ChatFlow::Paint(Draw& w)
 		if(box.bottom < 0 - Zy(40) || box.top > sz.cy + Zy(40))
 			continue;
 		if(!IsNull(p.header))
-			w.DrawText(p.header.x, p.header.y - dy, p.header_text, s.header_font, s.header);
+			w.DrawText(p.header.x, p.header.y - dy, p.header_text,
+			           layout == CHAT_TERMINAL ? Monospace() : s.header_font, s.header);
 		if(layout == CHAT_BUBBLES)
 			sRoundRect(w, box, Zx(s.radius), p.paper);
 		else if(layout == CHAT_LOG)
 			w.DrawRect(box.left, box.bottom, box.Width(), 1, s.border);
-		else
+		else if(layout == CHAT_TRACE)
 			w.DrawRect(box.left, box.top, Zx(4), box.Height(), p.accent);
+		else
+			w.DrawRect(box.left, box.bottom, box.Width(), 1, s.border);
 	}
 }
 
@@ -192,7 +204,7 @@ String ConversationView::Qtf(int id) const
 	const ConversationMessage& m = conv->Get(id);
 	bool exp = expanded.Find(id) >= 0;
 	String q = ChatMessageQtf(m, conv->ShownText(id), id == pending, *style, layout == CHAT_TRACE, exp,
-	                          layout == CHAT_LOG && !exp);
+	                          layout == CHAT_LOG && !exp, layout == CHAT_TERMINAL);
 	if(layout == CHAT_LOG && exp)
 		q = "[^toggle:" + AsString(id) + "^@" + QtfColor(style->link) + " \xe2\x96\xbe] " + q;
 	return q;

@@ -1,0 +1,11 @@
+description "Local peer messaging client for neutral SweAgent sessions\377";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	main.cpp;
+
+mainconfig
+	"" = "";

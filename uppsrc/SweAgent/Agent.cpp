@@ -16,6 +16,42 @@ void Agent::AddTool(Tool* tool)
 	}
 }
 
+bool Agent::QueueInput(const String& text)
+{
+	if(text.IsEmpty())
+		return false;
+	std::lock_guard<std::mutex> lock(pending_mutex_);
+	pending_inputs_.Add(text);
+	return true;
+}
+
+bool Agent::HasQueuedInput() const
+{
+	std::lock_guard<std::mutex> lock(pending_mutex_);
+	return !pending_inputs_.IsEmpty();
+}
+
+Vector<String> Agent::TakeQueuedInputs()
+{
+	std::lock_guard<std::mutex> lock(pending_mutex_);
+	Vector<String> inputs = pick(pending_inputs_);
+	pending_inputs_.Clear();
+	return inputs;
+}
+
+bool Agent::AppendQueuedInputs()
+{
+	Vector<String> inputs = TakeQueuedInputs();
+	for(const String& input : inputs) {
+		current_task = input;
+		conversation.Add(conversation.GetLast(), "user", input);
+		NotifyConversationChanged();
+		if(WhenInputAccepted)
+			WhenInputAccepted(input);
+	}
+	return !inputs.IsEmpty();
+}
+
 void Agent::SetProvider(LlmProvider* prov)
 {
 	provider = prov;
@@ -25,6 +61,7 @@ void Agent::NotifyConversationChanged()
 {
 	if(WhenConversationChanged)
 		WhenConversationChanged(conversation);
+	PersistSession();
 }
 
 static String SessionRoleLabel(MessageRole role) {
@@ -228,8 +265,20 @@ ValueMap Agent::ParseArgs(const String& raw_args)
 	return map;
 }
 
-bool Agent::ExecuteTask(const String& instructions)
+bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 {
+	bool expected = false;
+	if(!running.compare_exchange_strong(expected, true)) {
+		session_error = "agent is already running";
+		return false;
+	}
+	struct RunningGuard {
+		std::atomic<bool>& running;
+		~RunningGuard() { running.store(false); }
+	} running_guard{running};
+	if(!preserve_cancel)
+		cancel_requested.store(false);
+
 	if(!provider) {
 		fallback_provider.Create();
 		if(!config.provider_endpoint.IsEmpty())
@@ -242,14 +291,13 @@ bool Agent::ExecuteTask(const String& instructions)
 		provider = ~fallback_provider;
 	}
 
-	cancel_requested = false;
 	step = 0;
 	current_task = instructions;
 	if(!config.session_id.IsEmpty()) {
 		AgentSession existing;
 		if(SessionStore::Load(config.workspace_dir, config.session_id, existing)) {
 			conversation = existing.conversation;
-			if(!existing.task.IsEmpty())
+			if(current_task.IsEmpty() && !existing.task.IsEmpty())
 				current_task = existing.task;
 			total_usage = existing.usage;
 			total_cost = existing.cost;
@@ -270,12 +318,19 @@ bool Agent::ExecuteTask(const String& instructions)
 	conversation.system = config.system_prompt;               // one system prompt, also when resumed
 	if(IsNull(conversation.created))
 		conversation.created = GetSysTime();
-	conversation.Add(conversation.GetLast(), "user", instructions);
-	NotifyConversationChanged();
+	if(!instructions.IsEmpty()) {
+		conversation.Add(conversation.GetLast(), "user", instructions);
+		NotifyConversationChanged();
+	}
+	AppendQueuedInputs();
+	if(conversation.messages.IsEmpty() || conversation.GetPath().IsEmpty()) {
+		session_error = "no input queued for this agent turn";
+		return false;
+	}
 
 	String model = config.model_name;
 	String env_model = GetEnv("OPENROUTER_MODEL");
-	if(!env_model.IsEmpty())
+	if(config.use_environment_model && !env_model.IsEmpty())
 		model = env_model;
 
 	while(step < max_steps) {
@@ -287,8 +342,17 @@ bool Agent::ExecuteTask(const String& instructions)
 		}
 		step++;
 		ChatMessage response;
+		provider->SetCancelToken(&cancel_requested);
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
-		if(!provider->ChatCompletion(GetMessages(), tools, model, response)) {
+		bool generated = provider->ChatCompletion(GetMessages(), tools, model, response);
+		provider->SetCancelToken(nullptr);
+		if(!generated) {
+			if(cancel_requested.load()) {
+				if(WhenError)
+					WhenError("Task cancelled by user");
+				PersistSession();
+				return false;
+			}
 			LOG("Agent: provider->ChatCompletion failed at step " << step);
 			if(WhenError)
 				WhenError(op && op->last_result.error.GetCount() ? "LLM request failed: " + op->last_result.error
@@ -329,22 +393,21 @@ bool Agent::ExecuteTask(const String& instructions)
 		if(response.tool_calls.IsEmpty()) {
 			if(WhenFinished)
 				WhenFinished(response.content);
+			if(AppendQueuedInputs())
+				continue;
 			PersistSession();
 			return true;
 		}
-		if(cancel_requested) {
-			if(WhenError)
-				WhenError("Task cancelled by user");
-			PersistSession();
-			return false;
-		}
 
 		for(int i = 0; i < response.tool_calls.GetCount(); i++) {
-			if(cancel_requested)
-				break;
 			const ToolCall& tc = response.tool_calls[i];
 			Tool* tool = FindTool(tc.name);
 			ValueMap args = ParseArgs(tc.arguments);
+			String observation;
+			if(cancel_requested.load()) {
+				observation = "Error: tool call cancelled before execution.";
+			}
+			else {
 
 			if(config.loop_detection_enabled) {
 				String loop_reason = loop_detector.Check(tc.name, tc.arguments);
@@ -359,6 +422,14 @@ bool Agent::ExecuteTask(const String& instructions)
 					NotifyConversationChanged();
 					if(WhenError)
 						WhenError(loop_reason);
+					for(int j = i + 1; j < response.tool_calls.GetCount(); j++) {
+						ChatMessage skipped;
+						skipped.role = MessageRole::TOOL;
+						skipped.tool_call_id = response.tool_calls[j].id;
+						skipped.content = "Error: tool call skipped after loop detection.";
+						conversation.Append(skipped);
+					}
+					NotifyConversationChanged();
 					PersistSession();
 					return false;
 				}
@@ -366,16 +437,18 @@ bool Agent::ExecuteTask(const String& instructions)
 
 			if(WhenAction)
 				WhenAction(tc.name, args);
-			if(cancel_requested)
-				break;
-
-			String observation;
-			if(!tool) {
+			if(cancel_requested.load()) {
+				observation = "Error: tool call cancelled before execution.";
+			}
+			else if(!tool) {
 				observation = "Error: Tool '" + tc.name + "' not found.";
 			}
 			else {
-				Value res = tool->Execute(args, config.workspace_dir);
+				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
+					shell->timeout_seconds = config.tool_timeout_secs;
+				Value res = tool->ExecuteCancellable(args, config.workspace_dir, &cancel_requested);
 				observation = AsString(res);
+			}
 			}
 
 			if(WhenObservation)
@@ -387,15 +460,14 @@ bool Agent::ExecuteTask(const String& instructions)
 			tool_msg.content = observation;
 			conversation.Append(tool_msg);
 			NotifyConversationChanged();
-			if(cancel_requested)
-				break;
 		}
-		if(cancel_requested) {
+		if(cancel_requested.load()) {
 			if(WhenError)
 				WhenError("Task cancelled by user");
 			PersistSession();
 			return false;
 		}
+		AppendQueuedInputs();
 	}
 
 	if(WhenError)

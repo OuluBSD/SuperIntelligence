@@ -42,6 +42,8 @@ file
 	Provider.cpp,
 	Agent.h,
 	Agent.cpp,
+	AgentSessionRuntime.h,
+	AgentSessionRuntime.cpp,
 	TeamRunner.h,
 	TeamRunner.cpp,
 	AgentCli.h,

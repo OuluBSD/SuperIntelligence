@@ -3,6 +3,12 @@
 
 #include <Core/Core.h>
 #include <SuperIntelligence/Conversation/Conversation.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <memory>
+#include <thread>
+#include <vector>
 
 NAMESPACE_UPP
 
@@ -24,6 +30,7 @@ NAMESPACE_UPP
 #include "Provider.h"
 #include "AuthStore.h"
 #include "Agent.h"
+#include "AgentSessionRuntime.h"
 #include "TeamRunner.h"
 #include "AgentCli.h"
 #include "AgentWebServer.h"

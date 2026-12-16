@@ -154,14 +154,15 @@ bool OpenAiCompatibleProvider::ChatCompletion(const Vector<ChatMessage>& message
 {
 	if(api_key.IsEmpty() && !LoadApiKey())
 		return false;
-	last_result = Upp::ChatCompletion(GetAiProvider(), SecretLookup(), messages, GetOptions(model, tools));
+	last_result = Upp::ChatCompletion(GetAiProvider(), SecretLookup(), messages, GetOptions(model, tools), {}, cancel_token);
 	for(const ChatAttempt& a : last_result.attempts)
 		if(a.error.GetCount())
 			LOG("OpenAiCompatibleProvider: " << a.model << ": " << a.error);
 	if(!last_result.ok)
 		return false;
 	response_msg = last_result.GetMessage();
-	ApplyTextActionFallback(response_msg);
+	if(allow_text_action_fallback)
+		ApplyTextActionFallback(response_msg);
 	return true;
 }
 
