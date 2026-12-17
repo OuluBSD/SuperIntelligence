@@ -344,7 +344,16 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		ChatMessage response;
 		provider->SetCancelToken(&cancel_requested);
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
-		bool generated = provider->ChatCompletion(GetMessages(), tools, model, response);
+		bool generated;
+		if(WhenTextDelta) {
+			generated = provider->ChatCompletionStream(GetMessages(), tools, model, response,
+				[&](const String& delta) {
+					if(WhenTextDelta && !delta.IsEmpty())
+						WhenTextDelta(delta);
+				});
+		}
+		else
+			generated = provider->ChatCompletion(GetMessages(), tools, model, response);
 		provider->SetCancelToken(nullptr);
 		if(!generated) {
 			if(cancel_requested.load()) {

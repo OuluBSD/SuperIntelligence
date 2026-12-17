@@ -1,0 +1,15 @@
+Thread: Session 1 | workspace: (test wor
+You:                                   ▲
+Prompt Session 1                       █
+                                       │
+Octium:                                │
+History line 00                        │
+History line 01                        │
+History line 02                        ▼
+What can I help with? | SESSION SessioO₂
+                                        
+                                        
+                                        
+                                        
+                                        
+Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl

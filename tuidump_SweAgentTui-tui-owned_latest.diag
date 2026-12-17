@@ -1,0 +1,13 @@
+=== TUI DIAGNOSTICS: SweAgentTui-tui-owned (Frame 67) ===
+Timestamp: 12/17/2026 17:20:28 (uptime 70478087 ms)
+Screen size: (40, 15) cells (320x240 px)
+Loop level: 1
+Top windows count: 1
+  [0] 13SessionWindow : 0x7fffb89bd900 Rect: [0, 0] - [320, 240] : (320, 240) Open: true Visible: true InLoop: true
+       Title: "SweAgent sessions"
+Focus ctrl: 13SessionWindow : 0x7fffb89bd900
+Caret pos: [0, 0] Visible: false
+Color policy: RGB
+Border policy: 1
+Overlaps: 0
+===================================================

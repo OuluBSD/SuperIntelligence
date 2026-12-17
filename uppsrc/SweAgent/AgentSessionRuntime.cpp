@@ -21,15 +21,23 @@ struct AgentSessionRuntime::RuntimeSession {
 	std::atomic<bool> shutdown = false;
 	std::atomic<bool> paused = true;
 	std::atomic<bool> needs_review = false;
+	std::mutex stream_mutex;
+	String stream_turn_id;
+	int64 stream_turn_count = 0;
+	int64 stream_sequence = 0;
+	String stream_error;
+	bool stream_active = false;
 	bool recovered = false;
 
 	RuntimeSession() : agent(20) {}
 };
 
 AgentSessionRuntime::AgentSessionRuntime(
-	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory)
+	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory,
+	AgentSessionToolPolicy tool_policy, AgentSessionTextStreamPolicy stream_policy)
 	: catalog_path_(catalog_path.IsEmpty() ? ConfigFile("neutral_agent_sessions.json") : catalog_path),
-	  broker_path_(AppendFileName(AppendFileName(GetFileFolder(catalog_path_), "agent-runtime"), "sessions.sock"))
+	  broker_path_(AppendFileName(AppendFileName(GetFileFolder(catalog_path_), "agent-runtime"), "sessions.sock")),
+	  tool_policy_(tool_policy), stream_policy_(stream_policy)
 {
 	WhenProvider = pick(provider_factory);
 	StartBroker();
@@ -125,24 +133,26 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	LlmProvider* provider = WhenProvider ? WhenProvider(info) : nullptr;
 	agent.SetProvider(provider ? provider : &session->provider);
 	agent.max_steps = info.max_steps;
-	ShellTool* shell = new ShellTool;
-	shell->SetEnvironment("SWEAGENT_SOCKET", broker_path_);
-	shell->SetEnvironment("SWEAGENT_SESSION_ID", info.id);
-	String path = GetEnv("PATH");
-	String executable_dir = GetFileFolder(GetExeFilePath());
-	String bin_dir = GetFileFolder(executable_dir);
-	String path_prefix;
-	if(!executable_dir.IsEmpty())
-		path_prefix << executable_dir << ":";
-	if(!bin_dir.IsEmpty() && bin_dir != executable_dir)
-		path_prefix << bin_dir << ":";
-	if(!path_prefix.IsEmpty())
-		shell->SetEnvironment("PATH", path_prefix + path);
-	agent.AddTool(shell);
-	agent.AddTool(new FileReadTool);
-	agent.AddTool(new FileWriteTool);
-	agent.AddTool(new FileEditTool);
-	agent.AddTool(new ListDirTool);
+	if(tool_policy_ == AgentSessionToolPolicy::STANDARD_TOOLS) {
+		ShellTool* shell = new ShellTool;
+		shell->SetEnvironment("SWEAGENT_SOCKET", broker_path_);
+		shell->SetEnvironment("SWEAGENT_SESSION_ID", info.id);
+		String path = GetEnv("PATH");
+		String executable_dir = GetFileFolder(GetExeFilePath());
+		String bin_dir = GetFileFolder(executable_dir);
+		String path_prefix;
+		if(!executable_dir.IsEmpty())
+			path_prefix << executable_dir << ":";
+		if(!bin_dir.IsEmpty() && bin_dir != executable_dir)
+			path_prefix << bin_dir << ":";
+		if(!path_prefix.IsEmpty())
+			shell->SetEnvironment("PATH", path_prefix + path);
+		agent.AddTool(shell);
+		agent.AddTool(new FileReadTool);
+		agent.AddTool(new FileWriteTool);
+		agent.AddTool(new FileEditTool);
+		agent.AddTool(new ListDirTool);
+	}
 
 	if(SessionStore::Exists(info.workspace_dir, info.id)) {
 		if(!agent.ResumeSession(info.id))
@@ -153,6 +163,24 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->snapshot = agent.conversation;
 
 	RuntimeSession* raw = session.get();
+	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_DELTAS)
+		agent.WhenTextDelta = [this, raw](const String& delta) {
+			if(delta.IsEmpty())
+				return;
+			AgentSessionStreamEvent event;
+			{
+				std::lock_guard<std::mutex> lock(raw->stream_mutex);
+				if(!raw->stream_active)
+					return;
+				event.session_id = raw->info.id;
+				event.turn_id = raw->stream_turn_id;
+				event.sequence = raw->stream_sequence++;
+				event.kind = AgentSessionStreamKind::TEXT_DELTA;
+				event.text = delta;
+			}
+			if(WhenStream)
+				WhenStream(event);
+		};
 	agent.WhenConversationChanged = [this, raw](const Conversation& conversation) {
 		{
 			std::lock_guard<std::mutex> snapshot_lock(raw->snapshot_mutex);
@@ -188,6 +216,11 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		Notify(id);
 	};
 	agent.WhenError = [this, raw](const String& error) {
+		{
+			std::lock_guard<std::mutex> stream_lock(raw->stream_mutex);
+			if(raw->stream_active)
+				raw->stream_error = error;
+		}
 		String id = raw->info.id;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -729,8 +762,31 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
+		bool stream_turn = stream_policy_ == AgentSessionTextStreamPolicy::TEXT_DELTAS;
+		if(stream_turn) {
+			std::lock_guard<std::mutex> lock(session->stream_mutex);
+			session->stream_turn_id = session->info.id + ":" + AsString(++session->stream_turn_count);
+			session->stream_sequence = 0;
+			session->stream_error.Clear();
+			session->stream_active = true;
+		}
 		bool ok = session->agent.ExecuteTask(String(), true);
 		String id = session->info.id;
+		AgentSessionStreamEvent terminal;
+		String turn_error;
+		bool emit_terminal = false;
+		if(stream_turn) {
+			std::lock_guard<std::mutex> lock(session->stream_mutex);
+			if(session->stream_active) {
+				terminal.session_id = id;
+				terminal.turn_id = session->stream_turn_id;
+				terminal.sequence = session->stream_sequence++;
+				turn_error = session->stream_error;
+				session->stream_active = false;
+				session->stream_turn_id.Clear();
+				emit_terminal = true;
+			}
+		}
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if(session->paused.load() || session->agent.cancel_requested.load())
@@ -745,6 +801,22 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			SaveCatalogLocked();
 		}
 		Notify(id);
+		if(emit_terminal) {
+			if(ok)
+				terminal.kind = AgentSessionStreamKind::COMPLETE;
+			else if(turn_error == "Task cancelled by user" ||
+			        (turn_error.IsEmpty() && (session->shutdown.load() ||
+			         (session->paused.load() && session->agent.cancel_requested.load())))) {
+				terminal.kind = AgentSessionStreamKind::CANCELLED;
+				terminal.error = turn_error.IsEmpty() ? String("Task cancelled") : turn_error;
+			}
+			else {
+				terminal.kind = AgentSessionStreamKind::ERROR;
+				terminal.error = turn_error.IsEmpty() ? String("agent turn failed") : turn_error;
+			}
+			if(WhenStream)
+				WhenStream(terminal);
+		}
 	}
 }
 

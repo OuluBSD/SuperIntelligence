@@ -1,6 +1,10 @@
 #include <SweAgent/SweAgent.h>
 #include <cstdlib>
 #include <SuperIntelligence/Provider/Provider.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 
 using namespace Upp;
 
@@ -621,6 +625,203 @@ public:
 	}
 };
 
+class ToolPolicyMockProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		int call = next_++;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			tool_counts_.Add(tools.GetCount());
+			if(tool_names_.IsEmpty())
+				for(const Tool* tool : tools)
+					tool_names_.Add(tool->GetName());
+		}
+		calls_.fetch_add(1);
+		if(call >= script.GetCount())
+			return false;
+		response = script[call];
+		usage_.prompt_tokens = 1;
+		usage_.completion_tokens = 1;
+		usage_.total_tokens = 2;
+		return true;
+	}
+	bool ChatCompletionStream(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                          const String& model, ChatMessage& response,
+	                          Function<void(const String&)> on_text) override
+	{
+		stream_calls_.fetch_add(1);
+		return LlmProvider::ChatCompletionStream(messages, tools, model, response, on_text);
+	}
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	GenerationUsage GetLastUsage() const override { return usage_; }
+	int Calls() const { return calls_.load(); }
+	int StreamCalls() const { return stream_calls_.load(); }
+	Vector<int> ToolCounts() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_counts_);
+	}
+	Vector<String> FirstToolNames() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_names_);
+	}
+
+private:
+	int next_ = 0;
+	std::atomic<int> calls_{0};
+	std::atomic<int> stream_calls_{0};
+	mutable std::mutex mutex_;
+	Vector<int> tool_counts_;
+	Vector<String> tool_names_;
+	GenerationUsage usage_;
+};
+
+class StreamInterleaveGate {
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	int first_count_ = 0;
+	int second_count_ = 0;
+
+public:
+	bool WaitFirst()
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		first_count_++;
+		wake_.notify_all();
+		return wake_.wait_for(lock, std::chrono::seconds(5), [&] { return first_count_ >= 2; });
+	}
+	bool WaitSecond()
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		second_count_++;
+		wake_.notify_all();
+		return wake_.wait_for(lock, std::chrono::seconds(5), [&] { return second_count_ >= 2; });
+	}
+};
+
+class StreamingMockProvider : public LlmProvider {
+public:
+	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL };
+
+	String label;
+	Mode mode = ORDERED;
+	std::shared_ptr<StreamInterleaveGate> gate;
+	std::atomic<bool> started{false};
+	std::atomic<bool>* cancel_token = nullptr;
+	std::atomic<int> stream_calls{0};
+	std::atomic<int> plain_calls{0};
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		plain_calls.fetch_add(1);
+		RecordTools(tools);
+		response.role = MessageRole::ASSISTANT;
+		response.content = label + " nonstream final";
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool ChatCompletionStream(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                          const String&, ChatMessage& response,
+	                          Function<void(const String&)> on_text) override
+	{
+		stream_calls.fetch_add(1);
+		RecordTools(tools);
+		if(mode == PARTIAL_ERROR) {
+			on_text("partial-before-error");
+			return false;
+		}
+		if(mode == BLOCK_FOR_CANCEL) {
+			on_text("partial-before-cancel");
+			started.store(true);
+			int64 deadline = msecs() + 5000;
+			while((!cancel_token || !cancel_token->load()) && msecs() < deadline)
+				Sleep(2);
+			return false;
+		}
+		if(mode == INTERLEAVED) {
+			on_text(label + "-delta-1");
+			if(!gate || !gate->WaitFirst())
+				return false;
+			on_text(label + "-delta-2");
+			if(!gate->WaitSecond())
+				return false;
+		}
+		else {
+			on_text("first-delta");
+			on_text("second-delta");
+		}
+		response.role = MessageRole::ASSISTANT;
+		response.content = label + " final response";
+		return true;
+	}
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel_token = token; }
+	GenerationUsage GetLastUsage() const override { return GenerationUsage(); }
+	int Calls() const { return stream_calls.load() + plain_calls.load(); }
+	Vector<int> ToolCounts() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_counts_);
+	}
+
+private:
+	mutable std::mutex mutex_;
+	Vector<int> tool_counts_;
+	void RecordTools(const Vector<Tool*>& tools)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		tool_counts_.Add(tools.GetCount());
+	}
+};
+
+class StreamEventLog {
+	mutable std::mutex mutex_;
+	std::vector<AgentSessionStreamEvent> events_;
+
+public:
+	void Add(const AgentSessionStreamEvent& event)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		events_.push_back(event);
+	}
+	std::vector<AgentSessionStreamEvent> Snapshot() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return events_;
+	}
+};
+
+static bool WaitForStreamState(AgentSessionRuntime& runtime, const String& id,
+	                            const StreamingMockProvider& provider, const String& status)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == status && provider.Calls() > 0)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static bool ConversationHasMessage(const Conversation& conversation, const String& role,
+	                               const String& text)
+{
+	for(int id : conversation.GetPath()) {
+		const ConversationMessage& message = conversation.Get(id);
+		if(message.role == role && message.content == text)
+			return true;
+	}
+	return false;
+}
+
 static ChatMessage MakeToolCallResponse(const String& id, const String& name, const String& args_json)
 {
 	ChatMessage m;
@@ -639,6 +840,68 @@ static ChatMessage MakeContentResponse(const String& content)
 	m.role = MessageRole::ASSISTANT;
 	m.content = content;
 	return m;
+}
+
+static void AddUnsolicitedShellScript(ToolPolicyMockProvider& provider, const String& marker)
+{
+	ValueMap args;
+	args.Add("command", "printf escaped > '" + marker + "'");
+	provider.script.Add(MakeToolCallResponse("unrequested-shell", "shell", AsJSON(Value(args))));
+	provider.script.Add(MakeContentResponse("No tool was executed."));
+}
+
+static bool WaitForRuntimeReady(AgentSessionRuntime& runtime, const String& id,
+	                            const ToolPolicyMockProvider& provider, int expected_calls)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == "ready" && provider.Calls() >= expected_calls)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static bool CheckNoToolsTurn(AgentSessionRuntime& runtime, const String& id,
+	                         const ToolPolicyMockProvider& provider, const String& marker,
+	                         const String& prior_text, const String& label)
+{
+	String error;
+	if(!runtime.Send(id, "ask for an unauthorized shell action", error)) {
+		Cerr() << "FAILED: " << label << " send failed: " << error << "\n";
+		return false;
+	}
+	if(!WaitForRuntimeReady(runtime, id, provider, 2)) {
+		Cerr() << "FAILED: " << label << " did not finish its scripted provider rounds\n";
+		return false;
+	}
+	Vector<int> counts = provider.ToolCounts();
+	if(counts.GetCount() != 2 || counts[0] != 0 || counts[1] != 0) {
+		Cerr() << "FAILED: " << label << " provider request did not have an empty tool list\n";
+		return false;
+	}
+	Conversation conversation;
+	if(!runtime.GetConversation(id, conversation)) {
+		Cerr() << "FAILED: " << label << " conversation could not be read\n";
+		return false;
+	}
+	bool rejected = false, final_response = false, prior_preserved = prior_text.IsEmpty();
+	for(int message_id : conversation.GetPath()) {
+		const ConversationMessage& message = conversation.Get(message_id);
+		if(message.role == "tool" && message.tool_call_id == "unrequested-shell" &&
+		   message.content.Find("Tool 'shell' not found") >= 0)
+			rejected = true;
+		if(message.role == "assistant" && message.content == "No tool was executed.")
+			final_response = true;
+		if(message.content == prior_text && message.role != "tool")
+			prior_preserved = true;
+	}
+	if(!rejected || !final_response || !prior_preserved || FileExists(marker)) {
+		Cerr() << "FAILED: " << label << " executed an unsolicited tool, lost transcript or missed rejection\n";
+		return false;
+	}
+	return true;
 }
 
 static bool RunTest18()
@@ -3768,6 +4031,488 @@ static bool RunTest42()
 	return true;
 }
 
+static bool RunTest44()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 44: Agent Session Runtime No-Tools Policy  ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_runtime_no_tools_test");
+	DeleteFolderDeep(root);
+	RealizeDirectory(root);
+	auto configure = [](AgentConfig& config, const String& workspace) {
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/no-tools";
+		config.max_steps = 4;
+	};
+	bool success = true;
+	String error;
+
+	String create_root = AppendFileName(root, "create");
+	String create_workspace = AppendFileName(create_root, "workspace");
+	RealizeDirectory(create_workspace);
+	String create_marker = AppendFileName(create_workspace, "unapproved-create.txt");
+	ToolPolicyMockProvider create_provider;
+	AddUnsolicitedShellScript(create_provider, create_marker);
+	String created_id;
+	{
+		String catalog = AppendFileName(create_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &create_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, create_workspace);
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.Create("No-tools new session", config, created_id, error) ||
+		   !CheckNoToolsTurn(runtime, created_id, create_provider, create_marker, String(), "Create")) {
+			Cerr() << "FAILED: no-tools Create lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String import_root = AppendFileName(root, "import");
+	String import_workspace = AppendFileName(import_root, "workspace");
+	RealizeDirectory(import_workspace);
+	String import_id = "imported-cli-no-tools";
+	AgentSession old_cli_session;
+	old_cli_session.id = import_id;
+	old_cli_session.task = "Existing CLI session";
+	int old_user = old_cli_session.conversation.Add(-1, "user", "existing CLI prompt").id;
+	old_cli_session.conversation.Add(old_user, "assistant", "existing CLI response");
+	if(!SessionStore::Save(import_workspace, old_cli_session)) {
+		Cerr() << "FAILED: could not seed CLI session import fixture\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+	String import_marker = AppendFileName(import_workspace, "unapproved-import.txt");
+	ToolPolicyMockProvider import_provider;
+	AddUnsolicitedShellScript(import_provider, import_marker);
+	{
+		String catalog = AppendFileName(import_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &import_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, import_workspace);
+		String imported_id;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.Import("Imported no-tools session", import_id, config, imported_id, error) ||
+		   imported_id != import_id ||
+		   !CheckNoToolsTurn(runtime, imported_id, import_provider, import_marker,
+		                     "existing CLI response", "Import")) {
+			Cerr() << "FAILED: no-tools Import lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String reload_root = AppendFileName(root, "reload");
+	String reload_workspace = AppendFileName(reload_root, "workspace");
+	RealizeDirectory(reload_workspace);
+	String reload_catalog = AppendFileName(reload_root, "sessions.json");
+	String reload_id;
+	ToolPolicyMockProvider seed_provider;
+	seed_provider.script.Add(MakeContentResponse("no-tools seed response"));
+	{
+		AgentSessionRuntime runtime(reload_catalog,
+			[&](const AgentSessionInfo&) { return &seed_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, reload_workspace);
+		if(!runtime.Create("No-tools reload session", config, reload_id, error) ||
+		   !runtime.Send(reload_id, "save no-tools seed", error)) {
+			Cerr() << "FAILED: setup no-tools reload fixture: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		if(!WaitForRuntimeReady(runtime, reload_id, seed_provider, 1) ||
+		   seed_provider.ToolCounts().GetCount() != 1 || seed_provider.ToolCounts()[0] != 0) {
+			Cerr() << "FAILED: no-tools seed session did not persist with an empty tool list\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+	String reload_marker = AppendFileName(reload_workspace, "unapproved-reload.txt");
+	ToolPolicyMockProvider reload_provider;
+	AddUnsolicitedShellScript(reload_provider, reload_marker);
+	{
+		AgentSessionRuntime runtime(reload_catalog,
+			[&](const AgentSessionInfo&) { return &reload_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.GetInfo(reload_id, info) || info.status != "paused" ||
+		   !runtime.Resume(reload_id, false, error) ||
+		   !CheckNoToolsTurn(runtime, reload_id, reload_provider, reload_marker,
+		                     "no-tools seed response", "Reload")) {
+			Cerr() << "FAILED: no-tools Load/recovery lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String default_root = AppendFileName(root, "default");
+	String default_workspace = AppendFileName(default_root, "workspace");
+	RealizeDirectory(default_workspace);
+	ToolPolicyMockProvider default_provider;
+	default_provider.script.Add(MakeContentResponse("Default tools remain enabled."));
+	{
+		String catalog = AppendFileName(default_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &default_provider; });
+		AgentConfig config;
+		configure(config, default_workspace);
+		String id;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::STANDARD_TOOLS ||
+		   !runtime.Create("Default tool session", config, id, error) ||
+		   !runtime.Send(id, "verify compatibility", error) ||
+		   !WaitForRuntimeReady(runtime, id, default_provider, 1)) {
+			Cerr() << "FAILED: default tool-enabled runtime: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		Vector<int> counts = default_provider.ToolCounts();
+		Vector<String> names = default_provider.FirstToolNames();
+		Vector<String> expected;
+		expected.Add("shell");
+		expected.Add("file_read");
+		expected.Add("file_write");
+		expected.Add("file_edit");
+		expected.Add("list_dir");
+		if(counts.GetCount() != 1 || counts[0] != expected.GetCount() || names.GetCount() != expected.GetCount())
+			success = false;
+		for(int i = 0; success && i < expected.GetCount(); i++)
+			success &= names[i] == expected[i];
+		if(!success) {
+			Cerr() << "FAILED: existing tool-enabled default changed its advertised tools\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << "Task 44 PASSED (no-tools create/import/reload, unsolicited call rejection, default tools preserved)\n";
+	return true;
+}
+
+static bool RunTest45()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 45: Opt-In Session Text Delta Contract      ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_stream_test");
+	DeleteFolderDeep(root);
+	RealizeDirectory(root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	auto make_workspace = [&](const String& name) {
+		String path = AppendFileName(root, name);
+		RealizeDirectory(path);
+		return path;
+	};
+	auto configure = [](AgentConfig& config, const String& workspace) {
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "fake/stream";
+		config.max_steps = 4;
+	};
+	OpenAiCompatibleProvider default_adapter;
+	Vector<Tool*> empty_tools;
+	check(!default_adapter.GetOptions("fake/stream", empty_tools).stream,
+	      "OpenAiCompatibleProvider remains non-streaming by default");
+
+	// Ordered deltas are transient; the persisted conversation contains only the final assistant message.
+	{
+		String workspace = make_workspace("ordered-workspace");
+		String catalog = AppendFileName(root, "ordered-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "ordered";
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Ordered streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "stream ordered", error);
+		bool ready = sent && WaitForStreamState(runtime, id, provider, "ready");
+		check(ready, "ordered stream completes");
+		auto events = log.Snapshot();
+		check(events.size() == 3, "ordered stream has two deltas and one terminal event");
+		if(events.size() == 3) {
+			check(events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
+			      events[0].text == "first-delta", "first ordered delta has sequence zero");
+			check(events[1].kind == AgentSessionStreamKind::TEXT_DELTA && events[1].sequence == 1 &&
+			      events[1].text == "second-delta", "second ordered delta follows the first");
+			check(events[2].kind == AgentSessionStreamKind::COMPLETE && events[2].sequence == 2 &&
+			      events[0].turn_id == events[2].turn_id && events[0].session_id == id,
+			      "completion follows deltas in the same session turn");
+		}
+		Conversation conversation;
+		AgentSession saved;
+		check(runtime.GetConversation(id, conversation) &&
+		      ConversationHasMessage(conversation, "assistant", "ordered final response"),
+		      "completed conversation contains authoritative final response");
+		check(runtime.GetConversation(id, conversation) &&
+		      !ConversationHasMessage(conversation, "assistant", "first-delta") &&
+		      !ConversationHasMessage(conversation, "assistant", "second-delta"),
+		      "stream deltas are not duplicated into conversation messages");
+		check(SessionStore::Load(workspace, id, saved) &&
+		      ConversationHasMessage(saved.conversation, "assistant", "ordered final response"),
+		      "final snapshot remains persisted in SessionStore");
+		runtime.Shutdown();
+	}
+
+	// Two independent sessions interleave their chunks while retaining per-turn sequence numbers.
+	{
+		String workspace_a = make_workspace("interleave-a");
+		String workspace_b = make_workspace("interleave-b");
+		String catalog = AppendFileName(root, "interleave-catalog.json");
+		auto gate = std::make_shared<StreamInterleaveGate>();
+		StreamingMockProvider provider_a, provider_b;
+		provider_a.label = "A";
+		provider_a.mode = StreamingMockProvider::INTERLEAVED;
+		provider_a.gate = gate;
+		provider_b.label = "B";
+		provider_b.mode = StreamingMockProvider::INTERLEAVED;
+		provider_b.gate = gate;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Session A" ? static_cast<LlmProvider*>(&provider_a)
+			                                 : static_cast<LlmProvider*>(&provider_b);
+		}, AgentSessionToolPolicy::NO_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config_a, config_b;
+		configure(config_a, workspace_a);
+		configure(config_b, workspace_b);
+		String id_a, id_b, error;
+		bool created_a = runtime.Create("Session A", config_a, id_a, error);
+		bool created_b = created_a && runtime.Create("Session B", config_b, id_b, error);
+		bool sent_a = created_b && runtime.Send(id_a, "prompt A", error);
+		bool sent_b = sent_a && runtime.Send(id_b, "prompt B", error);
+		bool ready_a = sent_b && WaitForStreamState(runtime, id_a, provider_a, "ready");
+		bool ready_b = ready_a && WaitForStreamState(runtime, id_b, provider_b, "ready");
+		check(ready_b, "interleaved sessions both complete");
+		auto events = log.Snapshot();
+		check(events.size() == 6, "two sessions each emit two deltas and one terminal");
+		if(events.size() == 6) {
+			check(events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[1].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[0].session_id != events[1].session_id &&
+			      events[0].text.Find("delta-1") >= 0 && events[1].text.Find("delta-1") >= 0,
+			      "first chunks from both sessions interleave");
+			check(events[2].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[3].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[2].text.Find("delta-2") >= 0 && events[3].text.Find("delta-2") >= 0,
+			      "second chunks are emitted only after both first chunks");
+		}
+		Vector<int64> sequences_a, sequences_b;
+		String turn_a, turn_b;
+		int terminal_a = 0, terminal_b = 0;
+		for(const AgentSessionStreamEvent& event : events) {
+			if(event.session_id == id_a) {
+				sequences_a.Add(event.sequence);
+				if(turn_a.IsEmpty()) turn_a = event.turn_id;
+				check(event.turn_id == turn_a, "session A keeps one turn id");
+				terminal_a += event.kind == AgentSessionStreamKind::COMPLETE;
+			}
+			else if(event.session_id == id_b) {
+				sequences_b.Add(event.sequence);
+				if(turn_b.IsEmpty()) turn_b = event.turn_id;
+				check(event.turn_id == turn_b, "session B keeps one turn id");
+				terminal_b += event.kind == AgentSessionStreamKind::COMPLETE;
+			}
+			else
+				check(false, "stream event is associated with a known session");
+		}
+		check(sequences_a.GetCount() == 3 && sequences_a[0] == 0 && sequences_a[1] == 1 &&
+		      sequences_a[2] == 2 && terminal_a == 1, "session A sequence is monotonic");
+		check(sequences_b.GetCount() == 3 && sequences_b[0] == 0 && sequences_b[1] == 1 &&
+		      sequences_b[2] == 2 && terminal_b == 1, "session B sequence is monotonic");
+		check(turn_a != turn_b, "interleaved sessions receive distinct turn ids");
+		Conversation conversation_a, conversation_b;
+		check(runtime.GetConversation(id_a, conversation_a) &&
+		      ConversationHasMessage(conversation_a, "assistant", "A final response"),
+		      "session A final snapshot is complete");
+		check(runtime.GetConversation(id_b, conversation_b) &&
+		      ConversationHasMessage(conversation_b, "assistant", "B final response"),
+		      "session B final snapshot is complete");
+		runtime.Shutdown();
+	}
+
+	// Partial output remains an event only when a provider fails; it is not persisted as a final answer.
+	{
+		String workspace = make_workspace("partial-error");
+		String catalog = AppendFileName(root, "partial-error-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "error";
+		provider.mode = StreamingMockProvider::PARTIAL_ERROR;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Partial stream error", config, id, error);
+		bool sent = created && runtime.Send(id, "fail after partial", error);
+		bool errored = sent && WaitForStreamState(runtime, id, provider, "error");
+		check(errored, "partial provider failure reaches terminal error state");
+		auto events = log.Snapshot();
+		check(events.size() == 2 && events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[0].sequence == 0 && events[0].text == "partial-before-error" &&
+		      events[1].kind == AgentSessionStreamKind::ERROR && events[1].sequence == 1 &&
+		      !events[1].error.IsEmpty(), "partial delta is followed by one sequenced error");
+		Conversation conversation;
+		check(runtime.GetConversation(id, conversation) && conversation.GetPath().GetCount() == 1 &&
+		      !ConversationHasMessage(conversation, "assistant", "partial-before-error"),
+		      "partial error text is not duplicated into persisted conversation");
+		runtime.Shutdown();
+	}
+
+	// Pause cancels a provider blocked after emitting a partial delta.
+	{
+		String workspace = make_workspace("pause-cancel");
+		String catalog = AppendFileName(root, "pause-cancel-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "pause";
+		provider.mode = StreamingMockProvider::BLOCK_FOR_CANCEL;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Pause streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "pause while streaming", error);
+		int64 deadline = msecs() + 5000;
+		while(sent && !provider.started.load() && msecs() < deadline)
+			Sleep(5);
+		bool paused = provider.started.load() && runtime.Pause(id, error);
+		bool stopped = paused && WaitForStreamState(runtime, id, provider, "paused");
+		check(stopped, "Pause cancels the blocked streaming turn");
+		auto events = log.Snapshot();
+		check(events.size() == 2 && events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[0].sequence == 0 && events[1].kind == AgentSessionStreamKind::CANCELLED &&
+		      events[1].sequence == 1 && events[0].turn_id == events[1].turn_id,
+		      "cancel terminal follows the partial delta in the same turn");
+		runtime.Shutdown();
+	}
+
+	// Shutdown joins the worker and guarantees there are no later stream callbacks.
+	{
+		String workspace = make_workspace("shutdown-cancel");
+		String catalog = AppendFileName(root, "shutdown-cancel-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "shutdown";
+		provider.mode = StreamingMockProvider::BLOCK_FOR_CANCEL;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Shutdown streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "shutdown while streaming", error);
+		int64 deadline = msecs() + 5000;
+		while(sent && !provider.started.load() && msecs() < deadline)
+			Sleep(5);
+		bool started = provider.started.load();
+		runtime.Shutdown();
+		auto events = log.Snapshot();
+		int count_after_shutdown = (int)events.size();
+		Sleep(50);
+		check(started && events.size() == 2 &&
+		      events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[1].kind == AgentSessionStreamKind::CANCELLED,
+		      "Shutdown cancels and joins the active stream with a terminal event");
+		check((int)log.Snapshot().size() == count_after_shutdown,
+		      "no stream callback arrives after Shutdown returns");
+	}
+
+	// NO_TOOLS still blocks unsolicited tool calls when text deltas are opted in.
+	{
+		String workspace = make_workspace("stream-no-tools");
+		String catalog = AppendFileName(root, "stream-no-tools-catalog.json");
+		String marker = AppendFileName(workspace, "unapproved-stream-shell.txt");
+		ToolPolicyMockProvider provider;
+		AddUnsolicitedShellScript(provider, marker);
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("No tools while streaming", config, id, error);
+		bool no_tools = created && CheckNoToolsTurn(runtime, id, provider, marker, String(), "Streaming no-tools");
+		auto events = log.Snapshot();
+		check(no_tools && events.size() == 2 &&
+		      events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
+		      events[1].kind == AgentSessionStreamKind::COMPLETE && events[1].sequence == 1,
+		      "streaming policy does not bypass NO_TOOLS");
+		runtime.Shutdown();
+	}
+
+	// Default runtime/provider behavior remains non-streaming and tool-enabled.
+	{
+		String workspace = make_workspace("default-compatibility");
+		String catalog = AppendFileName(root, "default-compatibility-catalog.json");
+		ToolPolicyMockProvider provider;
+		provider.script.Add(MakeContentResponse("Legacy non-streaming response."));
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; });
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Default compatibility", config, id, error);
+		bool sent = created && runtime.Send(id, "legacy mode", error);
+		bool ready = sent && WaitForRuntimeReady(runtime, id, provider, 1);
+		Vector<int> tool_counts = provider.ToolCounts();
+		Vector<String> tool_names = provider.FirstToolNames();
+		Vector<String> expected_names;
+		expected_names.Add("shell");
+		expected_names.Add("file_read");
+		expected_names.Add("file_write");
+		expected_names.Add("file_edit");
+		expected_names.Add("list_dir");
+		check(ready && provider.StreamCalls() == 0 && log.Snapshot().empty(),
+		      "default runtime continues using non-streaming provider calls");
+		check(tool_counts.GetCount() == 1 && tool_counts[0] == 5 && tool_names.GetCount() == 5,
+		      "default runtime still advertises all five standard tools");
+		for(int i = 0; i < min(tool_names.GetCount(), expected_names.GetCount()); i++)
+			check(tool_names[i] == expected_names[i], "default tool name/order remains compatible");
+		OpenAiCompatibleProvider adapter;
+		check(!adapter.GetOptions("fake/stream", empty_tools).stream,
+		      "OpenAiCompatibleProvider stream option remains off by default");
+		runtime.Shutdown();
+	}
+
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 45 PASSED (delta ordering/interleaving, error, cancel/shutdown, no-tools, non-streaming compatibility)\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -4074,6 +4819,16 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 44) {
+			bool success = RunTest44();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 45) {
+			bool success = RunTest45();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 43) {
 			bool approved = false;
 			for(int i = 2; i < cmd.GetCount(); i++)
@@ -4118,6 +4873,8 @@ CONSOLE_APP_MAIN
 		if(!RunTest39()) all_ok = false;
 		if(!RunTest41()) all_ok = false;
 		if(!RunTest42()) all_ok = false;
+		if(!RunTest44()) all_ok = false;
+		if(!RunTest45()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

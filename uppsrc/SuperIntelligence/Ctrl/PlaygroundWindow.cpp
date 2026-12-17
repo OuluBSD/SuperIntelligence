@@ -891,7 +891,7 @@ void RegisterPlaygroundComponents()
 	VfsValueExtFactory::Register<AgentTeamThread>("AgentTeamThread", VFSEXT_COMPONENT, "agent_team", "AI Models");
 	VfsValueExtFactory::RegisterCtrl<AgentTeamThread, AgentTeamCtrl>("AgentTeamCtrl");
 
-	VfsValueExtFactory::Register<AgentPreviewThread>("AgentPreview", VFSEXT_COMPONENT, "agent_preview", "AI Models");
+	VfsValueExtFactory::Register<AgentPreviewThread>("AgentPreview", VFSEXT_COMPONENT, "agent_preview", "GUI Widget Demos");
 	VfsValueExtFactory::RegisterCtrl<AgentPreviewThread, AgentPreviewCtrl>("AgentPreviewCtrl");
 
 	VfsValueExtFactory::Register<PlaygroundChatThread>("PlaygroundChat", VFSEXT_COMPONENT, "playground_chat", "AI Models");
@@ -1277,35 +1277,42 @@ void PlaygroundWindow::InitDemoWorkspace()
 	hash_t debug_type = TypedStringHasher<PlaygroundDebugThread>("PlaygroundDebug");
 	hash_t sessions_type = TypedStringHasher<AgentSessionsThread>("AgentSessions");
 
-	app.AddNode(&root, "Text Completion", completion_type);
-	if(root.sub.GetCount() > 0 && root.sub[0].ext) {
-		CompletionThread* thread = dynamic_cast<CompletionThread*>(&*root.sub[0].ext);
+	app.AddNode(&root, "AI Models", 0);
+	VfsValue& ai_models = root.sub.Top();
+	app.AddNode(&ai_models, "Text Completion", completion_type);
+	if(ai_models.sub.GetCount() > 0 && ai_models.sub[0].ext) {
+		CompletionThread* thread = dynamic_cast<CompletionThread*>(&*ai_models.sub[0].ext);
 		if(thread)
 			thread->prompt = "Write a quick C++ function to compute fibonacci numbers:";
 	}
 
-	app.AddNode(&root, "General Chat", chat_type);
-	if(root.sub.GetCount() > 1 && root.sub[1].ext) {
-		ChatThread* thread = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
+	app.AddNode(&ai_models, "General Chat", chat_type);
+	if(ai_models.sub.GetCount() > 1 && ai_models.sub[1].ext) {
+		ChatThread* thread = dynamic_cast<ChatThread*>(&*ai_models.sub[1].ext);
 		if(thread) {
 			int user = thread->conversation.Add(-1, "user", "Hello AI!").id;
 			thread->conversation.Add(user, "assistant", "Hello! How can I assist you today?");
 		}
 	}
-	app.AddNode(&root, "Agent Team", agent_team_th);
+	app.AddNode(&ai_models, "Agent Team", agent_team_th);
+	app.AddNode(&ai_models, "Chat", playground_chat_type);
+	app.AddNode(&ai_models, "Sessions", sessions_type);
+
 	app.AddNode(&root, "GUI Widget Demos", 0);
 	VfsValue& demos = root.sub.Top();
 	app.AddNode(&demos, "Agents Preview (Preview)", preview_type);
-	app.AddNode(&root, "Chat", playground_chat_type);
-	app.AddNode(&root, "Debug", debug_type);
-	app.AddNode(&root, "Sessions", sessions_type);
+
+	app.AddNode(&root, "System", 0);
+	VfsValue& system = root.sub.Top();
+	app.AddNode(&system, "Debug", debug_type);
 
 	app.SyncTree();
-	int root_item = app.tree.GetChild(0, 0);
-	if(root_item >= 0 && app.tree.GetChildCount(root_item) > 0) {
-		app.tree.SetCursor(app.tree.GetChild(root_item, 0));
-		app.OnTreeCursor();
-	}
+	for(int i = 0; i < app.tree_nodes.GetCount(); i++)
+		if(app.tree_nodes[i] && app.tree_nodes[i]->id == "Text Completion") {
+			app.tree.SetCursor(i);
+			app.OnTreeCursor();
+			break;
+		}
 }
 
 void RunAiPlayground()

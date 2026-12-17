@@ -23,6 +23,7 @@ public:
 	// Event callbacks for ReAct loop
 	Event<const String&>                  WhenReasoning;
 	Event<const String&>                  WhenThought;
+	Event<const String&>                  WhenTextDelta;
 	Event<const String&, const ValueMap&> WhenAction;
 	Event<const String&, const String&>   WhenObservation;
 	Event<const String&>                  WhenFinished;

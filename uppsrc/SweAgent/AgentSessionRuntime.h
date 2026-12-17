@@ -181,17 +181,37 @@ private:
 	void Prune(int64 now);
 };
 
+enum class AgentSessionToolPolicy { STANDARD_TOOLS, NO_TOOLS };
+
+enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS };
+
+enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, ERROR, CANCELLED };
+
+struct AgentSessionStreamEvent : Moveable<AgentSessionStreamEvent> {
+	String session_id;
+	String turn_id;
+	int64 sequence = 0;
+	AgentSessionStreamKind kind = AgentSessionStreamKind::TEXT_DELTA;
+	String text;
+	String error;
+};
+
 class AgentSessionRuntime : NoCopy {
 public:
 	explicit AgentSessionRuntime(
 		const String& catalog_path = String(),
-		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {});
+		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {},
+		AgentSessionToolPolicy tool_policy = AgentSessionToolPolicy::STANDARD_TOOLS,
+		AgentSessionTextStreamPolicy stream_policy = AgentSessionTextStreamPolicy::NON_STREAMING);
 	~AgentSessionRuntime();
+	AgentSessionToolPolicy GetToolPolicy() const { return tool_policy_; }
 
 	// Events run on the calling thread, including agent worker threads.
 	Event<const String&> WhenChanged;
 	// Optional provider injection for deterministic tests; the caller owns the returned provider.
 	Function<LlmProvider*(const AgentSessionInfo&)> WhenProvider;
+	// Synchronous worker-thread callback. Copy the event and marshal it to a UI thread if needed.
+	Event<const AgentSessionStreamEvent&> WhenStream;
 
 	bool Load();
 	bool Create(const String& name, const AgentConfig& config, String& id, String& error);
@@ -220,6 +240,8 @@ private:
 	struct RuntimeSession;
 	String catalog_path_;
 	String broker_path_;
+	AgentSessionToolPolicy tool_policy_ = AgentSessionToolPolicy::STANDARD_TOOLS;
+	AgentSessionTextStreamPolicy stream_policy_ = AgentSessionTextStreamPolicy::NON_STREAMING;
 	mutable std::mutex mutex_;
 	std::vector<std::unique_ptr<RuntimeSession>> sessions_;
 	AgentMessageRateLimiter rate_limiter_;

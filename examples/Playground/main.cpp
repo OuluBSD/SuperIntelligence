@@ -67,16 +67,36 @@ GUI_APP_MAIN {
 
 		VfsValue& root = win.app.GetRoot();
 		ASSERT(root.id == "Playground");
-		ASSERT(root.sub.GetCount() >= 7);
-		ASSERT(root.sub[0].id == "Text Completion");
-		ASSERT(root.sub[1].id == "General Chat");
-		ASSERT(root.sub[2].id == "Agent Team");
-		ASSERT(root.sub[3].id == "GUI Widget Demos");
-		ASSERT(root.sub[3].sub.GetCount() == 1);
-		ASSERT(root.sub[3].sub[0].id == "Agents Preview (Preview)");
-		ASSERT(root.sub[4].id == "Chat");
-		ASSERT(root.sub[5].id == "Debug");
-		ASSERT(root.sub[6].id == "Sessions");
+		ASSERT(root.sub.GetCount() == 3);
+		ASSERT(root.sub[0].id == "AI Models");
+		ASSERT(root.sub[0].sub.GetCount() == 5);
+		ASSERT(root.sub[0].sub[0].id == "Text Completion");
+		ASSERT(root.sub[0].sub[1].id == "General Chat");
+		ASSERT(root.sub[0].sub[2].id == "Agent Team");
+		ASSERT(root.sub[0].sub[3].id == "Chat");
+		ASSERT(root.sub[0].sub[4].id == "Sessions");
+		ASSERT(root.sub[1].id == "GUI Widget Demos");
+		ASSERT(root.sub[1].sub.GetCount() == 1);
+		ASSERT(root.sub[1].sub[0].id == "Agents Preview (Preview)");
+		ASSERT(root.sub[2].id == "System");
+		ASSERT(root.sub[2].sub.GetCount() == 1);
+		ASSERT(root.sub[2].sub[0].id == "Debug");
+		ASSERT(root.sub[0].sub[0].type_hash == TypedStringHasher<CompletionThread>("Completion"));
+		ASSERT(root.sub[0].sub[1].type_hash == TypedStringHasher<ChatThread>("ChatAI"));
+		ASSERT(root.sub[0].sub[2].type_hash == TypedStringHasher<AgentTeamThread>("AgentTeamThread"));
+		ASSERT(root.sub[1].sub[0].type_hash == TypedStringHasher<AgentPreviewThread>("AgentPreview"));
+		ASSERT(root.sub[2].sub[0].type_hash == TypedStringHasher<PlaygroundDebugThread>("PlaygroundDebug"));
+		auto factory_category = [](hash_t type) {
+			int index = VfsValueExtFactory::FindTypeHashFactory(type);
+			return index >= 0 ? VfsValueExtFactory::List()[index].category : String();
+		};
+		ASSERT(factory_category(root.sub[0].sub[0].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[1].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[2].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[3].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[4].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[1].sub[0].type_hash) == "GUI Widget Demos");
+		ASSERT(factory_category(root.sub[2].sub[0].type_hash) == "System");
 		win.app.OnTreeCursor();
 		ASSERT(dynamic_cast<CompletionCtrl*>(win.app.GetActiveCtrl()) != nullptr);
 		int root_item = win.app.tree.GetChild(0, 0);
@@ -91,6 +111,8 @@ GUI_APP_MAIN {
 			return false;
 		};
 		ASSERT(root_item > 0);
+		ASSERT(select_view("Text Completion"));
+		ASSERT(dynamic_cast<CompletionCtrl*>(win.app.GetActiveCtrl()) != nullptr);
 		ASSERT(select_view("General Chat"));
 		ASSERT(dynamic_cast<ChatAiCtrl*>(win.app.GetActiveCtrl()) != nullptr);
 		ASSERT(select_view("Agents Preview (Preview)"));
@@ -177,7 +199,7 @@ GUI_APP_MAIN {
 		AgentSessionsCtrl* sessions = dynamic_cast<AgentSessionsCtrl*>(win.app.GetActiveCtrl());
 		ASSERT(sessions != nullptr && sessions->HasRuntime() && sessions->GetSessionCount() == 0);
 		ASSERT(select_view("Text Completion"));
-		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[2].ext);
+		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[0].sub[2].ext);
 		ASSERT(team != nullptr && team->goal.IsEmpty() && team->state.todos.IsEmpty());
 		{
 			Cout() << "  Testing Agent Team VFS start flow with scripted provider...\n";
@@ -283,14 +305,14 @@ GUI_APP_MAIN {
 		}
 
 		// Test Completion component
-		ASSERT(~root.sub[0].ext != nullptr);
-		CompletionThread* comp = dynamic_cast<CompletionThread*>(&*root.sub[0].ext);
+		ASSERT(~root.sub[0].sub[0].ext != nullptr);
+		CompletionThread* comp = dynamic_cast<CompletionThread*>(&*root.sub[0].sub[0].ext);
 		ASSERT(comp != nullptr);
 		ASSERT(!comp->prompt.IsEmpty());
 
 		// Test Chat component
-		ASSERT(~root.sub[1].ext != nullptr);
-		ChatThread* chat = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
+		ASSERT(~root.sub[0].sub[1].ext != nullptr);
+		ChatThread* chat = dynamic_cast<ChatThread*>(&*root.sub[0].sub[1].ext);
 		ASSERT(chat != nullptr);
 		ASSERT(chat->conversation.GetPath().GetCount() >= 2);
 
@@ -443,8 +465,11 @@ GUI_APP_MAIN {
 			bool load_ok = win.app.LoadTree(temp_file);
 			ASSERT(load_ok);
 			ASSERT(win.app.GetRoot().id == "Playground");
-			ASSERT(win.app.GetRoot().sub.GetCount() >= 7);
-			AgentTeamThread loaded_team(win.app.GetRoot().sub[2]);
+			ASSERT(win.app.GetRoot().sub.GetCount() == 3);
+			ASSERT(win.app.GetRoot().sub[0].id == "AI Models");
+			ASSERT(win.app.GetRoot().sub[1].id == "GUI Widget Demos");
+			ASSERT(win.app.GetRoot().sub[2].id == "System");
+			AgentTeamThread loaded_team(win.app.GetRoot().sub[0].sub[2]);
 			ASSERT(loaded_team.goal == "Persist the agent plan" && loaded_team.state.status == "Complete");
 			ASSERT(loaded_team.state.todos.GetCount() == 1 && loaded_team.state.todos[0].status == "completed");
 			ASSERT(loaded_team.state.agents.GetCount() == 1 &&
@@ -464,6 +489,11 @@ GUI_APP_MAIN {
 			ASSERT(loaded_legacy.sub[1].id == "Agents Preview");
 			ASSERT(loaded_legacy.sub[2].id == "After Preview");
 			ASSERT(win.app.LoadTree(temp_file));
+			const VfsValue& restored_root = win.app.GetRoot();
+			ASSERT(restored_root.sub.GetCount() == 3);
+			ASSERT(restored_root.sub[0].id == "AI Models" && restored_root.sub[0].sub.GetCount() == 5);
+			ASSERT(restored_root.sub[1].id == "GUI Widget Demos");
+			ASSERT(restored_root.sub[2].id == "System");
 
 			DeleteFile(temp_file);
 			DeleteFile(legacy_file);
@@ -714,7 +744,7 @@ GUI_APP_MAIN {
 			ASSERT(empty_toolbar_saved);
 			ASSERT(sessions_saved);
 
-			AgentTeamThread team_data(win.app.GetRoot().sub[2]);
+			AgentTeamThread team_data(win.app.GetRoot().sub[0].sub[2]);
 			TopWindow team_window;
 			AgentTeamCtrl team_ctrl;
 			team_ctrl.ext = &team_data;
