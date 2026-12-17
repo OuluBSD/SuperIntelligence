@@ -36,6 +36,69 @@ static Conversation sAgentPreviewConversation(const String& task, const String& 
 	return c;
 }
 
+AgentPreviewCtrl::AgentPreviewCtrl()
+{
+	Add(dashboard.SizePos());
+}
+
+void AgentPreviewCtrl::Data()
+{
+	LoadPreview();
+}
+
+void AgentPreviewCtrl::LoadPreview()
+{
+	dashboard.ClearAgents();
+	dashboard.SetAgent("orchestrator", "Orchestrator", "PREVIEW", sAgentPreviewConversation(
+		"Coordinate the task", "mgr_todo_next", "Selected the next open project task.",
+		"Workers have been assigned fixed roles."));
+	dashboard.SetAgent("supervisor", "Supervisor", "PREVIEW", sAgentPreviewConversation(
+		"Watch worker progress", "check_deadlines", "All scripted workers have time remaining.",
+		"No worker or orchestrator is stalled."));
+	dashboard.SetAgent("planner", "Planner", "PREVIEW", sAgentPreviewConversation(
+		"Refine the project plan", "mgr_todo_list", "Found three dependent implementation steps.",
+		"The todo list is ready for the orchestrator."));
+	dashboard.SetAgent("worker-research", "Research worker", "PREVIEW", sAgentPreviewConversation(
+		"Inspect the APIs", "read_api", "DockWindow, ConversationCtrl and VfsTreeApp are available.",
+		"The workspace can host the VFS tree as a dock."));
+	dashboard.SetAgent("worker-implement", "Implementation worker", "PREVIEW", sAgentPreviewConversation(
+		"Build the desktop shell", "edit_files", "The UI remains on the existing U++ control stack.",
+		"The shell is ready for runtime integration."));
+}
+
+PlaygroundChatCtrl::PlaygroundChatCtrl()
+{
+	Add(chat.SizePos());
+	chat.SetStore(String());
+	chat.SetLayout(CHAT_BUBBLES);
+	chat.WhenProviders = [](Vector<AiProvider>& providers, String& default_id) {
+		AiProviderManager& manager = AiManager();
+		for(int i = 0; i < manager.GetCount(); i++) {
+			AiProvider& provider = providers.Add(manager[i]);
+			if(provider.id.IsEmpty())
+				provider.id = Nvl(provider.name, Format("p%d", i + 1));
+		}
+		if(AiProvider* provider = manager.GetDefaultProvider())
+			default_id = Nvl(provider->id, provider->name);
+	};
+	chat.FillProviders();
+}
+
+void PlaygroundChatCtrl::Data()
+{
+	chat.FillProviders();
+	chat.SetLayout(CHAT_BUBBLES);
+}
+
+void PlaygroundChatCtrl::SetStorePath(const String& path)
+{
+	if(store_path_ == path)
+		return;
+	store_path_ = path;
+	chat.SetStore(path);
+	chat.FillProviders();
+}
+
 PlaygroundDebugLog::PlaygroundDebugLog()
 {
 	list_.AddColumn("Time", 70);
@@ -45,6 +108,10 @@ PlaygroundDebugLog::PlaygroundDebugLog()
 	list_.AddColumn("Location", 180);
 	list_.SetLineCy(18);
 	Add(list_.SizePos());
+}
+
+void PlaygroundDebugLog::Data()
+{
 }
 
 void PlaygroundDebugLog::AddRecord(const AppLogRecord& record)
@@ -70,6 +137,571 @@ void PlaygroundDebugLog::Clear()
 	list_.Clear();
 }
 
+struct AgentSessionsCtrl::Pane : ParentCtrl {
+	AgentSessionsCtrl* owner = nullptr;
+	AgentSessionRuntime* runtime = nullptr;
+	String id;
+	AgentSessionInfo info;
+	Conversation conversation;
+	Label title;
+	Label status;
+	ConversationView view;
+	DocEdit composer;
+	Button send;
+	Button pause_resume;
+	Button approve;
+
+	explicit Pane(AgentSessionsCtrl* owner_, AgentSessionRuntime* runtime_)
+		: owner(owner_), runtime(runtime_)
+	{
+		SetFrame(BlackFrame());
+		Add(title.LeftPosZ(8, 320).TopPosZ(5, 20));
+		Add(status.RightPosZ(8, 250).TopPosZ(5, 20));
+		Add(view.HSizePosZ(6, 6).VSizePosZ(30, 112));
+		view.SetLayout(CHAT_TERMINAL);
+		view.SetEmptyText("Type a task below. This agent has no fixed team role.");
+		Add(composer.HSizePosZ(6, 6).BottomPosZ(38, 68));
+		composer.SetFont(Monospace(12));
+		Add(send.RightPosZ(6, 82).BottomPosZ(6, 26));
+		Add(pause_resume.RightPosZ(96, 88).BottomPosZ(6, 26));
+		Add(approve.LeftPosZ(6, 150).BottomPosZ(6, 26));
+		send.SetLabel("Send");
+		pause_resume.SetLabel("Stop");
+		approve.SetLabel("Approve queued");
+		send.WhenAction = [=] {
+			if(!owner || !runtime)
+				return;
+			if(owner->SubmitPrompt(id, ~composer))
+				composer.Clear();
+		};
+		pause_resume.WhenAction = [=] {
+			if(!runtime)
+				return;
+			if(info.status == "stopping") {
+				PromptOK("Wait for the current model or shell operation to stop before resuming.");
+				return;
+			}
+			String error;
+			if(info.status == "paused") {
+				bool approve_pending = false;
+				if(info.needs_review)
+					approve_pending = PromptYesNo("Pending messages may have been interrupted. Resume and deliver the reviewed queue?");
+				if(!runtime->Resume(id, approve_pending, error))
+					PromptOK(error);
+			}
+			else if(!runtime->Pause(id, error))
+				PromptOK(error);
+		};
+		approve.WhenAction = [=] {
+			if(!runtime)
+				return;
+			for(const AgentPendingMessage& message : info.pending_messages) {
+				if(!message.rate_limited && !message.needs_review)
+					continue;
+				String error;
+				if(runtime->ApprovePending(id, message.id, false, error))
+					return;
+				if(error.Find("one-shot override") >= 0 && PromptYesNo(error + "\nOverride this one message?")) {
+					if(!runtime->ApprovePending(id, message.id, true, error))
+						PromptOK(error);
+					return;
+				}
+				if(error.Find("one-shot override") < 0)
+					PromptOK(error);
+				return;
+			}
+			PromptOK("There are no messages awaiting approval.");
+		};
+	}
+
+	void SetData(const AgentSessionInfo& next, const Conversation& snapshot)
+	{
+		id = next.id;
+		info = next;
+		conversation = snapshot;
+		title.SetText(next.name + "  [" + next.id + "]");
+		String state = next.status;
+		if(next.pending_messages.GetCount())
+			state << " | queued " << next.pending_messages.GetCount();
+		if(next.needs_review)
+			state << " | review needed";
+		status.SetText(state);
+		view.SetConversation(&conversation);
+		view.SetLayout(CHAT_TERMINAL);
+		view.Rebuild();
+		pause_resume.SetLabel(next.status == "stopping" ? "Stopping..." :
+		                      next.status == "paused" ? "Resume" : "Stop");
+		pause_resume.Enable(next.status != "stopping");
+		approve.Show(next.needs_review || next.status == "rate limited");
+		Refresh();
+	}
+
+	void Layout() override
+	{
+		ParentCtrl::Layout();
+	}
+
+	void Paint(Draw& draw) override
+	{
+		draw.DrawRect(GetSize(), SColorPaper());
+		draw.DrawRect(0, 28, GetSize().cx, 1, SColorShadow());
+	}
+};
+
+AgentSessionsCtrl::AgentSessionsCtrl()
+{
+	add_agent_.SetLabel("New Agent");
+	add_agent_.WhenAction = THISBACK(CreateAgent);
+	Add(add_agent_.TopPosZ(4, 24).LeftPosZ(6, 110));
+	import_agent_.SetLabel("Import SweAgentCli...");
+	import_agent_.WhenAction = THISBACK(ImportAgent);
+	Add(import_agent_.TopPosZ(4, 24).LeftPosZ(122, 160));
+	rate_limits_button_.SetLabel("Message Limits...");
+	rate_limits_button_.WhenAction = THISBACK(ConfigureRateLimits);
+	Add(rate_limits_button_.TopPosZ(4, 24).RightPosZ(8, 145));
+	Add(empty_.VSizePosZ(36, 0).HSizePos());
+	empty_.SetText("No neutral agent sessions yet. Create an agent to start a chat.");
+	empty_.SetAlign(ALIGN_CENTER);
+	Add(scroll_.RightPosZ(0, 14).VSizePosZ(34, 0));
+	scroll_.SetLine(Zy(80));
+	scroll_.WhenScroll = THISBACK(PositionPanes);
+	Layout();
+}
+
+AgentSessionsCtrl::~AgentSessionsCtrl()
+{
+	alive_->store(false);
+}
+
+void AgentSessionsCtrl::Data()
+{
+	Refresh();
+}
+
+void AgentSessionsCtrl::SetRuntime(AgentSessionRuntime* runtime)
+{
+	if(runtime_ == runtime)
+		return;
+	runtime_ = runtime;
+	if(runtime_) {
+		std::weak_ptr<std::atomic<bool>> guard = alive_;
+		runtime_->WhenChanged = [this, guard](const String&) {
+			std::shared_ptr<std::atomic<bool>> active = guard.lock();
+			if(!active || !active->load())
+				return;
+			PostCallback([this, guard] {
+				std::shared_ptr<std::atomic<bool>> active = guard.lock();
+				if(active && active->load())
+					Refresh();
+			});
+		};
+	}
+	Refresh();
+}
+
+void AgentSessionsCtrl::Refresh()
+{
+	if(!runtime_) {
+		empty_.Show();
+		Layout();
+		return;
+	}
+	Vector<AgentSessionInfo> sessions = runtime_->List();
+	for(int i = (int)panes_.size() - 1; i >= 0; i--) {
+		bool found = false;
+		for(const AgentSessionInfo& info : sessions)
+			found |= panes_[i]->id == info.id;
+		if(!found) {
+			RemoveChild(panes_[i].get());
+			panes_.erase(panes_.begin() + i);
+		}
+	}
+	for(const AgentSessionInfo& info : sessions) {
+		Pane* pane = nullptr;
+		for(const std::unique_ptr<Pane>& item : panes_)
+			if(item->id == info.id) {
+				pane = item.get();
+				break;
+			}
+		if(!pane) {
+			std::unique_ptr<Pane> item = std::make_unique<Pane>(this, runtime_);
+			pane = item.get();
+			panes_.push_back(std::move(item));
+			Add(*pane);
+		}
+		Conversation snapshot;
+		runtime_->GetConversation(info.id, snapshot);
+		pane->SetData(info, snapshot);
+	}
+	empty_.Show(panes_.empty());
+	Layout();
+}
+
+void AgentSessionsCtrl::Layout()
+{
+	Size size = GetSize();
+	add_agent_.SetRect(Zx(6), Zy(4), Zx(110), Zy(24));
+	import_agent_.SetRect(Zx(122), Zy(4), Zx(160), Zy(24));
+	rate_limits_button_.SetRect(max(Zx(120), GetSize().cx - Zx(153)), Zy(4), Zx(145), Zy(24));
+	empty_.SetRect(0, Zy(34), size.cx, max(0, size.cy - Zy(34)));
+	if(panes_.empty()) {
+		scroll_.Hide();
+		scroll_.SetTotal(0);
+		scroll_.SetPage(size.cy);
+		return;
+	}
+	gap_ = Zx(8);
+	scroll_width_ = Zx(14);
+	int min_width = Zx(440);
+	int min_height = Zy(370);
+	int width = max(0, size.cx);
+	int rows = 1;
+	auto grid = [&](int cx) {
+		columns_ = max(1, min(4, (cx + gap_) / (min_width + gap_)));
+		rows = (panes_.size() + columns_ - 1) / columns_;
+	};
+	grid(width);
+	int fit_height = rows ? (size.cy - Zy(34) - gap_ * (rows - 1)) / rows : size.cy;
+	bool needs_scroll = fit_height < min_height;
+	if(needs_scroll) {
+		width = max(0, width - scroll_width_);
+		grid(width);
+		pane_height_ = min_height;
+	}
+	else
+		pane_height_ = max(0, fit_height);
+	pane_width_ = columns_ ? (width - gap_ * (columns_ - 1)) / columns_ : width;
+	content_height_ = rows * pane_height_ + gap_ * (rows - 1);
+	scroll_.Show(needs_scroll);
+	scroll_.SetTotal(content_height_);
+	scroll_.SetPage(max(0, size.cy - Zy(34)));
+	scroll_.SetLine(max(1, pane_height_ / 4));
+	PositionPanes();
+}
+
+void AgentSessionsCtrl::PositionPanes()
+{
+	int offset = scroll_.IsShown() ? scroll_.Get() : 0;
+	for(int i = 0; i < (int)panes_.size(); i++) {
+		int col = i % columns_;
+		int row = i / columns_;
+		int x = col * (pane_width_ + gap_);
+		int y = Zy(34) + row * (pane_height_ + gap_) - offset;
+		panes_[i]->SetRect(x, y, pane_width_, pane_height_);
+		panes_[i]->Layout();
+	}
+	if(scroll_.IsShown())
+		scroll_.SetRect(max(0, GetSize().cx - scroll_width_), Zy(34), scroll_width_,
+		                max(0, GetSize().cy - Zy(34)));
+}
+
+void AgentSessionsCtrl::CreateAgent()
+{
+	if(!runtime_) {
+		PromptOK("Agent session runtime is unavailable.");
+		return;
+	}
+	if(!runtime_->IsBrokerReady()) {
+		PromptOK("Local agent-message broker is unavailable. Close the other Playground instance first.");
+		return;
+	}
+	OpenAiCompatibleProvider defaults;
+	String name, workspace = GetCurrentDirectory(), endpoint = defaults.endpoint;
+	String model = GetEnv("OPENROUTER_MODEL"), key_reference;
+	if(AiProvider* provider = AiManager().GetDefaultProvider()) {
+		endpoint = provider->GetChatEndpoint();
+		if(model.IsEmpty())
+			model = provider->model;
+		if(provider->api_key.StartsWith("${"))
+			key_reference = provider->api_key;
+	}
+	if(model.IsEmpty()) {
+		Vector<String> models = defaults.GetAllowedModels();
+		if(!models.IsEmpty())
+			model = models[0];
+	}
+	TopWindow dialog;
+	dialog.Title("New Neutral Agent").Sizeable().SetRect(0, 0, Zx(650), Zy(360));
+	Label name_label, workspace_label, endpoint_label, model_label, key_label, warning;
+	EditString name_edit, workspace_edit, endpoint_edit, model_edit, key_edit;
+	Button browse, create, cancel;
+	Option approve;
+	name_label.SetText("Agent name");
+	workspace_label.SetText("Workspace");
+	endpoint_label.SetText("OpenAI-compatible endpoint");
+	model_label.SetText("Model");
+	key_label.SetText("API key reference (optional)");
+	warning.SetText("Shell and file tools can access the host; the workspace is not a sandbox.");
+	name_edit.SetText("Agent " + AsString(runtime_->List().GetCount() + 1));
+	workspace_edit.SetText(workspace);
+	endpoint_edit.SetText(endpoint);
+	model_edit.SetText(model);
+	key_edit.SetText(key_reference);
+	approve.SetLabel("I approve shell and file-tool access to the selected workspace.");
+	browse.SetLabel("Browse...");
+	create.SetLabel("Create");
+	cancel.SetLabel("Cancel");
+	dialog.Add(name_label.LeftPosZ(12, 118).TopPosZ(14, 24));
+	dialog.Add(name_edit.HSizePosZ(138, 12).TopPosZ(14, 24));
+	dialog.Add(workspace_label.LeftPosZ(12, 118).TopPosZ(48, 24));
+	dialog.Add(workspace_edit.HSizePosZ(138, 100).TopPosZ(48, 24));
+	dialog.Add(browse.RightPosZ(12, 82).TopPosZ(48, 24));
+	dialog.Add(endpoint_label.LeftPosZ(12, 118).TopPosZ(82, 24));
+	dialog.Add(endpoint_edit.HSizePosZ(138, 12).TopPosZ(82, 24));
+	dialog.Add(model_label.LeftPosZ(12, 118).TopPosZ(116, 24));
+	dialog.Add(model_edit.HSizePosZ(138, 12).TopPosZ(116, 24));
+	dialog.Add(key_label.LeftPosZ(12, 118).TopPosZ(150, 24));
+	dialog.Add(key_edit.HSizePosZ(138, 12).TopPosZ(150, 24));
+	dialog.Add(approve.LeftPosZ(138, 480).TopPosZ(190, 24));
+	dialog.Add(warning.HSizePosZ(12, 12).TopPosZ(224, 36));
+	dialog.Add(create.RightPosZ(100, 82).BottomPosZ(10, 26));
+	dialog.Add(cancel.RightPosZ(12, 82).BottomPosZ(10, 26));
+	browse.WhenAction = [&] {
+		FileSel select;
+		if(select.ExecuteSelectDir("Select Agent Workspace"))
+			workspace_edit.SetData(select.Get());
+	};
+	create.Ok();
+	cancel.Cancel();
+	if(dialog.Execute() != IDOK)
+		return;
+	if(!approve) {
+		PromptOK("Approve the workspace and host tool access before creating an agent.");
+		return;
+	}
+	AgentConfig config;
+	config.workspace_dir = ~workspace_edit;
+	config.provider_endpoint = ~endpoint_edit;
+	config.api_key = ~key_edit;
+	config.model_name = ~model_edit;
+	config.max_steps = 20;
+	config.tool_timeout_secs = 45;
+	String id, error;
+	if(!runtime_->Create(~name_edit, config, id, error)) {
+		PromptOK(error);
+		return;
+	}
+	Refresh();
+}
+
+void AgentSessionsCtrl::ConfigureRateLimits()
+{
+	if(!runtime_)
+		return;
+	AgentMessageRateLimits limits = runtime_->GetRateLimits();
+	TopWindow dialog;
+	dialog.Title("Agent Pair Message Limits").SetRect(0, 0, Zx(470), Zy(265));
+	Label minute_label, five_label, hour_label, six_label, note;
+	EditIntSpin minute, five, hour, six;
+	Button ok, cancel;
+	minute_label.SetText("Messages per minute");
+	five_label.SetText("Messages per 5 minutes");
+	hour_label.SetText("Messages per hour");
+	six_label.SetText("Messages per 6 hours");
+	note.SetText("Agent-pair limits combine both directions; user messages are excluded.");
+	minute.MinMax(1, 100000) <<= limits.per_minute;
+	five.MinMax(1, 100000) <<= limits.per_five_minutes;
+	hour.MinMax(1, 100000) <<= limits.per_hour;
+	six.MinMax(1, 100000) <<= limits.per_six_hours;
+	dialog.Add(minute_label.LeftPosZ(12, 210).TopPosZ(14, 24));
+	dialog.Add(minute.RightPosZ(16, 100).TopPosZ(14, 24));
+	dialog.Add(five_label.LeftPosZ(12, 210).TopPosZ(46, 24));
+	dialog.Add(five.RightPosZ(16, 100).TopPosZ(46, 24));
+	dialog.Add(hour_label.LeftPosZ(12, 210).TopPosZ(78, 24));
+	dialog.Add(hour.RightPosZ(16, 100).TopPosZ(78, 24));
+	dialog.Add(six_label.LeftPosZ(12, 210).TopPosZ(110, 24));
+	dialog.Add(six.RightPosZ(16, 100).TopPosZ(110, 24));
+	dialog.Add(note.HSizePosZ(12, 12).TopPosZ(150, 34));
+	ok.SetLabel("Save");
+	cancel.SetLabel("Cancel");
+	dialog.Add(ok.RightPosZ(118, 82).BottomPosZ(10, 26));
+	dialog.Add(cancel.RightPosZ(16, 82).BottomPosZ(10, 26));
+	ok.Ok();
+	cancel.Cancel();
+	if(dialog.Execute() != IDOK)
+		return;
+	limits.per_minute = minute.GetData();
+	limits.per_five_minutes = five.GetData();
+	limits.per_hour = hour.GetData();
+	limits.per_six_hours = six.GetData();
+	runtime_->SetRateLimits(limits);
+}
+
+void AgentSessionsCtrl::ImportAgent()
+{
+	if(!runtime_ || !runtime_->IsBrokerReady()) {
+		PromptOK("Local agent-message broker is unavailable.");
+		return;
+	}
+	OpenAiCompatibleProvider defaults;
+	String name = "Imported Agent";
+	String session_id, workspace = GetCurrentDirectory();
+	String endpoint = defaults.endpoint;
+	String model = GetEnv("OPENROUTER_MODEL"), key_reference;
+	if(AiProvider* provider = AiManager().GetDefaultProvider()) {
+		endpoint = provider->GetChatEndpoint();
+		if(model.IsEmpty())
+			model = provider->model;
+		if(provider->api_key.StartsWith("${"))
+			key_reference = provider->api_key;
+	}
+	if(model.IsEmpty()) {
+		Vector<String> models = defaults.GetAllowedModels();
+		if(!models.IsEmpty())
+			model = models[0];
+	}
+	TopWindow dialog;
+	dialog.Title("Import SweAgentCli Session").SetRect(0, 0, Zx(700), Zy(375));
+	Label name_label, id_label, workspace_label, endpoint_label, model_label, key_label, warning;
+	EditString name_edit, id_edit, workspace_edit, endpoint_edit, model_edit, key_edit;
+	Button browse, import, cancel;
+	Option approve;
+	name_label.SetText("Agent name");
+	id_label.SetText("Existing session ID");
+	workspace_label.SetText("SweAgentCli workspace");
+	endpoint_label.SetText("OpenAI-compatible endpoint");
+	model_label.SetText("Model");
+	key_label.SetText("API key reference (optional)");
+	warning.SetText("Close SweAgentCli first. Older CLI processes cannot be detected or locked; the workspace is not a sandbox.");
+	name_edit.SetData(name);
+	workspace_edit.SetData(workspace);
+	endpoint_edit.SetData(endpoint);
+	model_edit.SetData(model);
+	key_edit.SetData(key_reference);
+	approve.SetLabel("I confirm no CLI process is using this session and approve shell/file tools.");
+	browse.SetLabel("Browse...");
+	import.SetLabel("Import");
+	cancel.SetLabel("Cancel");
+	dialog.Add(name_label.LeftPosZ(12, 118).TopPosZ(12, 24));
+	dialog.Add(name_edit.HSizePosZ(138, 12).TopPosZ(12, 24));
+	dialog.Add(id_label.LeftPosZ(12, 118).TopPosZ(44, 24));
+	dialog.Add(id_edit.HSizePosZ(138, 12).TopPosZ(44, 24));
+	dialog.Add(workspace_label.LeftPosZ(12, 118).TopPosZ(76, 24));
+	dialog.Add(workspace_edit.HSizePosZ(138, 100).TopPosZ(76, 24));
+	dialog.Add(browse.RightPosZ(12, 82).TopPosZ(76, 24));
+	dialog.Add(endpoint_label.LeftPosZ(12, 118).TopPosZ(108, 24));
+	dialog.Add(endpoint_edit.HSizePosZ(138, 12).TopPosZ(108, 24));
+	dialog.Add(model_label.LeftPosZ(12, 118).TopPosZ(140, 24));
+	dialog.Add(model_edit.HSizePosZ(138, 12).TopPosZ(140, 24));
+	dialog.Add(key_label.LeftPosZ(12, 118).TopPosZ(172, 24));
+	dialog.Add(key_edit.HSizePosZ(138, 12).TopPosZ(172, 24));
+	dialog.Add(approve.LeftPosZ(138, 530).TopPosZ(206, 24));
+	dialog.Add(warning.HSizePosZ(12, 12).TopPosZ(238, 50));
+	dialog.Add(import.RightPosZ(102, 82).BottomPosZ(10, 26));
+	dialog.Add(cancel.RightPosZ(12, 82).BottomPosZ(10, 26));
+	browse.WhenAction = [&] {
+		FileSel select;
+		if(select.ExecuteSelectDir("Select SweAgentCli Workspace"))
+			workspace_edit.SetData(select.Get());
+	};
+	import.Ok();
+	cancel.Cancel();
+	if(dialog.Execute() != IDOK)
+		return;
+	if(!approve) {
+		PromptOK("Confirm the workspace and that SweAgentCli is not using the selected session.");
+		return;
+	}
+	AgentConfig config;
+	config.workspace_dir = workspace_edit.GetData();
+	config.provider_endpoint = endpoint_edit.GetData();
+	config.api_key = key_edit.GetData();
+	config.model_name = model_edit.GetData();
+	config.max_steps = 20;
+	config.tool_timeout_secs = 45;
+	String imported_id, error;
+	if(!runtime_->Import(name_edit.GetData(), id_edit.GetData(), config, imported_id, error)) {
+		PromptOK(error);
+		return;
+	}
+	Refresh();
+}
+
+bool AgentSessionsCtrl::SubmitPrompt(const String& id, const String& raw_text)
+{
+	if(!runtime_)
+		return false;
+	String text = TrimBoth(raw_text);
+	if(text.IsEmpty())
+		return true;
+	int space = text.Find(' ');
+	String command = space < 0 ? text : text.Left(space);
+	String argument = space < 0 ? String() : TrimBoth(text.Mid(space + 1));
+	AgentSessionInfo info;
+	if(command == "/help") {
+		PromptOK("/help  Show local REPL commands\n"
+		         "/stats  Show session and usage\n"
+	         "/tools  List available tools\n"
+	         "/model [name]  Show or change this agent's model\n"
+	         "/session [id]  Focus this or another agent chat\n"
+		         "/sessions  List agent chats");
+		return true;
+	}
+	if(command == "/sessions") {
+		String list;
+		for(const AgentSessionInfo& item : runtime_->List())
+			list << item.name << "  " << item.id << "  " << item.status << "\n";
+		PromptOK(list.IsEmpty() ? "No agent sessions." : list);
+		return true;
+	}
+	if(command == "/session") {
+		if(argument.IsEmpty())
+			PromptOK("Current session: " + id);
+		else
+			FocusSession(argument);
+		return true;
+	}
+	if(command == "/tools") {
+		PromptOK("shell\nfile_read\nfile_write\nfile_edit\nlist_dir");
+		return true;
+	}
+	if(command == "/stats") {
+		if(!runtime_->GetInfo(id, info)) {
+			PromptOK("Session not found.");
+			return true;
+		}
+		PromptOK("Agent: " + info.name + "\nID: " + info.id + "\nStatus: " + info.status +
+		         "\nModel: " + info.model_name + "\nWorkspace: " + info.workspace_dir +
+		         "\nPending messages: " + AsString(info.pending_messages.GetCount()) +
+			         "\n" + info.usage_report);
+		return true;
+	}
+	if(command == "/model") {
+		if(!argument.IsEmpty()) {
+			String error;
+			if(!runtime_->SetModel(id, argument, error))
+				PromptOK(error);
+			else
+				Refresh();
+		}
+		else if(runtime_->GetInfo(id, info))
+			PromptOK("Current model: " + info.model_name);
+		return true;
+	}
+	String error;
+	if(!runtime_->Send(id, text, error)) {
+		PromptOK(error);
+		return false;
+	}
+	return true;
+}
+
+void AgentSessionsCtrl::FocusSession(const String& id)
+{
+	for(int i = 0; i < (int)panes_.size(); i++) {
+		if(panes_[i]->id != id)
+			continue;
+		int row = i / columns_;
+		int top = row * (pane_height_ + gap_);
+		if(scroll_.IsShown())
+			scroll_.Set(top);
+		PositionPanes();
+		panes_[i]->composer.SetFocus();
+		return;
+	}
+	PromptOK("Agent session not found: " + id);
+}
+
 void RegisterPlaygroundComponents()
 {
 	static bool registered = false;
@@ -85,6 +717,18 @@ void RegisterPlaygroundComponents()
 
 	VfsValueExtFactory::Register<AgentTeamThread>("AgentTeamThread", VFSEXT_COMPONENT, "agent_team", "AI Models");
 	VfsValueExtFactory::RegisterCtrl<AgentTeamThread, AgentTeamCtrl>("AgentTeamCtrl");
+
+	VfsValueExtFactory::Register<AgentPreviewThread>("AgentPreview", VFSEXT_COMPONENT, "agent_preview", "AI Models");
+	VfsValueExtFactory::RegisterCtrl<AgentPreviewThread, AgentPreviewCtrl>("AgentPreviewCtrl");
+
+	VfsValueExtFactory::Register<PlaygroundChatThread>("PlaygroundChat", VFSEXT_COMPONENT, "playground_chat", "AI Models");
+	VfsValueExtFactory::RegisterCtrl<PlaygroundChatThread, PlaygroundChatCtrl>("PlaygroundChatCtrl");
+
+	VfsValueExtFactory::Register<PlaygroundDebugThread>("PlaygroundDebug", VFSEXT_COMPONENT, "playground_debug", "System");
+	VfsValueExtFactory::RegisterCtrl<PlaygroundDebugThread, PlaygroundDebugLog>("PlaygroundDebugLog");
+
+	VfsValueExtFactory::Register<AgentSessionsThread>("AgentSessions", VFSEXT_COMPONENT, "agent_sessions", "AI Models");
+	VfsValueExtFactory::RegisterCtrl<AgentSessionsThread, AgentSessionsCtrl>("AgentSessionsCtrl");
 }
 
 INITIALIZER(PlaygroundComponents) {
@@ -100,64 +744,48 @@ PlaygroundWindow::PlaygroundWindow()
 	AddFrame(menu_);
 	menu_.Set(THISBACK(MainMenu));
 	AddFrame(toolbar_);
+	toolbar_spacer_.NoWantFocus();
 	toolbar_.Set(THISBACK(UpdateToolBar));
 	Add(status_.BottomPos(0, Ctrl::STDSIZE));
 
-	main_tabs_.Add(agents_.SizePos(), "Agents");
-	main_tabs_.Add(chat_.SizePos(), "Chat");
-	main_tabs_.Add(debug_tab_.SizePos(), "Debug");
-	main_tabs_.WhenSet = THISBACK(OnMainTabChanged);
-	Add(main_tabs_.VSizePos().HSizePos());
-
-	workspace_dock_.Add(app.SizePos());
-	workspace_dock_.Title("Workspace").SizeHint(Size(380, 520));
+	app.UseExternalPanes();
+	workspace_dock_.Add(app.tree.SizePos());
+	Add(app.right_pane.SizePos());
+	workspace_dock_.Title("Workspace").SizeHint(Size(360, 600));
+	workspace_dock_.AllowDockLeft().AllowDockTop(false).AllowDockRight(false).AllowDockBottom(false);
 	app.WhenTreeChanged = THISBACK(UpdateTitle);
-	app.WhenNodeSelected = [this](VfsValue& node) {
-		status_.Set(node.id + (node.type_hash ? " (" + Format("0x%X", (int64)node.type_hash) + ")" : ""));
-	};
+	app.WhenNodeSelected = THISBACK(OnNodeSelected);
 
-	chat_.WhenProviders = [](Vector<AiProvider>& providers, String& default_id) {
-		AiProviderManager& manager = AiManager();
-		for(int i = 0; i < manager.GetCount(); i++) {
-			AiProvider& provider = providers.Add(manager[i]);
-			if(provider.id.IsEmpty())
-				provider.id = Nvl(provider.name, Format("p%d", i + 1));
-		}
-		if(AiProvider *provider = manager.GetDefaultProvider())
-			default_id = Nvl(provider->id, provider->name);
-	};
-	chat_.WhenOpen = [this] { Log("conversation opened"); };
-	chat_.WhenChange = [this] { Log("conversation changed"); };
-	chat_.SetLayout(CHAT_BUBBLES);
-	chat_.FillProviders();
-
+	InitRegistry();
 	InitDemoWorkspace();
-	LoadAgentPreview();
 	UpdateTitle();
 }
 
 PlaygroundWindow::~PlaygroundWindow()
 {
-	chat_.Shutdown();
+	ui_alive_->store(false);
 }
 
 void PlaygroundWindow::DockInit()
 {
-	log_.WhenRecord = [this](const AppLogRecord& record) { debug_tab_.AddRecord(record); };
-	for(const AppLogRecord& record : log_.GetRecords())
-		debug_tab_.AddRecord(record);
+	std::weak_ptr<std::atomic<bool>> guard = ui_alive_;
+	log_.WhenRecord = [this, guard](const AppLogRecord& record) {
+		AppLogRecord copy = record;
+		PostCallback([this, guard, copy] {
+			std::shared_ptr<std::atomic<bool>> alive = guard.lock();
+			if(alive && alive->load() && active_debug_)
+				active_debug_->AddRecord(copy);
+		});
+	};
 
 	InitDockers();			// 1. Register the dock controls.
 	ResetDockLayout();		// 2. Apply the C++ default layout.
 	CacheDefaultLayout();	// 3. Cache the default for tabs without saved layouts.
-	InitRegistry();			// 4a. Load AppRegistry.
-	LoadAppState();			// 4b. Restore the selected main tab.
-	if(!LoadUserLayout()) {		// 4c. Restore this tab's dock layout, if present.
+	LoadAppState();			// 4b. Restore the selected VFS view.
+	if(!LoadUserLayout()) {		// 4c. Restore the main DockWindow layout, if present.
 		Log("layout: using C++ default");
 	}
-
-	chat_.SetStore(AppendFileName(registry_.GetStateDir(), "conversations"));
-	chat_.FillProviders();
+	app.SyncTree();
 	loaded_ = true;
 	toolbar_.Set(THISBACK(UpdateToolBar));
 	Log("Playground docking initialized");
@@ -171,7 +799,18 @@ void PlaygroundWindow::Close()
 		registry_.Save();
 		Log("registry: saved");
 	}
+	sessions_.Shutdown();
 	TopWindow::Close();
+}
+
+bool PlaygroundWindow::HasWorkspacePanesInCorrectAreas()
+{
+	return workspace_dock_.IsDocked() && workspace_dock_.GetDockAlign() == DOCK_LEFT &&
+	       static_cast<Ctrl&>(app.tree).GetParent() == &workspace_dock_ && app.right_pane.GetParent() == this &&
+	       app.right_pane.GetSize().cx > Zx(200) && app.right_pane.GetSize().cy > Zy(200) &&
+	       workspace_dock_.GetSize().cx < GetSize().cx * 3 / 4 &&
+	       toolbar_.IsShown() && toolbar_.GetSize().cy >= ToolBar::GetStdHeight() &&
+	       (!app.GetActiveCtrl() || app.GetActiveCtrl()->GetParent() == &app.right_pane);
 }
 
 void PlaygroundWindow::MainMenu(Bar& bar)
@@ -202,13 +841,7 @@ void PlaygroundWindow::FileMenu(Bar& bar)
 
 void PlaygroundWindow::MenuEdit(Bar& bar)
 {
-	int tab = main_tabs_.Get();
-	if(tab == 0)
-		ToolBarAgents(bar);
-	else if(tab == 1)
-		ToolBarChat(bar);
-	else
-		ToolBarDebug(bar);
+	UpdateToolBar(bar);
 	bar.Separator();
 	bar.Add("Add Folder", [this] {
 		String name = "New Folder";
@@ -220,16 +853,11 @@ void PlaygroundWindow::MenuEdit(Bar& bar)
 
 void PlaygroundWindow::MenuView(Bar& bar)
 {
-	bar.Add("Reset Dock Layout", [this] {
+	bar.Add("Reset Workspace Layout", [this] {
 		ResetDockLayout();
 		if(loaded_)
 			SaveUserLayout();
 	});
-	bar.Separator();
-	bar.Add("Manage Dock Layouts...", [this] { DockManager(); });
-	bar.Add("Save Layout As...", THISBACK(SaveLayoutAs));
-	bar.Separator();
-	bar.Add("Show Workspace", [this] { SetDockVisible(workspace_dock_, true); });
 }
 
 void PlaygroundWindow::MenuWindows(Bar& bar)
@@ -241,70 +869,63 @@ void PlaygroundWindow::MenuHelp(Bar& bar)
 {
 	bar.Add("About SuperIntelligence", [this] {
 		PromptOK("SuperIntelligence Playground\n\n"
-		         "U++ workspace for LLM conversations and agent traces.\n"
-		         "Agent cards shown as PREVIEW are synthetic examples.");
+	         "U++ workspace for LLM conversations and agent sessions.\n"
+	         "Agent cards shown as PREVIEW are synthetic examples.");
 	});
-}
-
-void PlaygroundWindow::ToolBarAgents(Bar& bar)
-{
-	bar.Add("Scripted Agent Preview", CtrlImg::undo(), THISBACK(LoadAgentPreview));
-	bar.Add("Clear Agents", CtrlImg::remove(), [this] {
-		agents_.ClearAgents();
-		Log("agent dashboard cleared");
-	});
-}
-
-void PlaygroundWindow::ToolBarChat(Bar& bar)
-{
-	chat_.ToolBar(bar);
-}
-
-void PlaygroundWindow::ToolBarDebug(Bar& bar)
-{
-	bar.Add("Clear Log", CtrlImg::remove(), [this] { debug_tab_.Clear(); });
 }
 
 void PlaygroundWindow::UpdateToolBar(Bar& bar)
 {
-	int tab = main_tabs_.Get();
-	if(tab == 0)
-		ToolBarAgents(bar);
-	else if(tab == 1)
-		ToolBarChat(bar);
-	else
-		ToolBarDebug(bar);
+	if(auto *preview = dynamic_cast<AgentPreviewCtrl*>(app.GetActiveCtrl())) {
+		bar.Add("Reload Preview", CtrlImg::undo(), [preview] { preview->LoadPreview(); });
+		bar.Add("Clear Agents", CtrlImg::remove(), [preview] { preview->dashboard.ClearAgents(); });
+	}
+	else if(auto *chat = dynamic_cast<PlaygroundChatCtrl*>(app.GetActiveCtrl()))
+		chat->chat.ToolBar(bar);
+	else if(auto *debug = dynamic_cast<PlaygroundDebugLog*>(app.GetActiveCtrl())) {
+		bar.Add("Clear Log", CtrlImg::remove(), [this, debug] {
+			log_.Clear();
+			debug->Clear();
+		});
+	}
+	if(&bar == &toolbar_)
+		bar.Add(toolbar_spacer_);
 }
 
-void PlaygroundWindow::OnMainTabChanged()
+void PlaygroundWindow::OnNodeSelected(VfsValue& node)
 {
-	int next = main_tabs_.Get();
-	if(!loaded_ || next == current_tab_)
-		return;
-
-	SaveUserLayout();
-	current_tab_ = next;
-	if(!LoadUserLayout())
-		SetDefaultLayout();
+	active_debug_ = dynamic_cast<PlaygroundDebugLog*>(app.GetActiveCtrl());
+	if(active_debug_) {
+		active_debug_->Clear();
+		for(const AppLogRecord& record : log_.GetRecords())
+			active_debug_->AddRecord(record);
+	}
+	if(auto *chat = dynamic_cast<PlaygroundChatCtrl*>(app.GetActiveCtrl()))
+		chat->SetStorePath(AppendFileName(registry_.GetStateDir(), "conversations"));
+	if(auto *sessions = dynamic_cast<AgentSessionsCtrl*>(app.GetActiveCtrl()))
+		sessions->SetRuntime(&sessions_);
+	status_.Set(node.id + (node.type_hash ? " (" + Format("0x%X", (int64)node.type_hash) + ")" : ""));
 	toolbar_.Set(THISBACK(UpdateToolBar));
-	Log(Format("main tab changed to %s", main_tabs_.GetItem(next).GetText()));
+	Log(Format("selected VFS view: %s", node.id));
 }
 
 void PlaygroundWindow::InitDockers()
 {
-	workspace_dock_.Title("Workspace").SizeHint(Size(380, 520));
 	if(!registered_) {
 		Register(workspace_dock_);
 		registered_ = true;
 	}
+	WindowButtons(false, false, false);
 }
 
 void PlaygroundWindow::ResetDockLayout()
 {
-	for(DockableCtrl* dock : GetDockableCtrls())
-		DockWindow::Close(*dock);
+	LockLayout(false);
+	for(DockableCtrl* docker : GetDockableCtrls())
+		DockWindow::Close(*docker);
 	DockLeft(workspace_dock_);
-	Log("layout: reset to C++ default");
+	LockLayout(true);
+	ShowLockedHandles(true);
 }
 
 void PlaygroundWindow::CacheDefaultLayout()
@@ -316,26 +937,12 @@ void PlaygroundWindow::CacheDefaultLayout()
 
 void PlaygroundWindow::SetDefaultLayout()
 {
-	if(default_layout_data_.IsEmpty())
+	if(default_layout_data_.IsEmpty()) {
+		ResetDockLayout();
 		return;
-	for(DockableCtrl* dock : GetDockableCtrls())
-		DockWindow::Close(*dock);
+	}
 	StringStream input(default_layout_data_);
 	SerializeWindow(input);
-}
-
-void PlaygroundWindow::SetDockVisible(DockableCtrl& dock, bool visible)
-{
-	if(!IsOpen()) {
-		dock.Show(visible);
-		return;
-	}
-	if(visible) {
-		if(dock.IsHidden())
-			RestoreDockerPos(dock, false);
-	}
-	else if(!dock.IsHidden())
-		DockWindow::Close(dock);
 }
 
 void PlaygroundWindow::InitRegistry()
@@ -346,21 +953,22 @@ void PlaygroundWindow::InitRegistry()
 
 String PlaygroundWindow::TabLayoutKey(int tab)
 {
-	switch(tab) {
-	case 1: return "dock.layout.chat";
-	case 2: return "dock.layout.debug";
-	default: return "dock.layout.agents";
-	}
+	(void)tab;
+	return "dock.layout.workspace.tree.v2";
 }
 
 bool PlaygroundWindow::LoadUserLayout()
 {
 	String data;
-	if(!registry_.LoadBlob(TabLayoutKey(current_tab_), data))
+	if(!registry_.LoadBlob(TabLayoutKey(0), data))
 		return false;
 	StringStream input(data);
 	SerializeWindow(input);
-	return true;
+	if(workspace_dock_.IsDocked() && workspace_dock_.GetDockAlign() == DOCK_LEFT) {
+		return true;
+	}
+	SetDefaultLayout();
+	return false;
 }
 
 void PlaygroundWindow::SaveUserLayout()
@@ -369,7 +977,7 @@ void PlaygroundWindow::SaveUserLayout()
 		return;
 	StringStream output;
 	SerializeWindow(output);
-	registry_.SaveBlob(TabLayoutKey(current_tab_), output.GetResult());
+	registry_.SaveBlob(TabLayoutKey(0), output.GetResult());
 }
 
 void PlaygroundWindow::LoadAppState()
@@ -378,29 +986,28 @@ void PlaygroundWindow::LoadAppState()
 	if(!registry_.LoadJson("app.state", state))
 		return;
 
-	int tab = -1;
-	for(int i = 0; i < main_tabs_.GetCount(); i++) {
-		if(main_tabs_.GetItem(i).GetText() == state.active_tab_name) {
-			tab = i;
+	String node_id = state.active_node_id;
+	if(node_id.IsEmpty()) {
+		if(state.active_tab_name == "Chat" || state.active_tab_index == 1)
+			node_id = "Chat";
+		else if(state.active_tab_name == "Debug" || state.active_tab_index == 2)
+			node_id = "Debug";
+		else
+			node_id = "Agents Preview";
+	}
+	for(int i = 0; i < app.tree_nodes.GetCount(); i++) {
+		if(app.tree_nodes[i] && app.tree_nodes[i]->id == node_id) {
+			app.tree.SetCursor(i);
 			break;
 		}
-	}
-	if(tab < 0 && state.active_tab_index >= 0 && state.active_tab_index < main_tabs_.GetCount())
-		tab = state.active_tab_index;
-	if(tab >= 0) {
-		main_tabs_.Set(tab);
-		current_tab_ = tab;
 	}
 }
 
 void PlaygroundWindow::SaveAppState()
 {
-	int tab = main_tabs_.Get();
-	if(tab < 0 || tab >= main_tabs_.GetCount())
-		return;
 	PlaygroundAppState state;
-	state.active_tab_name = main_tabs_.GetItem(tab).GetText();
-	state.active_tab_index = tab;
+	if(VfsValue *node = app.GetSelectedNode())
+		state.active_node_id = node->id;
 	registry_.SaveJson("app.state", state);
 }
 
@@ -474,27 +1081,6 @@ void PlaygroundWindow::UpdateTitle()
 	Title(title);
 }
 
-void PlaygroundWindow::LoadAgentPreview()
-{
-	agents_.ClearAgents();
-	agents_.SetAgent("orchestrator", "Orchestrator", "PREVIEW", sAgentPreviewConversation(
-		"Coordinate the task", "mgr_todo_next", "Selected the next open project task.",
-		"Workers have been assigned fixed roles."));
-	agents_.SetAgent("supervisor", "Supervisor", "PREVIEW", sAgentPreviewConversation(
-		"Watch worker progress", "check_deadlines", "All scripted workers have time remaining.",
-		"No worker or orchestrator is stalled."));
-	agents_.SetAgent("planner", "Planner", "PREVIEW", sAgentPreviewConversation(
-		"Refine the project plan", "mgr_todo_list", "Found three dependent implementation steps.",
-		"The todo list is ready for the orchestrator."));
-	agents_.SetAgent("worker-research", "Research worker", "PREVIEW", sAgentPreviewConversation(
-		"Inspect the APIs", "read_api", "DockWindow, ConversationCtrl and VfsTreeApp are available.",
-		"The workspace can host the VFS tree as a dock."));
-	agents_.SetAgent("worker-implement", "Implementation worker", "PREVIEW", sAgentPreviewConversation(
-		"Build the desktop shell", "edit_files", "The UI remains on the existing U++ control stack.",
-		"The shell is ready for runtime integration."));
-	Log("loaded scripted agent dashboard preview");
-}
-
 void PlaygroundWindow::Log(const String& message)
 {
 	APPLOG_INFO(log_, "Playground", message);
@@ -508,6 +1094,10 @@ void PlaygroundWindow::InitDemoWorkspace()
 	hash_t completion_type = TypedStringHasher<CompletionThread>("Completion");
 	hash_t chat_type = TypedStringHasher<ChatThread>("ChatAI");
 	hash_t agent_team_th = TypedStringHasher<AgentTeamThread>("AgentTeamThread");
+	hash_t preview_type = TypedStringHasher<AgentPreviewThread>("AgentPreview");
+	hash_t playground_chat_type = TypedStringHasher<PlaygroundChatThread>("PlaygroundChat");
+	hash_t debug_type = TypedStringHasher<PlaygroundDebugThread>("PlaygroundDebug");
+	hash_t sessions_type = TypedStringHasher<AgentSessionsThread>("AgentSessions");
 
 	app.AddNode(&root, "Text Completion", completion_type);
 	if(root.sub.GetCount() > 0 && root.sub[0].ext) {
@@ -525,8 +1115,17 @@ void PlaygroundWindow::InitDemoWorkspace()
 		}
 	}
 	app.AddNode(&root, "Agent Team", agent_team_th);
+	app.AddNode(&root, "Agents Preview", preview_type);
+	app.AddNode(&root, "Chat", playground_chat_type);
+	app.AddNode(&root, "Debug", debug_type);
+	app.AddNode(&root, "Sessions", sessions_type);
 
 	app.SyncTree();
+	int root_item = app.tree.GetChild(0, 0);
+	if(root_item >= 0 && app.tree.GetChildCount(root_item) > 0) {
+		app.tree.SetCursor(app.tree.GetChild(root_item, 0));
+		app.OnTreeCursor();
+	}
 }
 
 void RunAiPlayground()

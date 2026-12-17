@@ -1,0 +1,43 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: SuperIntelligence/Ctrl -> Docking -> Ctrl/Lib -> Ctrl/Core -> Draw -> plugin/png -> Draw
+
+Resolved Packages (22 total, compile order):
+  [1] Core/Ext (NOT FOUND)
+  [2] Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/Core.upp
+  [3] plugin/png -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/plugin/png/png.upp
+      uses: Core, Draw
+  [4] Draw -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Draw/Draw.upp
+      uses: Core, plugin/png
+  [5] plugin/bmp -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/plugin/bmp/bmp.upp
+      uses: Draw
+  [6] Painter -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Painter/Painter.upp
+      uses: Draw
+  [7] RichText -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/RichText/RichText.upp
+      uses: plugin/png, Draw, Painter
+  [8] Ctrl/Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Ctrl/Core/Core.upp
+      uses: Draw, plugin/bmp, RichText, Painter
+  [9] Ctrl/Lib -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Ctrl/Lib/Lib.upp
+      uses: Ctrl/Core
+  [10] TabBar -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/TabBar/TabBar.upp
+      uses: Ctrl/Lib
+  [11] Docking -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Docking/Docking.upp
+      uses: Ctrl/Lib, TabBar
+  [12] Core/MetaTraits (NOT FOUND)
+  [13] Core/ProcessUtil (NOT FOUND)
+  [14] Core/DataStructures (NOT FOUND)
+  [15] Vfs/Core -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Core/Core.upp
+      uses: Core, Core/MetaTraits, Core/ProcessUtil, Core/DataStructures
+  [16] Vfs/Ctrl -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Ctrl/Ctrl.upp
+      uses: Vfs/Core, Ctrl/Lib
+  [17] Core/SSL -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/SSL/SSL.upp
+  [18] SuperIntelligence/Provider -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Provider/Provider.upp
+      uses: Core, Core/SSL
+  [19] SuperIntelligence/Conversation -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Conversation/Conversation.upp
+      uses: Core, SuperIntelligence/Provider
+  [20] SuperIntelligence/ConversationCtrl -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/ConversationCtrl/ConversationCtrl.upp
+      uses: Ctrl/Lib, SuperIntelligence/Provider, SuperIntelligence/Conversation
+  [21] SweAgent -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SweAgent/SweAgent.upp
+      uses: Core, Core/SSL, SuperIntelligence/Provider, SuperIntelligence/Conversation
+  [22] SuperIntelligence/Ctrl -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Ctrl/Ctrl.upp
+      uses: Core/Ext, Docking, Vfs/Ctrl, SuperIntelligence/Provider, SuperIntelligence/ConversationCtrl, SweAgent
+old_rc=0

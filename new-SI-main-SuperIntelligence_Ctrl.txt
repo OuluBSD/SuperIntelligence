@@ -1,0 +1,50 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: SuperIntelligence/Ctrl -> Core/Ext -> Core -> Core/Ext
+  * Circular dependency detected: SuperIntelligence/Ctrl -> Docking -> Ctrl/Lib -> Ctrl/Core -> Draw -> plugin/png -> Draw
+
+Resolved Packages (23 total, compile order):
+  [1] Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/Core.upp
+      uses: Core/Ext
+  [2] Core/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/Ext/Ext.upp
+      uses: Core
+  [3] plugin/png -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/plugin/png/png.upp
+      uses: Core, Draw
+  [4] Draw -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Draw/Draw.upp
+      uses: Core, plugin/png
+  [5] plugin/bmp -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/plugin/bmp/bmp.upp
+      uses: Draw
+  [6] Painter -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Painter/Painter.upp
+      uses: Draw
+  [7] RichText -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/RichText/RichText.upp
+      uses: plugin/png, Draw, Painter
+  [8] Ctrl/Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Ctrl/Core/Core.upp
+      uses: Draw, plugin/bmp, RichText, Painter
+  [9] Ctrl/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Ctrl/Ext/Ext.upp
+  [10] Ctrl/Lib -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Ctrl/Lib/Lib.upp
+      uses: Ctrl/Core, Ctrl/Ext
+  [11] TabBar -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/TabBar/TabBar.upp
+      uses: Ctrl/Lib
+  [12] Docking -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Docking/Docking.upp
+      uses: Ctrl/Lib, TabBar
+  [13] Core/MetaTraits -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/MetaTraits/MetaTraits.upp
+      uses: Core/Ext
+  [14] Core/ProcessUtil -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/ProcessUtil/ProcessUtil.upp
+      uses: Core/Ext
+  [15] Core/DataStructures -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/DataStructures/DataStructures.upp
+      uses: Core/Ext
+  [16] Vfs/Core -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Core/Core.upp
+      uses: Core, Core/MetaTraits, Core/ProcessUtil, Core/DataStructures
+  [17] Vfs/Ctrl -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Ctrl/Ctrl.upp
+      uses: Vfs/Core, Ctrl/Lib
+  [18] Core/SSL -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/SSL/SSL.upp
+  [19] SuperIntelligence/Provider -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Provider/Provider.upp
+      uses: Core, Core/SSL
+  [20] SuperIntelligence/Conversation -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Conversation/Conversation.upp
+      uses: Core, SuperIntelligence/Provider
+  [21] SuperIntelligence/ConversationCtrl -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/ConversationCtrl/ConversationCtrl.upp
+      uses: Ctrl/Lib, SuperIntelligence/Provider, SuperIntelligence/Conversation
+  [22] SweAgent -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SweAgent/SweAgent.upp
+      uses: Core, Core/SSL, SuperIntelligence/Provider, SuperIntelligence/Conversation
+  [23] SuperIntelligence/Ctrl -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Ctrl/Ctrl.upp
+      uses: Core/Ext, Docking, Vfs/Ctrl, SuperIntelligence/Provider, SuperIntelligence/ConversationCtrl, SweAgent
+new_rc=0

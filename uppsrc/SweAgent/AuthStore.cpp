@@ -116,12 +116,16 @@ Vector<String> AuthStore::ParseModelsList(const String& models_json, String& err
 		error = "unexpected model catalog format";
 		return models;
 	}
-	for(int i = 0; i < data.GetCount(); i++) {
-		Value item = data[i];
-		if(!item.Is<ValueMap>())
-			continue;
-		models.Add(AsString(item["id"]));
+	Vector<ModelInfo> chat_models;
+	try {
+		chat_models = ParseModelsReply(models_json, false);
 	}
+	catch(...) {
+		error = "invalid model catalog JSON";
+		return models;
+	}
+	for(const ModelInfo& model : chat_models)
+		models.Add(model.id);
 	return models;
 }
 

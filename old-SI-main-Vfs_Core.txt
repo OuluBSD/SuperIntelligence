@@ -1,0 +1,8 @@
+Resolved Packages (5 total, compile order):
+  [1] Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/Core.upp
+  [2] Core/MetaTraits (NOT FOUND)
+  [3] Core/ProcessUtil (NOT FOUND)
+  [4] Core/DataStructures (NOT FOUND)
+  [5] Vfs/Core -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Core/Core.upp
+      uses: Core, Core/MetaTraits, Core/ProcessUtil, Core/DataStructures
+old_rc=0

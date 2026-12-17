@@ -94,8 +94,8 @@ bool AgentDashboardCtrl::RemoveAgent(const String& id)
 
 void AgentDashboardCtrl::ClearAgents()
 {
-	while(agents.GetCount())
-		RemoveChild(&agents.Top());
+	for(int i = agents.GetCount() - 1; i >= 0; i--)
+		RemoveChild(&agents[i]);
 	agents.Clear();
 	empty.Show();
 	Layout();

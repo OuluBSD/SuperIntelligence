@@ -1,0 +1,17 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: Vfs/Core -> Core -> Core/Ext -> Core
+
+Resolved Packages (6 total, compile order):
+  [1] Core/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/Ext/Ext.upp
+      uses: Core
+  [2] Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/Core.upp
+      uses: Core/Ext
+  [3] Core/MetaTraits -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/MetaTraits/MetaTraits.upp
+      uses: Core/Ext
+  [4] Core/ProcessUtil -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/ProcessUtil/ProcessUtil.upp
+      uses: Core/Ext
+  [5] Core/DataStructures -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/DataStructures/DataStructures.upp
+      uses: Core/Ext
+  [6] Vfs/Core -> /home/sblo/OuluBSD/VFS/uppsrc/Vfs/Core/Core.upp
+      uses: Core, Core/MetaTraits, Core/ProcessUtil, Core/DataStructures
+new_rc=0

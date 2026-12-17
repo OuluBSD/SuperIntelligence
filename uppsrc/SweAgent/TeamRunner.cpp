@@ -1,6 +1,120 @@
 #include "SweAgent.h"
+#ifdef PLATFORM_LINUX
+#include <signal.h>
+#endif
 
 NAMESPACE_UPP
+
+namespace {
+
+void AppendToolOutput(String& out, const String& chunk, bool& truncated)
+{
+	const int max_output = 256 * 1024;
+	int room = max_output - out.GetCount();
+	if(room <= 0) {
+		truncated = true;
+		return;
+	}
+	int take = min(room, chunk.GetCount());
+	if(take)
+		out.Cat(~chunk, take);
+	if(take < chunk.GetCount())
+		truncated = true;
+}
+
+void TerminateTeamShell(LocalProcess& process, int pid)
+{
+#ifdef PLATFORM_LINUX
+	if(pid > 0) {
+		if(::kill(-pid, SIGTERM) < 0) {
+			process.Kill();
+			return;
+		}
+		int64 grace_end = msecs() + 500;
+		while(process.IsRunning() && msecs() < grace_end)
+			Sleep(10);
+		if(process.IsRunning() && ::kill(-pid, SIGKILL) < 0)
+			process.Kill();
+		return;
+	}
+#endif
+	process.Kill();
+}
+
+class AgentTeamShellTool : public ShellTool {
+public:
+	Function<bool()> should_stop;
+	int timeout_seconds = 45;
+
+	Value Execute(const ValueMap& args, const String& workspace_dir) const override
+	{
+		return ExecuteCancellable(args, workspace_dir, nullptr);
+	}
+
+	Value ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
+	                         std::atomic<bool>* cancel) const override
+	{
+		String command = args["command"];
+		if(command.IsEmpty())
+			command = args["cmd"];
+		if(command.IsEmpty())
+			return "Error: missing required parameter 'command'.";
+
+		Vector<String> shell_args;
+		shell_args.Add("-c");
+		shell_args.Add(command);
+		LocalProcess process;
+		const char *cwd = workspace_dir.IsEmpty() ? NULL : ~workspace_dir;
+#ifdef PLATFORM_LINUX
+		Vector<String> setsid_args;
+		setsid_args.Add("bash");
+		setsid_args.Add("-c");
+		setsid_args.Add(command);
+		if(!process.Start("setsid", setsid_args, NULL, cwd))
+#else
+		if(!process.Start("bash", shell_args, NULL, cwd))
+#endif
+			return "Error: failed to start shell.";
+
+		int pid = 0;
+#ifdef PLATFORM_LINUX
+		pid = process.GetPid();
+#endif
+		int64 started = msecs();
+		String output;
+		bool truncated = false;
+		while(process.IsRunning()) {
+			String out, err;
+			process.Read2(out, err);
+			AppendToolOutput(output, out, truncated);
+			AppendToolOutput(output, err, truncated);
+			if((cancel && cancel->load()) || (should_stop && should_stop())) {
+				TerminateTeamShell(process, pid);
+				if(truncated)
+					output << "\n[command output truncated]";
+				return "Error: shell command cancelled by Agent Team.\n" + output;
+			}
+			if(timeout_seconds > 0 && msecs() - started >= (int64)timeout_seconds * 1000) {
+				TerminateTeamShell(process, pid);
+				if(truncated)
+					output << "\n[command output truncated]";
+				return "Error: shell command timed out after " + Format("%d", timeout_seconds) + " seconds.\n" + output;
+			}
+			Sleep(10);
+		}
+
+		String tail;
+		int exit_code = process.Finish(tail);
+		AppendToolOutput(output, tail, truncated);
+		if(truncated)
+			output << "\n[command output truncated]";
+		if(exit_code != 0)
+			return "Exit code " + Format("%d", exit_code) + ":\n" + output;
+		return output.IsEmpty() ? "(command completed with no output)" : output;
+	}
+};
+
+}
 
 void AgentTeamRunner::SetStatus(AgentTeamResult& result, const String& status)
 {
@@ -114,7 +228,10 @@ AgentTeamResult AgentTeamRunner::Run(const AgentTeamConfig& config, Function<boo
 		worker.config.model_name = config.model_name;
 		worker.config.workspace_dir = config.workspace_dir;
 		worker.config.system_prompt = "You are the " + todo.role + " in a supervised agent team. Complete only the assigned task and report verified results.";
-		worker.AddTool(new ShellTool);
+		auto *shell = new AgentTeamShellTool;
+		shell->timeout_seconds = max(1, config.tool_timeout_seconds);
+		shell->should_stop = [&] { return Stopped(config, started, cancel_requested, result); };
+		worker.AddTool(shell);
 		worker.AddTool(new FileReadTool);
 		worker.AddTool(new FileWriteTool);
 		worker.AddTool(new FileEditTool);

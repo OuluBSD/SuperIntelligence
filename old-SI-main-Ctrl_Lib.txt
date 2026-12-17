@@ -1,0 +1,20 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: Ctrl/Lib -> Ctrl/Core -> Draw -> plugin/png -> Draw
+
+Resolved Packages (8 total, compile order):
+  [1] Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/Core.upp
+  [2] plugin/png -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/plugin/png/png.upp
+      uses: Core, Draw
+  [3] Draw -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Draw/Draw.upp
+      uses: Core, plugin/png
+  [4] plugin/bmp -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/plugin/bmp/bmp.upp
+      uses: Draw
+  [5] Painter -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Painter/Painter.upp
+      uses: Draw
+  [6] RichText -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/RichText/RichText.upp
+      uses: plugin/png, Draw, Painter
+  [7] Ctrl/Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Ctrl/Core/Core.upp
+      uses: Draw, plugin/bmp, RichText, Painter
+  [8] Ctrl/Lib -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Ctrl/Lib/Lib.upp
+      uses: Ctrl/Core
+old_rc=0

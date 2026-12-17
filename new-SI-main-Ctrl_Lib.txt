@@ -1,0 +1,25 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: Ctrl/Lib -> Ctrl/Core -> Draw -> Core -> Core/Ext -> Core
+  * Circular dependency detected: Ctrl/Lib -> Ctrl/Core -> Draw -> plugin/png -> Draw
+
+Resolved Packages (10 total, compile order):
+  [1] Core/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/Ext/Ext.upp
+      uses: Core
+  [2] Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/Core.upp
+      uses: Core/Ext
+  [3] plugin/png -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/plugin/png/png.upp
+      uses: Core, Draw
+  [4] Draw -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Draw/Draw.upp
+      uses: Core, plugin/png
+  [5] plugin/bmp -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/plugin/bmp/bmp.upp
+      uses: Draw
+  [6] Painter -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Painter/Painter.upp
+      uses: Draw
+  [7] RichText -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/RichText/RichText.upp
+      uses: plugin/png, Draw, Painter
+  [8] Ctrl/Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Ctrl/Core/Core.upp
+      uses: Draw, plugin/bmp, RichText, Painter
+  [9] Ctrl/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Ctrl/Ext/Ext.upp
+  [10] Ctrl/Lib -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Ctrl/Lib/Lib.upp
+      uses: Ctrl/Core, Ctrl/Ext
+new_rc=0

@@ -12,7 +12,8 @@ public:
 	LoopDetector   loop_detector;
 	int            max_steps = 10;
 	int            step = 0;
-	volatile bool  cancel_requested = false;
+	std::atomic<bool> cancel_requested = false;
+	std::atomic<bool> running = false;
 	String         current_task;
 	String         session_error;
 	GenerationUsage total_usage;
@@ -28,13 +29,16 @@ public:
 	Event<const String&>                  WhenError;
 	Event<const ChatResult&>          WhenGeneration;
 	Event<const Conversation&>         WhenConversationChanged;
+	Event<const String&>                WhenInputAccepted;
 
 	Agent(int max_steps_ = 10);
 	~Agent() {}
 
 	void AddTool(Tool* tool);
 	void SetProvider(LlmProvider* prov);
-	void Cancel() { cancel_requested = true; }
+	void Cancel() { cancel_requested.store(true); }
+	bool QueueInput(const String& text);
+	bool HasQueuedInput() const;
 	bool ResumeSession(const String& session_id);
 	bool RewindSession(int keep_messages);
 	bool ForkSession(const String& new_id);
@@ -44,7 +48,7 @@ public:
 	String UsageReport() const;
 	void ExportUsage(const String& md_path) const;
 
-	bool ExecuteTask(const String& instructions);
+	bool ExecuteTask(const String& instructions, bool preserve_cancel = false);
 	// The transcript as wire messages (system prompt first), as sent to the model.
 	Vector<ChatMessage> GetMessages() const { return conversation.BuildPrompt(); }
 	void ClearMessages() { conversation = Conversation(); NotifyConversationChanged(); }
@@ -53,6 +57,11 @@ private:
 	Tool* FindTool(const String& name);
 	ValueMap ParseArgs(const String& raw_args);
 	void NotifyConversationChanged();
+	bool AppendQueuedInputs();
+	Vector<String> TakeQueuedInputs();
+
+	mutable std::mutex pending_mutex_;
+	Vector<String> pending_inputs_;
 };
 
 #endif

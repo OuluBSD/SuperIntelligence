@@ -94,6 +94,34 @@ void AgentTeamCtrl::Paint(Draw& draw)
 	draw.DrawRect(GetSize(), SColorFace());
 }
 
+std::shared_ptr<LlmProvider> AgentTeamCtrl::ResolveProvider(String& model_name, String& error)
+{
+	AiProvider *configured = AiManager().GetDefaultProvider();
+	if(!configured) {
+		error = "Select a default provider in AI Accounts & Providers";
+		return nullptr;
+	}
+	String api_key = ExpandValueRefs(configured->api_key, SecretLookup());
+	if(api_key.IsEmpty())
+		api_key = GetEnv("OPENROUTER_API_KEY");
+	if(api_key.IsEmpty()) {
+		error = "The default provider has no API key configured";
+		return nullptr;
+	}
+	auto provider = std::make_shared<OpenAiCompatibleProvider>();
+	provider->api_key = api_key;
+	provider->endpoint = configured->GetChatEndpoint();
+	provider->timeout_secs = 30;
+	model_name = configured->model;
+	return provider;
+}
+
+bool AgentTeamCtrl::ConfirmWorkspace(const String& workspace)
+{
+	return PromptYesNo(Format("The Planner and workers can run shell and file tools in:\n\n%s\n\nStart the team?",
+	                          workspace));
+}
+
 void AgentTeamCtrl::Data()
 {
 	if(!ext)
@@ -142,29 +170,22 @@ void AgentTeamCtrl::StartRun()
 		SetStatus("Choose an existing workspace directory");
 		return;
 	}
-	AiProvider *configured = AiManager().GetDefaultProvider();
-	if(!configured) {
-		SetStatus("Select a default provider in AI Accounts & Providers");
+	String model_name = team.model_name;
+	String provider_error;
+	std::shared_ptr<LlmProvider> provider_instance = ResolveProvider(model_name, provider_error);
+	if(!provider_instance) {
+		SetStatus(provider_error);
 		return;
 	}
-	String api_key = ExpandValueRefs(configured->api_key, SecretLookup());
-	if(api_key.IsEmpty())
-		api_key = GetEnv("OPENROUTER_API_KEY");
-	if(api_key.IsEmpty()) {
-		SetStatus("The default provider has no API key configured");
-		return;
-	}
-	if(!PromptYesNo(Format("The Planner and workers can run shell and file tools in:\n\n%s\n\nStart the team?",
-	                     workspace)))
+	if(!ConfirmWorkspace(workspace))
 		return;
 
 	AgentTeamConfig config;
 	config.goal = team.goal;
 	config.workspace_dir = workspace;
-	config.model_name = configured->model;
+	config.model_name = model_name;
 	config.worker_max_steps = max_steps.GetData();
 	config.max_run_seconds = max_run_seconds.GetData();
-	String endpoint = configured->GetChatEndpoint();
 	team.model_name = config.model_name;
 	team.workspace_dir = workspace;
 	workspace_dir.SetData(workspace);
@@ -181,12 +202,8 @@ void AgentTeamCtrl::StartRun()
 	auto stop = stop_requested;
 	auto result = std::make_shared<AgentTeamResult>();
 	jobs.Run([=](std::atomic<bool>& jobs_cancel) {
-		OpenAiCompatibleProvider provider;
-		provider.api_key = api_key;
-		provider.endpoint = endpoint;
-		provider.timeout_secs = 30;
 		AgentTeamRunner runner;
-		runner.provider = &provider;
+		runner.provider = provider_instance.get();
 		runner.WhenPlan = [=](const Vector<AgentTeamTodo>& plan) {
 			if(!guard->load())
 				return;

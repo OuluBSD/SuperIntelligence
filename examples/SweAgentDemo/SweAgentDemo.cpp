@@ -1337,29 +1337,63 @@ static bool RunTest41()
 	ScriptedMockProvider cancel_provider;
 	cancel_provider.script.Add(MakeContentResponse(
 		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
-	cancel_provider.script.Add(MakeToolCallResponse("cancel-write", "shell",
-		"{\"command\":\"printf unsafe > cancelled.txt\"}"));
+	cancel_provider.script.Add(MakeToolCallResponse("cancel-sleep", "shell", "{\"command\":\"exec sleep 10\"}"));
 	AgentTeamRunner cancel_runner;
 	cancel_runner.provider = &cancel_provider;
 	std::atomic<bool> cancel(false);
-	cancel_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
-		int last = c.GetLast();
-		if(id == "worker-task-1" && last >= 0 && c.Get(last).tool_calls.GetCount())
-			cancel.store(true);
-	};
 	String cancel_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_cancel_test");
 	DeleteFolderDeep(cancel_ws);
 	RealizeDirectory(cancel_ws);
 	AgentTeamConfig cancel_config = config;
 	cancel_config.workspace_dir = cancel_ws;
+	cancel_config.tool_timeout_seconds = 5;
+	Thread cancel_thread;
+	int64 cancel_started = msecs();
+	cancel_thread.Run([&] {
+		Sleep(250);
+		cancel.store(true);
+	});
 	AgentTeamResult stopped = cancel_runner.Run(cancel_config, [&] { return cancel.load(); });
-	if(stopped.success || stopped.status != "Stopped" || cancel_provider.calls_made != 2 ||
-	   FileExists(AppendFileName(cancel_ws, "cancelled.txt"))) {
-		Cerr() << "FAILED: Agent team executed a shell tool after cancellation\n";
+	cancel_thread.Wait();
+	int64 cancel_elapsed = msecs() - cancel_started;
+	if(stopped.success || stopped.status != "Stopped" || cancel_provider.calls_made != 2 || cancel_elapsed > 3000) {
+		Cerr() << "FAILED: Agent Team did not terminate an active shell on Stop (" << cancel_elapsed << " ms)\n";
 		DeleteFolderDeep(cancel_ws);
 		return false;
 	}
 	DeleteFolderDeep(cancel_ws);
+
+	ScriptedMockProvider timeout_provider;
+	timeout_provider.script.Add(MakeContentResponse(
+		"[{\"title\":\"One task\",\"task\":\"Do one task\",\"role\":\"Worker\"}]"));
+	timeout_provider.script.Add(MakeToolCallResponse("timeout-sleep", "shell", "{\"command\":\"exec sleep 10\"}"));
+	timeout_provider.script.Add(MakeContentResponse("The timed-out command was stopped safely."));
+	AgentTeamRunner timeout_runner;
+	timeout_runner.provider = &timeout_provider;
+	bool saw_tool_timeout = false;
+	timeout_runner.WhenAgent = [&](const String& id, const String&, const String&, const Conversation& c) {
+		if(id != "worker-task-1")
+			return;
+		for(const ChatMessage& message : c.BuildPrompt())
+			if(message.role == MessageRole::TOOL && message.content.Find("timed out after 1 seconds") >= 0)
+				saw_tool_timeout = true;
+	};
+	String timeout_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_timeout_test");
+	DeleteFolderDeep(timeout_ws);
+	RealizeDirectory(timeout_ws);
+	AgentTeamConfig timeout_config = config;
+	timeout_config.workspace_dir = timeout_ws;
+	timeout_config.tool_timeout_seconds = 1;
+	int64 timeout_started = msecs();
+	std::atomic<bool> never_cancel_timeout(false);
+	AgentTeamResult timed_tool = timeout_runner.Run(timeout_config, [&] { return never_cancel_timeout.load(); });
+	int64 tool_elapsed = msecs() - timeout_started;
+	if(!timed_tool.success || timeout_provider.calls_made != 3 || !saw_tool_timeout || tool_elapsed > 3000) {
+		Cerr() << "FAILED: Agent Team shell tool did not honor its timeout (" << tool_elapsed << " ms)\n";
+		DeleteFolderDeep(timeout_ws);
+		return false;
+	}
+	DeleteFolderDeep(timeout_ws);
 
 	ScriptedMockProvider deadline_provider;
 	deadline_provider.script.Add(MakeContentResponse(
@@ -1379,7 +1413,7 @@ static bool RunTest41()
 		Cerr() << "FAILED: Agent team did not enforce its global deadline\n";
 		return false;
 	}
-	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool use and cancellation)\n";
+	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool timeout and cancellation)\n";
 	return true;
 }
 
@@ -2649,7 +2683,7 @@ static bool RunTest36()
 		"from http.server import BaseHTTPRequestHandler, HTTPServer\n"
 		"class H(BaseHTTPRequestHandler):\n"
 		"    def do_GET(self):\n"
-		"        body = b'{\"data\":[{\"id\":\"mock/model-alpha\"},{\"id\":\"mock/model-beta\"},{\"id\":\"other/gamma\"}]}'\n"
+		"        body = b'{\"data\":[{\"id\":\"mock/model-alpha\",\"architecture\":{\"output_modalities\":[\"text\"]}},{\"id\":\"mock/model-beta\",\"architecture\":{\"output_modalities\":[\"text\"]}},{\"id\":\"other/gamma\"},{\"id\":\"fish-audio/s2\",\"architecture\":{\"output_modalities\":[\"audio\"]}},{\"id\":\"test/embed\",\"architecture\":{\"output_modalities\":[\"embeddings\"]}},{\"id\":\"test/image\",\"architecture\":{\"output_modalities\":[\"image\"]}}]}'\n"
 		"        self.send_response(200)\n"
 		"        self.send_header('Content-Type', 'application/json')\n"
 		"        self.send_header('Content-Length', str(len(body)))\n"
@@ -2712,8 +2746,10 @@ static bool RunTest36()
 		return false;
 	}
 	String wizard3 = cli.HandleLine("sk-or-test-1234567890abcdef");
-	if(wizard3.Find("Step 2/2") < 0 || wizard3.Find("mock/model-alpha") < 0 ||
-	   wizard3.Find("mock/model-beta") < 0 || wizard3.Find("other/gamma") < 0) {
+	if(wizard3.Find("Step 2/2") < 0 || wizard3.Find("Catalog has 3 text-output models") < 0 ||
+	   wizard3.Find("mock/model-alpha") < 0 || wizard3.Find("mock/model-beta") < 0 ||
+	   wizard3.Find("other/gamma") < 0 || wizard3.Find("fish-audio") >= 0 ||
+	   wizard3.Find("test/embed") >= 0 || wizard3.Find("test/image") >= 0) {
 		Cerr() << "FAILED: wizard step 2 model list mismatch: " << wizard3 << "\n";
 		return false;
 	}
@@ -3149,6 +3185,754 @@ static bool RunTest20()
 	return true;
 }
 
+class BlockingTestTool : public Tool {
+public:
+	std::atomic<bool>* started = nullptr;
+	std::atomic<bool>* released = nullptr;
+	BlockingTestTool(std::atomic<bool>* started_, std::atomic<bool>* released_)
+		: started(started_), released(released_) {}
+
+	String GetName() const override { return "blocking_test"; }
+	String GetDescription() const override { return "Wait for the test to release this tool."; }
+	ValueMap GetParametersSchema() const override { return ValueMap(); }
+	Value Execute(const ValueMap&, const String&) const override {
+		started->store(true);
+		for(int i = 0; i < 500 && !released->load(); i++)
+			Sleep(5);
+		return released->load() ? String("gate released") : String("gate timed out");
+	}
+};
+
+class BlockingCancelableProvider : public LlmProvider {
+public:
+	std::atomic<bool> started{false};
+	std::atomic<bool> release{false};
+	std::atomic<bool>* cancel = nullptr;
+	int calls_made = 0;
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&,
+	                    ChatMessage& response) override {
+		calls_made++;
+		started.store(true);
+		while(!release.load())
+			Sleep(5);
+		if(cancel && cancel->load())
+			return false;
+		response.role = MessageRole::ASSISTANT;
+		response.content = "completed";
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
+};
+
+static bool RunTest42()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 42: Neutral Session Runtime and Steering   ===\n";
+	Cout() << "========================================================\n";
+
+	String root = AppendFileName(GetTempPath(), "sweagent_neutral_runtime_test");
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	DeleteFolderDeep(root);
+	RealizeDirectory(workspace);
+
+	std::atomic<bool> tool_started(false), tool_released(false);
+	RecordingScriptedMockProvider steering_provider;
+	steering_provider.script.Add(MakeToolCallResponse("gate-call", "blocking_test", "{}"));
+	steering_provider.script.Add(MakeContentResponse("Finished the queued peer message."));
+	Agent steering_agent;
+	steering_agent.SetProvider(&steering_provider);
+	steering_agent.config.model_name = "test/mock";
+	steering_agent.config.system_prompt = "Neutral test agent.";
+	steering_agent.AddTool(new BlockingTestTool(&tool_started, &tool_released));
+	std::atomic<bool> first_ok(false);
+	Thread steering_thread;
+	steering_thread.Run([&] { first_ok.store(steering_agent.ExecuteTask("initial user prompt")); });
+	int64 deadline = msecs() + 3000;
+	while(!tool_started.load() && msecs() < deadline)
+		Sleep(5);
+	if(!tool_started.load() || !steering_agent.QueueInput("peer message during tool")) {
+		tool_released.store(true);
+		steering_thread.Wait();
+		Cerr() << "FAILED: could not queue peer input during an active tool call\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+	tool_released.store(true);
+	steering_thread.Wait();
+	Vector<ChatMessage>& request = steering_provider.last_request;
+	if(!first_ok.load() || steering_provider.calls_made != 2 || request.IsEmpty() ||
+	   request.Top().role != MessageRole::USER || request.Top().content != "peer message during tool") {
+		Cerr() << "FAILED: queued input was not steered after the complete tool result batch\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+	int last_user = request.GetCount() - 1;
+	if(last_user < 3 || request[last_user - 1].role != MessageRole::TOOL ||
+	   request[last_user - 1].tool_call_id != "gate-call") {
+		Cerr() << "FAILED: tool result did not precede the steered user message\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+
+	ScriptedMockProvider cancel_provider;
+	cancel_provider.script.Add(MakeToolCallResponse("cancel-shell", "shell", "{\"command\":\"exec sleep 10\"}"));
+	Agent cancel_agent;
+	cancel_agent.SetProvider(&cancel_provider);
+	cancel_agent.config.model_name = "test/mock";
+	cancel_agent.config.tool_timeout_secs = 30;
+	cancel_agent.AddTool(new ShellTool);
+	std::atomic<bool> shell_started(false), task_ok(true);
+	cancel_agent.WhenAction = [&](const String&, const ValueMap&) { shell_started.store(true); };
+	Thread cancel_thread;
+	cancel_thread.Run([&] { task_ok.store(cancel_agent.ExecuteTask("cancel shell task")); });
+	deadline = msecs() + 3000;
+	while(!shell_started.load() && msecs() < deadline)
+		Sleep(5);
+	if(!shell_started.load()) {
+		cancel_agent.Cancel();
+		cancel_thread.Wait();
+		Cerr() << "FAILED: cancellable shell did not start\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+	Sleep(100);
+	int64 cancel_started = msecs();
+	cancel_agent.Cancel();
+	cancel_thread.Wait();
+	Vector<ChatMessage> cancelled_history = cancel_agent.GetMessages();
+	int64 cancel_elapsed = msecs() - cancel_started;
+	if(task_ok.load() || cancel_elapsed > 3000 || cancelled_history.IsEmpty() ||
+	   cancelled_history.Top().role != MessageRole::TOOL ||
+	   cancelled_history.Top().tool_call_id != "cancel-shell" ||
+	   cancelled_history.Top().content.Find("cancelled") < 0) {
+		Cerr() << "FAILED: shell cancellation was not fast or left an incomplete tool call ("
+		       << cancel_elapsed << " ms)\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+
+	ScriptedMockProvider runtime_provider;
+	runtime_provider.script.Add(MakeContentResponse("neutral runtime reply"));
+	runtime_provider.script.Add(MakeContentResponse("continued after restart"));
+	String runtime_id;
+	{
+		AgentSessionRuntime runtime(catalog);
+		runtime.WhenProvider = [&](const AgentSessionInfo&) { return &runtime_provider; };
+		AgentConfig config;
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/mock";
+		String error;
+		if(!runtime.Create("Neutral A", config, runtime_id, error) ||
+		   !runtime.Send(runtime_id, "first runtime prompt", error)) {
+			Cerr() << "FAILED: create/send neutral runtime session: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		deadline = msecs() + 5000;
+		AgentSessionInfo info;
+		while(msecs() < deadline) {
+			runtime.GetInfo(runtime_id, info);
+			if(info.status == "ready")
+				break;
+			Sleep(10);
+		}
+		if(info.status != "ready" || runtime_provider.calls_made != 1 ||
+		   !info.pending_messages.IsEmpty()) {
+			Cerr() << "FAILED: neutral runtime did not finish and acknowledge its first prompt\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+	ScriptedMockProvider restarted_provider;
+	restarted_provider.script.Add(MakeContentResponse("continued after restart"));
+	{
+		AgentSessionRuntime recovered(catalog, [&](const AgentSessionInfo&) { return &restarted_provider; });
+		AgentSessionInfo info;
+		Conversation transcript;
+		if(!recovered.GetInfo(runtime_id, info) || info.status != "paused" ||
+		   !recovered.GetConversation(runtime_id, transcript) || restarted_provider.calls_made != 0) {
+			Cerr() << "FAILED: recovered session did not stay paused with its transcript intact\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		String error;
+		if(!recovered.Resume(runtime_id, false, error) || !recovered.Send(runtime_id, "second runtime prompt", error)) {
+			Cerr() << "FAILED: resume/send after restart: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			recovered.GetInfo(runtime_id, info);
+			if(info.status == "ready")
+				break;
+			Sleep(10);
+		}
+		if(info.status != "ready" || restarted_provider.calls_made != 1 ||
+		   !recovered.GetConversation(runtime_id, transcript) || transcript.GetPath().GetCount() < 4) {
+			Cerr() << "FAILED: resumed neutral session state=" << info.status
+			       << ", provider calls=" << restarted_provider.calls_made
+			       << ", transcript messages=" << transcript.GetPath().GetCount() << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		recovered.Shutdown();
+	}
+
+	String stop_root = AppendFileName(GetTempPath(), "sweagent_runtime_stop_test");
+	String stop_workspace = AppendFileName(stop_root, "workspace");
+	String stop_catalog = AppendFileName(stop_root, "sessions.json");
+	DeleteFolderDeep(stop_root);
+	RealizeDirectory(stop_workspace);
+	BlockingCancelableProvider blocking_provider;
+	{
+		AgentSessionRuntime stop_runtime(stop_catalog,
+			[&](const AgentSessionInfo&) { return &blocking_provider; });
+		AgentConfig config;
+		config.workspace_dir = stop_workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/blocking";
+		String id, error;
+		if(!stop_runtime.Create("Stopping Agent", config, id, error) ||
+		   !stop_runtime.Send(id, "cancel provider test", error)) {
+			Cerr() << "FAILED: start runtime provider cancellation fixture: " << error << "\n";
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		int64 stop_deadline = msecs() + 3000;
+		while(!blocking_provider.started.load() && msecs() < stop_deadline)
+			Sleep(5);
+		if(!blocking_provider.started.load()) {
+			Cerr() << "FAILED: blocking provider did not start\n";
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		if(!stop_runtime.Pause(id, error)) {
+			Cerr() << "FAILED: pause active provider: " << error << "\n";
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		AgentSessionInfo info;
+		stop_runtime.GetInfo(id, info);
+		if(info.status != "stopping" || stop_runtime.Resume(id, false, error)) {
+			Cerr() << "FAILED: runtime resumed before cancellation completed\n";
+			blocking_provider.release.store(true);
+			stop_runtime.Shutdown();
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		blocking_provider.release.store(true);
+		stop_deadline = msecs() + 3000;
+		while(msecs() < stop_deadline) {
+			stop_runtime.GetInfo(id, info);
+			if(info.status == "paused")
+				break;
+			Sleep(5);
+		}
+		if(info.status != "paused" || blocking_provider.calls_made != 1) {
+			Cerr() << "FAILED: active provider cancellation did not settle to paused state\n";
+			stop_runtime.Shutdown();
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		if(!stop_runtime.Resume(id, false, error)) {
+			Cerr() << "FAILED: resume after provider settled: " << error << "\n";
+			DeleteFolderDeep(stop_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		stop_runtime.Shutdown();
+	}
+	DeleteFolderDeep(stop_root);
+
+	String rate_root = AppendFileName(GetTempPath(), "sweagent_peer_rate_test");
+	String rate_workspace = AppendFileName(rate_root, "workspace");
+	String rate_catalog = AppendFileName(rate_root, "sessions.json");
+	DeleteFolderDeep(rate_root);
+	RealizeDirectory(rate_workspace);
+	ScriptedMockProvider unused_provider;
+	String sender_id, recipient_id;
+	{
+		AgentSessionRuntime rate_runtime(rate_catalog, [&](const AgentSessionInfo&) { return &unused_provider; });
+		AgentConfig config;
+		config.workspace_dir = rate_workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/mock";
+		String error;
+		if(!rate_runtime.Create("Sender", config, sender_id, error) ||
+		   !rate_runtime.Create("Recipient", config, recipient_id, error) ||
+		   !rate_runtime.Pause(recipient_id, error)) {
+			Cerr() << "FAILED: create local broker sessions: " << error << "\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		ValueMap request, response;
+		request.Add("command", "list");
+		if(!AgentSessionRuntime::RequestBroker(rate_runtime.GetBrokerPath(), request, response, error) ||
+		   ValueArray(response["sessions"]).GetCount() != 2) {
+			Cerr() << "FAILED: local broker list request: " << error << "\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		for(int i = 0; i < 6; i++) {
+			request.Clear();
+			response.Clear();
+			request.Add("command", "send");
+			request.Add("sender", sender_id);
+			request.Add("recipient", recipient_id);
+			request.Add("text", "peer message " + AsString(i + 1));
+			request.Add("request_id", "rate-test-" + AsString(i + 1));
+			if(!AgentSessionRuntime::RequestBroker(rate_runtime.GetBrokerPath(), request, response, error) ||
+			   AsString(response["status"]) != "queued") {
+				Cerr() << "FAILED: permitted peer IPC send: " << error << "\n";
+				DeleteFolderDeep(rate_root);
+				return false;
+			}
+			if(i == 0) {
+				ValueMap duplicate_response;
+				if(!AgentSessionRuntime::RequestBroker(rate_runtime.GetBrokerPath(), request, duplicate_response, error)) {
+					Cerr() << "FAILED: duplicate IPC request retry was not acknowledged: " << error << "\n";
+					DeleteFolderDeep(rate_root);
+					return false;
+				}
+				AgentSessionInfo duplicate_info;
+				rate_runtime.GetInfo(recipient_id, duplicate_info);
+				if(duplicate_info.pending_messages.GetCount() != 1) {
+					Cerr() << "FAILED: duplicate peer IPC request created a second queued message\n";
+					DeleteFolderDeep(rate_root);
+					return false;
+				}
+			}
+		}
+		request.Clear();
+		response.Clear();
+		request.Add("command", "send");
+		request.Add("sender", sender_id);
+		request.Add("recipient", recipient_id);
+		request.Add("text", "rate limited peer message");
+		if(!AgentSessionRuntime::RequestBroker(rate_runtime.GetBrokerPath(), request, response, error) ||
+		   AsString(response["status"]) != "waiting_for_approval") {
+			Cerr() << "FAILED: over-limit peer message was not saved for approval: " << error << "\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		AgentSessionInfo info;
+		rate_runtime.GetInfo(recipient_id, info);
+		if(info.pending_messages.GetCount() != 7 || !info.pending_messages.Top().rate_limited) {
+			Cerr() << "FAILED: rate-limited message is missing from durable pending queue\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		String pending_id = info.pending_messages.Top().id;
+		if(rate_runtime.ApprovePending(recipient_id, pending_id, false, error) ||
+		   !rate_runtime.ApprovePending(recipient_id, pending_id, true, error)) {
+			Cerr() << "FAILED: rate-limited message approval and one-shot override\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		rate_runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime rate_recovered(rate_catalog, [&](const AgentSessionInfo&) { return &unused_provider; });
+		bool waits = false;
+		String error;
+		if(!rate_recovered.SendFrom(sender_id, recipient_id, "after restart", waits, error,
+		                           "retry-after-restart") || !waits) {
+			Cerr() << "FAILED: peer-pair rate history was not persisted across restart: " << error << "\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		if(!rate_recovered.SendFrom(sender_id, recipient_id, "after restart", waits, error,
+		                           "retry-after-restart")) {
+			Cerr() << "FAILED: persisted request receipt did not acknowledge a retried send: " << error << "\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		AgentSessionInfo recovered_info;
+		if(!rate_recovered.GetInfo(recipient_id, recovered_info) || !recovered_info.needs_review ||
+		   recovered_info.pending_messages.GetCount() != 8 ||
+		   rate_recovered.Resume(recipient_id, false, error)) {
+			Cerr() << "FAILED: recovered pending messages did not require explicit review\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		for(int i = 0; i < 12; i++)
+			if(!rate_recovered.Send(recipient_id, "recovered user message " + AsString(i), error)) {
+				Cerr() << "FAILED: durable pending queue rejected a message before its 20-item cap\n";
+				DeleteFolderDeep(rate_root);
+				return false;
+			}
+		if(rate_recovered.Send(recipient_id, "overflow message", error) ||
+		   error.Find("queue is full") < 0) {
+			Cerr() << "FAILED: pending-message queue did not enforce its capacity\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		rate_recovered.Shutdown();
+	}
+	for(int window = 0; window < 4; window++) {
+		AgentMessageRateLimiter limiter;
+		AgentMessageRateLimits limits;
+		limits.per_minute = window == 0 ? 2 : 100;
+		limits.per_five_minutes = window == 1 ? 2 : 100;
+		limits.per_hour = window == 2 ? 2 : 100;
+		limits.per_six_hours = window == 3 ? 2 : 300;
+		limiter.SetLimits(limits);
+		int64 now = 100000;
+		limiter.Record("agent-a", "agent-b", now);
+		limiter.Record("agent-a", "agent-b", now);
+		if(!limiter.IsLimited("agent-b", "agent-a", now)) {
+			Cerr() << "FAILED: bidirectional peer rate limit window " << window << " was not enforced\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+		int64 advance = window == 0 ? 61 : window == 1 ? 301 : window == 2 ? 3601 : 21601;
+		if(limiter.IsLimited("agent-a", "agent-b", now + advance)) {
+			Cerr() << "FAILED: peer rate window " << window << " did not expire at its boundary\n";
+			DeleteFolderDeep(rate_root);
+			return false;
+		}
+	}
+	String legacy_root = AppendFileName(GetTempPath(), "sweagent_cli_import_test");
+	String legacy_workspace = AppendFileName(legacy_root, "workspace");
+	String legacy_catalog = AppendFileName(legacy_root, "sessions.json");
+	DeleteFolderDeep(legacy_root);
+	RealizeDirectory(legacy_workspace);
+	ScriptedMockProvider legacy_provider;
+	legacy_provider.script.Add(MakeContentResponse("previous CLI response"));
+	Agent legacy_agent;
+	legacy_agent.SetProvider(&legacy_provider);
+	legacy_agent.config.workspace_dir = legacy_workspace;
+	legacy_agent.config.session_id = "legacy-cli-session";
+	legacy_agent.config.model_name = "test/mock";
+	legacy_agent.config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	if(!legacy_agent.ExecuteTask("existing SweAgentCli prompt") ||
+	   !SessionStore::Exists(legacy_workspace, "legacy-cli-session")) {
+		Cerr() << "FAILED: setup existing SweAgentCli conversation fixture\n";
+		DeleteFolderDeep(legacy_root);
+		DeleteFolderDeep(rate_root);
+		DeleteFolderDeep(root);
+		return false;
+	}
+	ScriptedMockProvider import_provider;
+	String imported_id;
+	{
+		AgentSessionRuntime importer(legacy_catalog,
+			[&](const AgentSessionInfo&) { return &import_provider; });
+		AgentConfig config;
+		config.workspace_dir = legacy_workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/mock";
+		String error;
+		if(!importer.Import("Imported CLI Agent", "legacy-cli-session", config, imported_id, error)) {
+			Cerr() << "FAILED: import existing SweAgentCli session: " << error << "\n";
+			DeleteFolderDeep(legacy_root);
+			DeleteFolderDeep(rate_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		Conversation imported;
+		bool loaded = importer.GetConversation(imported_id, imported);
+		Vector<int> imported_path = imported.GetPath();
+		if(!loaded || imported_path.GetCount() != 2 ||
+		   imported.Get(imported_path[0]).content != "existing SweAgentCli prompt" ||
+		   imported.Get(imported_path[1]).content != "previous CLI response") {
+			Cerr() << "FAILED: imported CLI transcript was not preserved\n";
+			DeleteFolderDeep(legacy_root);
+			DeleteFolderDeep(rate_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		importer.Shutdown();
+	}
+	String cli_root = AppendFileName(GetTempPath(), "sweagent_peer_cli_test");
+	String cli_workspace_a = AppendFileName(cli_root, "a");
+	String cli_workspace_b = AppendFileName(cli_root, "b");
+	String cli_catalog = AppendFileName(cli_root, "sessions.json");
+	DeleteFolderDeep(cli_root);
+	RealizeDirectory(cli_workspace_a);
+	RealizeDirectory(cli_workspace_b);
+	ScriptedMockProvider cli_provider_a, cli_provider_b;
+	ValueMap cli_args;
+	cli_args.Add("command", "SweAgentSend send pending Agent B message");
+	ChatMessage cli_call;
+	cli_call.role = MessageRole::ASSISTANT;
+	ToolCall& cli_tool = cli_call.tool_calls.Add();
+	cli_tool.id = "peer-cli-send";
+	cli_tool.name = "shell";
+	cli_tool.arguments = AsJSON(Value(cli_args));
+	cli_provider_a.script.Add(cli_call);
+	cli_provider_a.script.Add(MakeContentResponse("Peer message sent."));
+	cli_provider_b.script.Add(MakeContentResponse("Peer message received."));
+	String cli_id_a, cli_id_b;
+	{
+		AgentSessionRuntime cli_runtime(cli_catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Agent A" ? static_cast<LlmProvider*>(&cli_provider_a)
+			                              : static_cast<LlmProvider*>(&cli_provider_b);
+		});
+		AgentConfig a_config;
+		a_config.workspace_dir = cli_workspace_a;
+		a_config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		a_config.model_name = "test/mock";
+		AgentConfig b_config = a_config;
+		b_config.workspace_dir = cli_workspace_b;
+		String error;
+		if(!cli_runtime.Create("Agent A", a_config, cli_id_a, error) ||
+		   !cli_runtime.Create("Agent B", b_config, cli_id_b, error)) {
+			Cerr() << "FAILED: create local CLI integration sessions: " << error << "\n";
+			DeleteFolderDeep(cli_root);
+			DeleteFolderDeep(legacy_root);
+			DeleteFolderDeep(rate_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		cli_args.Clear();
+		cli_args.Add("command", "SweAgentSend send " + cli_id_b + " message-from-agent-a");
+		cli_tool.arguments = AsJSON(Value(cli_args));
+		cli_provider_a.script.Clear();
+		cli_provider_a.script.Add(cli_call);
+		cli_provider_a.script.Add(MakeContentResponse("Peer message sent."));
+		if(!cli_runtime.Send(cli_id_a, "Send one message to Agent B using the peer CLI.", error)) {
+			Cerr() << "FAILED: queue local CLI integration prompt: " << error << "\n";
+			DeleteFolderDeep(cli_root);
+			DeleteFolderDeep(legacy_root);
+			DeleteFolderDeep(rate_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		deadline = msecs() + 5000;
+		bool cli_delivered = false;
+		Conversation cli_transcript;
+		while(msecs() < deadline) {
+			cli_runtime.GetConversation(cli_id_b, cli_transcript);
+			for(int message_id : cli_transcript.GetPath()) {
+				const ConversationMessage& message = cli_transcript.Get(message_id);
+				cli_delivered |= message.role == "user" && message.content.Find("message-from-agent-a") >= 0;
+			}
+			AgentSessionInfo b_info;
+			cli_runtime.GetInfo(cli_id_b, b_info);
+			if(cli_delivered && b_info.status == "ready")
+				break;
+			Sleep(10);
+		}
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			AgentSessionInfo a_info, b_info;
+			cli_runtime.GetInfo(cli_id_a, a_info);
+			cli_runtime.GetInfo(cli_id_b, b_info);
+			if(cli_delivered && cli_provider_a.calls_made >= 2 &&
+			   a_info.status == "ready" && b_info.status == "ready")
+				break;
+			Sleep(10);
+		}
+		Conversation cli_a_transcript;
+		cli_runtime.GetConversation(cli_id_a, cli_a_transcript);
+		bool cli_ack = false;
+		for(int message_id : cli_a_transcript.GetPath()) {
+			const ConversationMessage& message = cli_a_transcript.Get(message_id);
+			cli_ack |= message.role == "tool" && message.content.Find("Message queued") >= 0;
+		}
+		if(!cli_delivered || !cli_ack || cli_provider_b.calls_made != 1) {
+			Cerr() << "FAILED: runtime shell could not deliver through SweAgentSend (ack=" << cli_ack
+			       << ", delivered=" << cli_delivered << ")\n";
+			for(int message_id : cli_a_transcript.GetPath()) {
+				const ConversationMessage& message = cli_a_transcript.Get(message_id);
+				Cerr() << "  CLI test A " << message.role << ": " << message.content.Left(300) << "\n";
+			}
+			DeleteFolderDeep(cli_root);
+			DeleteFolderDeep(legacy_root);
+			DeleteFolderDeep(rate_root);
+			DeleteFolderDeep(root);
+			return false;
+		}
+		cli_runtime.Shutdown();
+	}
+	DeleteFolderDeep(cli_root);
+	DeleteFolderDeep(legacy_root);
+	DeleteFolderDeep(rate_root);
+
+	DeleteFolderDeep(root);
+	Cout() << "Task 42 PASSED (safe steering, cancellation, durable sessions, IPC and peer rate limits)\n";
+	return true;
+}
+
+static bool RunTest43OpenRouter()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 43: Live OpenRouter Two-Agent Smoke Test  ===\n";
+	Cout() << "========================================================\n";
+	OpenAiCompatibleProvider defaults;
+	String key_path = GetHomeDirFile("openrouter-apikey.txt");
+	OpenAiCompatibleProvider key_check;
+	key_check.api_key_path = key_path;
+	if(!key_check.LoadApiKey()) {
+		Cerr() << "FAILED: configured OpenRouter key file is unavailable\n";
+		return false;
+	}
+	Vector<String> models = defaults.GetAllowedModels();
+	String model = GetEnv("OPENROUTER_MODEL");
+	if(model.IsEmpty()) {
+		for(const String& candidate : models)
+			if(candidate == "google/gemma-4-31b-it:free") {
+				model = candidate;
+				break;
+			}
+	}
+	if(model.IsEmpty()) {
+		Cerr() << "FAILED: select an available text/tool-call model through OPENROUTER_MODEL or openrouter-models.txt\n";
+		return false;
+	}
+
+	String root = AppendFileName(GetTempPath(), "sweagent_openrouter_smoke");
+	String workspace_a = AppendFileName(root, "agent-a");
+	String workspace_b = AppendFileName(root, "agent-b");
+	String catalog = AppendFileName(root, "sessions.json");
+	DeleteFolderDeep(root);
+	RealizeDirectory(workspace_a);
+	RealizeDirectory(workspace_b);
+	String api_key_reference = "${file:" + key_path + "}";
+	std::unique_ptr<OpenAiCompatibleProvider> provider_a = std::make_unique<OpenAiCompatibleProvider>();
+	std::unique_ptr<OpenAiCompatibleProvider> provider_b = std::make_unique<OpenAiCompatibleProvider>();
+	for(OpenAiCompatibleProvider* provider : { provider_a.get(), provider_b.get() }) {
+		provider->endpoint = defaults.endpoint;
+		provider->api_key = api_key_reference;
+		provider->api_key_path = key_path;
+		provider->models_path = defaults.models_path;
+		provider->allowed_models.Add(model);
+		provider->allow_text_action_fallback = false;
+		provider->timeout_secs = 45;
+	}
+	String id_a, id_b;
+	bool success = false;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Agent A" ? static_cast<LlmProvider*>(provider_a.get())
+			                              : static_cast<LlmProvider*>(provider_b.get());
+		});
+		AgentConfig config_a;
+		config_a.workspace_dir = workspace_a;
+		config_a.provider_endpoint = defaults.endpoint;
+		config_a.api_key = api_key_reference;
+		config_a.model_name = model;
+		config_a.max_steps = 5;
+		config_a.timeout_secs = 45;
+		config_a.tool_timeout_secs = 25;
+		AgentConfig config_b = config_a;
+		config_b.workspace_dir = workspace_b;
+		String error;
+		if(!runtime.Create("Agent A", config_a, id_a, error) ||
+		   !runtime.Create("Agent B", config_b, id_b, error)) {
+			Cerr() << "FAILED: initialize live smoke sessions: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		String first_prompt = "Sender agent ID: " + id_a + ". Target recipient agent ID: " + id_b +
+			". Use the shell tool exactly once to execute this command, keeping the TARGET ID as the recipient: "
+			"SweAgentSend send " + id_b + " \"Please reply once to sender " + id_a +
+			" with the exact text pong-from-B.\" Do not use the sender ID as the recipient. Do not use any other tool.";
+		if(!runtime.Send(id_a, first_prompt, error)) {
+			Cerr() << "FAILED: queue first live prompt: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		auto HasPeer = [&](const String& id, const String& peer_id) {
+			Conversation conversation;
+			if(!runtime.GetConversation(id, conversation))
+				return false;
+			for(int message_id : conversation.GetPath()) {
+				const ConversationMessage& message = conversation.Get(message_id);
+				if(message.role == "user" && message.content.Find("Message from peer agent") >= 0 &&
+				   message.content.Find("(" + peer_id + ")") >= 0)
+					return true;
+			}
+			return false;
+		};
+		int64 deadline = msecs() + 90000;
+		while(msecs() < deadline && !HasPeer(id_b, id_a)) {
+			AgentSessionInfo info;
+			runtime.GetInfo(id_a, info);
+			if(info.status == "error")
+				break;
+			Sleep(20);
+		}
+		bool delivered_to_b = HasPeer(id_b, id_a);
+		auto WaitForReply = [&] {
+			int64 end = msecs() + 90000;
+			while(delivered_to_b && msecs() < end && !HasPeer(id_a, id_b)) {
+				AgentSessionInfo info;
+				runtime.GetInfo(id_b, info);
+				if(info.status == "error" || info.status == "ready")
+					break;
+				Sleep(20);
+			}
+			return HasPeer(id_a, id_b);
+		};
+		bool delivered_back = WaitForReply();
+		if(delivered_to_b && !delivered_back) {
+			String follow_up = "This is a user instruction: use the shell tool once to run exactly `SweAgentSend send " +
+				id_a + " pong-from-B`. Do not search for the command or use file tools.";
+			if(runtime.Send(id_b, follow_up, error))
+				delivered_back = WaitForReply();
+		}
+		if(delivered_to_b && delivered_back) {
+			Conversation a, b;
+			runtime.GetConversation(id_a, a);
+			runtime.GetConversation(id_b, b);
+			bool a_used_cli = false, b_used_cli = false;
+			for(int message_id : a.GetPath())
+				for(const ToolCall& call : a.Get(message_id).tool_calls)
+					a_used_cli |= call.name == "shell" && call.arguments.Find("SweAgentSend send " + id_b) >= 0;
+			for(int message_id : b.GetPath())
+				for(const ToolCall& call : b.Get(message_id).tool_calls)
+					b_used_cli |= call.name == "shell" && call.arguments.Find("SweAgentSend send " + id_a) >= 0;
+			success = a_used_cli && b_used_cli;
+		}
+		if(success)
+			Cout() << "Task 43 PASSED (model " << model << ", both agents exchanged broker messages)\n";
+		else {
+			Cerr() << "FAILED: two-agent CLI exchange did not complete (model " << model
+			       << ", A-to-B=" << delivered_to_b << ", B-to-A=" << delivered_back << ")\n";
+			Cerr() << "  session ids: A=" << id_a << " B=" << id_b << "\n";
+			AgentSessionInfo a_info, b_info;
+			runtime.GetInfo(id_a, a_info);
+			runtime.GetInfo(id_b, b_info);
+			Cerr() << "  Agent A status=" << a_info.status << " error=" << a_info.last_error << "\n"
+			       << "  Agent B status=" << b_info.status << " error=" << b_info.last_error << "\n";
+				auto DumpTail = [&](const String& name, const String& id) {
+				Conversation conversation;
+				runtime.GetConversation(id, conversation);
+				Vector<int> path = conversation.GetPath();
+				for(int i = max(0, path.GetCount() - 4); i < path.GetCount(); i++) {
+					const ConversationMessage& message = conversation.Get(path[i]);
+					Cerr() << "  " << name << " " << message.role << ": "
+					       << TrimBoth(message.content).Left(240) << "\n";
+					if(message.role == "tool")
+						Cerr() << "    tool result " << message.content.Left(260) << "\n";
+					for(const ToolCall& call : message.tool_calls)
+						Cerr() << "    tool " << call.name << " " << call.arguments.Left(180) << "\n";
+				}
+			};
+			DumpTail("A", id_a);
+			DumpTail("B", id_b);
+		}
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
@@ -3285,6 +4069,24 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 42) {
+			bool success = RunTest42();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 43) {
+			bool approved = false;
+			for(int i = 2; i < cmd.GetCount(); i++)
+				approved |= cmd[i] == "--openrouter";
+			if(!approved) {
+				Cerr() << "Task 43 requires explicit --openrouter approval; no network request made.\n";
+				SetExitCode(2);
+				return;
+			}
+			bool success = RunTest43OpenRouter();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 	}
 
 	if(cmd.GetCount() >= 1 && (cmd[0] == "all-tests" || cmd[0] == "--test")) {
@@ -3315,6 +4117,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest38()) all_ok = false;
 		if(!RunTest39()) all_ok = false;
 		if(!RunTest41()) all_ok = false;
+		if(!RunTest42()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

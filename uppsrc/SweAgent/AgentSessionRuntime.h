@@ -1,0 +1,247 @@
+#ifndef _SweAgent_AgentSessionRuntime_h_
+#define _SweAgent_AgentSessionRuntime_h_
+
+struct AgentPendingMessage : Moveable<AgentPendingMessage> {
+	String id;
+	String sender;
+	String text;
+	int64 created = 0;
+	bool rate_limited = false;
+	bool needs_review = false;
+
+	AgentPendingMessage() = default;
+	AgentPendingMessage(const AgentPendingMessage& o)
+		: id(o.id), sender(o.sender), text(o.text), created(o.created),
+	  rate_limited(o.rate_limited), needs_review(o.needs_review) {}
+	AgentPendingMessage(AgentPendingMessage&&) = default;
+	AgentPendingMessage& operator=(const AgentPendingMessage& o) {
+		id = o.id;
+		sender = o.sender;
+		text = o.text;
+		created = o.created;
+		rate_limited = o.rate_limited;
+		needs_review = o.needs_review;
+		return *this;
+	}
+	AgentPendingMessage& operator=(AgentPendingMessage&&) = default;
+
+	void Jsonize(JsonIO& json) {
+		json("id", id)
+		    ("sender", sender)
+		    ("text", text)
+		    ("created", created)
+		    ("rate_limited", rate_limited)
+		    ("needs_review", needs_review);
+	}
+};
+
+struct AgentMessageRateEvent : Moveable<AgentMessageRateEvent> {
+	String sender;
+	String recipient;
+	int64 timestamp = 0;
+	AgentMessageRateEvent() = default;
+	AgentMessageRateEvent(const AgentMessageRateEvent& o)
+		: sender(o.sender), recipient(o.recipient), timestamp(o.timestamp) {}
+	AgentMessageRateEvent(AgentMessageRateEvent&&) = default;
+	AgentMessageRateEvent& operator=(const AgentMessageRateEvent& o) {
+		sender = o.sender;
+		recipient = o.recipient;
+		timestamp = o.timestamp;
+		return *this;
+	}
+	AgentMessageRateEvent& operator=(AgentMessageRateEvent&&) = default;
+	void Jsonize(JsonIO& json) { json("sender", sender)("recipient", recipient)("timestamp", timestamp); }
+};
+
+struct AgentMessageReceipt : Moveable<AgentMessageReceipt> {
+	String request_id;
+	String sender;
+	String recipient;
+	String message_id;
+	int64 timestamp = 0;
+	bool waits_for_approval = false;
+
+	AgentMessageReceipt() = default;
+	AgentMessageReceipt(const AgentMessageReceipt& o)
+		: request_id(o.request_id), sender(o.sender), recipient(o.recipient), message_id(o.message_id),
+		  timestamp(o.timestamp), waits_for_approval(o.waits_for_approval) {}
+	AgentMessageReceipt(AgentMessageReceipt&&) = default;
+	AgentMessageReceipt& operator=(const AgentMessageReceipt& o) {
+		request_id = o.request_id;
+		sender = o.sender;
+		recipient = o.recipient;
+		message_id = o.message_id;
+		timestamp = o.timestamp;
+		waits_for_approval = o.waits_for_approval;
+		return *this;
+	}
+	AgentMessageReceipt& operator=(AgentMessageReceipt&&) = default;
+	void Jsonize(JsonIO& json) {
+		json("request_id", request_id)("sender", sender)("recipient", recipient)
+		    ("message_id", message_id)("timestamp", timestamp)("waits_for_approval", waits_for_approval);
+	}
+};
+
+struct AgentSessionInfo : Moveable<AgentSessionInfo> {
+	String id;
+	String name;
+	String workspace_dir;
+	String provider_endpoint;
+	String api_key_reference;
+	String model_name;
+	String status = "paused";
+	String usage_report;
+	String last_error;
+	Vector<AgentPendingMessage> pending_messages;
+	int max_steps = 20;
+	int shell_timeout_secs = 45;
+	int64 created = 0;
+	int64 updated = 0;
+	bool needs_review = false;
+
+	AgentSessionInfo() = default;
+	AgentSessionInfo(const AgentSessionInfo& o)
+		: id(o.id), name(o.name), workspace_dir(o.workspace_dir), provider_endpoint(o.provider_endpoint),
+	  api_key_reference(o.api_key_reference), model_name(o.model_name), status(o.status), usage_report(o.usage_report),
+	  last_error(o.last_error),
+	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
+	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
+	  needs_review(o.needs_review) {}
+	AgentSessionInfo(AgentSessionInfo&&) = default;
+	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
+		id = o.id;
+		name = o.name;
+		workspace_dir = o.workspace_dir;
+		provider_endpoint = o.provider_endpoint;
+		api_key_reference = o.api_key_reference;
+		model_name = o.model_name;
+		status = o.status;
+		usage_report = o.usage_report;
+		last_error = o.last_error;
+		pending_messages = clone(o.pending_messages);
+		max_steps = o.max_steps;
+		shell_timeout_secs = o.shell_timeout_secs;
+		created = o.created;
+		updated = o.updated;
+		needs_review = o.needs_review;
+		return *this;
+	}
+	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
+
+	void Jsonize(JsonIO& json) {
+		json("id", id)
+		    ("name", name)
+		    ("workspace_dir", workspace_dir)
+		    ("provider_endpoint", provider_endpoint)
+		    ("api_key_reference", api_key_reference)
+		    ("model_name", model_name)
+		    ("status", status)
+		    ("usage_report", usage_report)
+		    ("last_error", last_error)
+		    ("pending_messages", pending_messages)
+		    ("max_steps", max_steps)
+		    ("shell_timeout_secs", shell_timeout_secs)
+		    ("created", created)
+		    ("updated", updated)
+		    ("needs_review", needs_review);
+	}
+};
+
+struct AgentMessageRateLimits {
+	int per_minute = 6;
+	int per_five_minutes = 20;
+	int per_hour = 100;
+	int per_six_hours = 300;
+};
+
+struct AgentSessionCatalog : Moveable<AgentSessionCatalog> {
+	Vector<AgentSessionInfo> sessions;
+	Vector<AgentMessageRateEvent> message_events;
+	Vector<AgentMessageReceipt> receipts;
+	AgentMessageRateLimits rate_limits;
+	void Jsonize(JsonIO& json) {
+		json("sessions", sessions)("message_events", message_events)("receipts", receipts)
+		    ("rate_limits", rate_limits.per_minute)("rate_limits_5m", rate_limits.per_five_minutes)
+		    ("rate_limits_1h", rate_limits.per_hour)("rate_limits_6h", rate_limits.per_six_hours);
+	}
+};
+
+class AgentMessageRateLimiter {
+public:
+	void SetLimits(const AgentMessageRateLimits& limits) { limits_ = limits; }
+	const AgentMessageRateLimits& GetLimits() const { return limits_; }
+	void SetEvents(const Vector<AgentMessageRateEvent>& events) { events_ = clone(events); }
+	const Vector<AgentMessageRateEvent>& GetEvents() const { return events_; }
+	bool IsLimited(const String& sender, const String& recipient, int64 now);
+	void Record(const String& sender, const String& recipient, int64 now);
+
+private:
+	Vector<AgentMessageRateEvent> events_;
+	AgentMessageRateLimits limits_;
+	void Prune(int64 now);
+};
+
+class AgentSessionRuntime : NoCopy {
+public:
+	explicit AgentSessionRuntime(
+		const String& catalog_path = String(),
+		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {});
+	~AgentSessionRuntime();
+
+	// Events run on the calling thread, including agent worker threads.
+	Event<const String&> WhenChanged;
+	// Optional provider injection for deterministic tests; the caller owns the returned provider.
+	Function<LlmProvider*(const AgentSessionInfo&)> WhenProvider;
+
+	bool Load();
+	bool Create(const String& name, const AgentConfig& config, String& id, String& error);
+	bool Import(const String& name, const String& session_id, const AgentConfig& config,
+	            String& id, String& error);
+	bool Send(const String& id, const String& text, String& error);
+	bool SendFrom(const String& sender_id, const String& recipient_id, const String& text,
+	              bool& waits_for_approval, String& error, const String& request_id = String());
+	bool ApprovePending(const String& recipient_id, const String& message_id, bool override_limit,
+	                    String& error);
+	bool Pause(const String& id, String& error);
+	bool Resume(const String& id, bool approve_pending, String& error);
+	bool SetModel(const String& id, const String& model, String& error);
+	bool GetInfo(const String& id, AgentSessionInfo& info) const;
+	bool GetConversation(const String& id, Conversation& conversation) const;
+	Vector<AgentSessionInfo> List() const;
+	String GetBrokerPath() const { return broker_path_; }
+	bool IsBrokerReady() const { return broker_ready_; }
+	AgentMessageRateLimits GetRateLimits() const;
+	static bool RequestBroker(const String& socket_path, const ValueMap& request,
+	                          ValueMap& response, String& error);
+	void SetRateLimits(const AgentMessageRateLimits& limits);
+	void Shutdown();
+
+private:
+	struct RuntimeSession;
+	String catalog_path_;
+	String broker_path_;
+	mutable std::mutex mutex_;
+	std::vector<std::unique_ptr<RuntimeSession>> sessions_;
+	AgentMessageRateLimiter rate_limiter_;
+	Vector<AgentMessageReceipt> receipts_;
+	bool shutting_down_ = false;
+	bool broker_ready_ = false;
+	std::atomic<bool> broker_stop_ = false;
+	std::atomic<int> broker_fd_ = -1;
+	std::thread broker_thread_;
+
+	RuntimeSession* FindLocked(const String& id) const;
+	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
+	void RunSession(RuntimeSession* session);
+	bool SaveCatalogLocked();
+	void Notify(const String& id);
+	void StartBroker();
+	void StopBroker();
+	void RunBroker();
+	void HandleBrokerClient(int fd);
+	void PruneReceiptsLocked(int64 now);
+	bool QueueMessageLocked(RuntimeSession& recipient, const String& sender, const String& text,
+	                        bool rate_limited, String& error, String* message_id = nullptr);
+};
+
+#endif

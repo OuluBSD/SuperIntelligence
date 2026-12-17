@@ -5,6 +5,7 @@ enum ChatLayout {
 	CHAT_BUBBLES,                      // user right, others left, rounded boxes
 	CHAT_LOG,                          // one compact row per message; click the arrow to expand
 	CHAT_TRACE,                        // agent steps: reasoning, tool calls and results as collapsible blocks
+	CHAT_TERMINAL,                     // monospace terminal-style transcript
 	CHAT_LAYOUT_COUNT
 };
 
@@ -35,7 +36,8 @@ String QtfColor(Color c);              // "(r.g.b)"
 // reasoning and tool calls (a tool result is cut to a few lines), collapsed to a link "toggle:<id>" unless
 // expanded. With summary, only its first line (the Log layout's collapsed row).
 String ChatMessageQtf(const ConversationMessage& m, const String& text, bool pending, const ChatStyle& s,
-                      bool trace = false, bool expanded = false, bool summary = false);
+                      bool trace = false, bool expanded = false, bool summary = false,
+                      bool terminal = false);
 // "You", "Assistant (model)", branch k/n, visual k/n.
 String ChatMessageHeader(const Conversation& c, int id);
 // Asks for multi-line text; false = cancelled.

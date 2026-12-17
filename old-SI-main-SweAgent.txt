@@ -1,0 +1,10 @@
+Resolved Packages (5 total, compile order):
+  [1] Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/Core.upp
+  [2] Core/SSL -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/SSL/SSL.upp
+  [3] SuperIntelligence/Provider -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Provider/Provider.upp
+      uses: Core, Core/SSL
+  [4] SuperIntelligence/Conversation -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Conversation/Conversation.upp
+      uses: Core, SuperIntelligence/Provider
+  [5] SweAgent -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SweAgent/SweAgent.upp
+      uses: Core, Core/SSL, SuperIntelligence/Provider, SuperIntelligence/Conversation
+old_rc=0

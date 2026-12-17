@@ -1,0 +1,6 @@
+Resolved Packages (3 total, compile order):
+  [1] Core -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/Core.upp
+  [2] Core/SSL -> /musiikki/active/sblo/Dev/BazaarCore/staged/uppsrc/Core/SSL/SSL.upp
+  [3] SuperIntelligence/Provider -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Provider/Provider.upp
+      uses: Core, Core/SSL
+old_rc=0

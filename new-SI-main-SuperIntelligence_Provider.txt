@@ -1,0 +1,12 @@
+Notice: Circular package dependencies detected:
+  * Circular dependency detected: SuperIntelligence/Provider -> Core -> Core/Ext -> Core
+
+Resolved Packages (4 total, compile order):
+  [1] Core/Ext -> /home/sblo/OuluBSD/BazaarCore/uppsrc/Core/Ext/Ext.upp
+      uses: Core
+  [2] Core -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/Core.upp
+      uses: Core/Ext
+  [3] Core/SSL -> /home/sblo/OuluBSD/BazaarCore/staged/uppsrc/Core/SSL/SSL.upp
+  [4] SuperIntelligence/Provider -> /home/sblo/OuluBSD/SuperIntelligence/uppsrc/SuperIntelligence/Provider/Provider.upp
+      uses: Core, Core/SSL
+new_rc=0

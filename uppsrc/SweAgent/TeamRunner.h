@@ -17,6 +17,7 @@ struct AgentTeamConfig {
 	int planner_max_steps = 3;
 	int worker_max_steps = 10;
 	int max_run_seconds = 600;
+	int tool_timeout_seconds = 45;
 };
 
 struct AgentTeamResult {
