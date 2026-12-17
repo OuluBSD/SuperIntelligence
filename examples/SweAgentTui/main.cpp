@@ -1,0 +1,1573 @@
+#include <CtrlLib/CtrlLib.h>
+#include <SweAgent/SweAgent.h>
+#include <CtrlCore/TuiFontSys.h>
+#include <CtrlCore/TuiDraw.h>
+#include <TerminalCore/Cell.h>
+#include "Markdown.h"
+
+using namespace Upp;
+
+class ScriptedProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	int next = 0;
+	bool fail = false;
+	bool wait_for_cancel = false;
+	bool stream = false;
+	std::atomic<bool> started{false};
+	std::atomic<int> observed_tool_count{-1};
+	std::atomic<bool>* cancel = nullptr;
+	GenerationUsage usage;
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools, const String&,
+	                    ChatMessage& response) override
+	{
+		started.store(true);
+		observed_tool_count.store(tools.GetCount());
+		if(wait_for_cancel) {
+			int64 deadline = msecs() + 5000;
+			while((!cancel || !cancel->load()) && msecs() < deadline)
+				Sleep(2);
+			return false;
+		}
+		if(fail || next >= script.GetCount())
+			return false;
+		response = script[next++];
+		usage.prompt_tokens = 7;
+		usage.completion_tokens = 3;
+		usage.total_tokens = 10;
+		return true;
+	}
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override
+	{
+		return false;
+	}
+	bool ChatCompletionStream(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                          const String& model, ChatMessage& response,
+	                          Function<void(const String&)> on_delta) override
+	{
+		if(!stream) return ChatCompletion(messages, tools, model, response);
+		started.store(true);
+		observed_tool_count.store(tools.GetCount());
+		if(fail || next >= script.GetCount()) return false;
+		response = script[next++];
+		int split = response.content.GetCount() / 2;
+		if(split > 0) on_delta(response.content.Left(split));
+		on_delta(response.content.Mid(split));
+		usage.prompt_tokens = 7; usage.completion_tokens = 3; usage.total_tokens = 10;
+		return true;
+	}
+
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
+	GenerationUsage GetLastUsage() const override { return usage; }
+};
+
+class FakeEchoTool : public Tool {
+	std::atomic<int>* calls_;
+
+public:
+	explicit FakeEchoTool(std::atomic<int>* calls) : calls_(calls) {}
+
+	String GetName() const override { return "fake_echo"; }
+	String GetDescription() const override { return "Return a deterministic test observation."; }
+	ValueMap GetParametersSchema() const override { return ValueMap(); }
+	Value Execute(const ValueMap&, const String&) const override
+	{
+		if(calls_)
+			calls_->fetch_add(1);
+		return "fake tool observation";
+	}
+};
+
+static ChatMessage MakeToolCall(const String& id)
+{
+	ChatMessage message;
+	message.role = MessageRole::ASSISTANT;
+	message.content = "Calling the deterministic test tool.";
+	message.reasoning = "Use the fake tool for the vertical-slice test.";
+	ToolCall call;
+	call.id = id;
+	call.name = "fake_echo";
+	call.arguments = "{}";
+	message.tool_calls.Add(call);
+	return message;
+}
+
+static ChatMessage MakeAssistantText(const String& text)
+{
+	ChatMessage message;
+	message.role = MessageRole::ASSISTANT;
+	message.content = text;
+	return message;
+}
+
+static String FakeTaskPrompt()
+{
+	return "Run the fake tool\nand return its result.";
+}
+
+static String NewTestWorkspace()
+{
+	return AppendFileName(GetTempPath(), "sweagent_tui_" + SessionStore::GenerateId());
+}
+
+static bool Check(bool condition, const String& message)
+{
+	if(!condition)
+		Cerr() << "FAIL: " << message << "\n";
+	return condition;
+}
+
+static bool HasSuccessfulToolTranscript(const Conversation& conversation, const String& final_text)
+{
+	String call_id;
+	bool has_user = false;
+	bool has_action = false;
+	bool has_observation = false;
+	bool has_final = false;
+	for(int id : conversation.GetPath()) {
+		const ConversationMessage& message = conversation.Get(id);
+		if(message.role == "user" && message.content == FakeTaskPrompt())
+			has_user = true;
+		if(message.role == "assistant" && !message.reasoning.IsEmpty() && message.tool_calls.GetCount()) {
+			has_action = true;
+			call_id = message.tool_calls[0].id;
+		}
+		if(message.role == "tool" && message.tool_call_id == call_id &&
+		   message.content == "fake tool observation")
+			has_observation = true;
+		if(message.role == "assistant" && message.content == final_text && message.tool_calls.IsEmpty())
+			has_final = true;
+	}
+	return has_user && has_action && has_observation && has_final;
+}
+
+static bool HasConversationText(const Conversation& conversation, const String& text)
+{
+	for(int id : conversation.GetPath())
+		if(conversation.Get(id).content.Find(text) >= 0)
+			return true;
+	return false;
+}
+
+static bool RunFakeAgentTests()
+{
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	bool ok = true;
+	{
+		ScriptedProvider provider;
+		provider.script.Add(MakeToolCall("tui-call-1"));
+		provider.script.Add(MakeAssistantText("Fake run completed."));
+		std::atomic<int> tool_calls{0};
+		Agent agent(4);
+		agent.SetProvider(&provider);
+		agent.config.workspace_dir = workspace;
+		String session_id = SessionStore::GenerateId();
+		agent.config.session_id = session_id;
+		agent.config.model_name = "fake/model";
+		agent.AddTool(new FakeEchoTool(&tool_calls));
+		int actions = 0;
+		int observations = 0;
+		int finished = 0;
+		int errors = 0;
+		agent.WhenAction = [&](const String&, const ValueMap&) { actions++; };
+		agent.WhenObservation = [&](const String&, const String&) { observations++; };
+		agent.WhenFinished = [&](const String&) { finished++; };
+		agent.WhenError = [&](const String&) { errors++; };
+
+		bool task_ok = agent.ExecuteTask(FakeTaskPrompt());
+		ok &= Check(task_ok, "scripted Agent task completes");
+		ok &= Check(actions == 1 && observations == 1 && finished == 1 && errors == 0,
+		            "progress/action/observation/final events are delivered");
+		ok &= Check(tool_calls.load() == 1, "fake tool executes once");
+		ok &= Check(HasSuccessfulToolTranscript(agent.conversation, "Fake run completed."),
+		            "user/tool-call/tool-result/final transcript stays paired");
+		AgentSession stored;
+		ok &= Check(SessionStore::Load(workspace, agent.config.session_id, stored),
+		            "completed conversation is persisted through SessionStore");
+		ok &= Check(HasSuccessfulToolTranscript(stored.conversation, "Fake run completed."),
+		            "persisted session retains tool result and final response");
+		Agent resumed(4);
+		resumed.config.workspace_dir = workspace;
+		ok &= Check(resumed.ResumeSession(session_id) &&
+		            HasSuccessfulToolTranscript(resumed.conversation, "Fake run completed."),
+		            "existing SI session API resumes the same conversation");
+	}
+	{
+		ScriptedProvider provider;
+		provider.fail = true;
+		Agent agent(2);
+		agent.SetProvider(&provider);
+		agent.config.workspace_dir = workspace;
+		agent.config.session_id = SessionStore::GenerateId();
+		String error;
+		agent.WhenError = [&](const String& text) { error = text; };
+		bool task_ok = agent.ExecuteTask("trigger a deterministic provider error");
+		ok &= Check(!task_ok && error.Find("LLM ChatCompletion request failed") >= 0,
+		            "provider error reaches the Agent error callback");
+	}
+	{
+		ScriptedProvider alpha_provider, beta_provider;
+		alpha_provider.script.Add(MakeAssistantText("Alpha answer"));
+		beta_provider.script.Add(MakeAssistantText("Beta answer"));
+		Agent alpha(2), beta(2);
+		alpha.SetProvider(&alpha_provider);
+		beta.SetProvider(&beta_provider);
+		alpha.config.workspace_dir = beta.config.workspace_dir = workspace;
+		alpha.config.session_id = SessionStore::GenerateId();
+		do beta.config.session_id = SessionStore::GenerateId();
+		while(beta.config.session_id == alpha.config.session_id);
+		String alpha_id = alpha.config.session_id, beta_id = beta.config.session_id;
+		bool alpha_ok = alpha.ExecuteTask("Alpha prompt");
+		bool beta_ok = beta.ExecuteTask("Beta prompt");
+		Agent resumed_alpha(2), resumed_beta(2);
+		resumed_alpha.config.workspace_dir = resumed_beta.config.workspace_dir = workspace;
+		bool loaded_alpha = resumed_alpha.ResumeSession(alpha_id);
+		bool loaded_beta = resumed_beta.ResumeSession(beta_id);
+		Vector<String> sessions = SessionStore::List(workspace);
+		ok &= Check(alpha_ok && beta_ok && loaded_alpha && loaded_beta &&
+		            FindIndex(sessions, alpha_id) >= 0 && FindIndex(sessions, beta_id) >= 0,
+		            "two independent sessions are created, listed and resumed");
+		ok &= Check(alpha_provider.observed_tool_count.load() == 0 && beta_provider.observed_tool_count.load() == 0,
+		            "both direct-agent sessions keep tools disabled");
+		ok &= Check(HasConversationText(resumed_alpha.conversation, "Alpha answer") &&
+		            !HasConversationText(resumed_alpha.conversation, "Beta answer") &&
+		            HasConversationText(resumed_beta.conversation, "Beta answer") &&
+		            !HasConversationText(resumed_beta.conversation, "Alpha answer"),
+		            "resumed sessions retain isolated transcripts");
+	}
+	{
+		ScriptedProvider provider;
+		provider.wait_for_cancel = true;
+		Agent agent(2);
+		agent.SetProvider(&provider);
+		agent.config.workspace_dir = workspace;
+		agent.config.session_id = SessionStore::GenerateId();
+		String error;
+		agent.WhenError = [&](const String& text) { error = text; };
+		std::atomic<bool> result{true};
+		Thread worker;
+		worker.Run([&] { result.store(agent.ExecuteTask("cancel this deterministic task")); });
+		int64 deadline = msecs() + 3000;
+		while(!provider.started.load() && msecs() < deadline)
+			Sleep(5);
+		bool started = provider.started.load();
+		agent.Cancel();
+		worker.Wait();
+		ok &= Check(started && !result.load() && error.Find("Task cancelled by user") >= 0,
+		            "Agent::Cancel interrupts a blocked provider and reports cancellation");
+	}
+	DeleteFolderDeep(workspace);
+	if(ok)
+		Cout() << "SweAgentTui deterministic tests passed.\n";
+	return ok;
+}
+
+class SessionReplayProvider : public LlmProvider {
+public:
+	String reply;
+	std::atomic<int> observed_tools{-1};
+	std::atomic<bool> hold{false};
+	std::atomic<bool> hold_second{false};
+	bool markdown_chunks = false;
+	std::atomic<bool> fail{false};
+	std::atomic<bool>* cancel = nullptr;
+	explicit SessionReplayProvider(const String& text) : reply(text) {}
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools, const String&, ChatMessage& response) override {
+		observed_tools.store(tools.GetCount());
+		while(hold.load() && (!cancel || !cancel->load())) Sleep(5);
+		if(cancel && cancel->load()) return false;
+		if(fail.load()) return false;
+		response = MakeAssistantText(reply);
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool ChatCompletionStream(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                          const String& model, ChatMessage& response,
+	                          Function<void(const String&)> on_delta) override {
+		observed_tools.store(tools.GetCount());
+		while(hold.load() && (!cancel || !cancel->load())) Sleep(5);
+		if(cancel && cancel->load()) return false;
+		if(fail.load()) return false;
+		response = MakeAssistantText(reply);
+		int split = markdown_chunks ? reply.Find("echo hello") + 10 : reply.GetCount() / 2;
+		if(split > 0) on_delta(reply.Left(split));
+		while(hold_second.load() && (!cancel || !cancel->load())) Sleep(5);
+		if(cancel && cancel->load()) return false;
+		on_delta(reply.Mid(split));
+		return true;
+	}
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
+};
+
+static bool RunComposerWorkflowTests();
+
+static bool RunFakeSessionTests()
+{
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	String catalog = AppendFileName(workspace, "catalog.json");
+	SessionReplayProvider alpha("Alpha answer"), beta("Beta answer");
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.model_name = "fake/model";
+	config.provider_endpoint = "http://127.0.0.1/fake";
+	String a, b, error;
+	bool ok = RunComposerWorkflowTests();
+	std::mutex events_mutex;
+	String streamed_alpha;
+	int alpha_complete = 0, alpha_error = 0, alpha_cancelled = 0;
+	int64 alpha_sequence = 0;
+	bool alpha_sequence_ok = true;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Alpha" ? &alpha : &beta;
+		}, AgentSessionToolPolicy::NO_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) {
+			std::lock_guard<std::mutex> lock(events_mutex);
+			if(event.session_id != a) return;
+			if(event.sequence != alpha_sequence++) alpha_sequence_ok = false;
+			if(event.kind == AgentSessionStreamKind::TEXT_DELTA) streamed_alpha << event.text;
+			else {
+				if(event.kind == AgentSessionStreamKind::COMPLETE) alpha_complete++;
+				else if(event.kind == AgentSessionStreamKind::ERROR) alpha_error++;
+				else if(event.kind == AgentSessionStreamKind::CANCELLED) alpha_cancelled++;
+				alpha_sequence = 0;
+			}
+		};
+		ok &= Check(runtime.IsBrokerReady(), "isolated session broker starts");
+		bool made_a = runtime.Create("Alpha", config, a, error);
+		bool made_b = runtime.Create("Beta", config, b, error);
+		ok &= Check(made_a && made_b && a != b && runtime.List().GetCount() == 2, "runtime creates two distinct sessions");
+		bool sent_a = made_a && runtime.Send(a, "Alpha prompt", error);
+		bool sent_b = made_b && runtime.Send(b, "Beta prompt", error);
+		ok &= Check(sent_a && sent_b, "runtime accepts both fake prompts");
+		AgentSessionInfo ia, ib;
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			bool stream_done;
+			{
+				std::lock_guard<std::mutex> lock(events_mutex);
+				stream_done = alpha_complete == 1;
+			}
+			if(runtime.GetInfo(a, ia) && runtime.GetInfo(b, ib) &&
+			   ia.status == "ready" && ib.status == "ready" &&
+			   alpha.observed_tools.load() >= 0 && beta.observed_tools.load() >= 0 && stream_done) break;
+			Sleep(5);
+		}
+		Conversation ca, cb;
+		ok &= Check(runtime.GetConversation(a, ca) && runtime.GetConversation(b, cb) &&
+		            HasConversationText(ca, "Alpha answer") && !HasConversationText(ca, "Beta answer") &&
+		            HasConversationText(cb, "Beta answer") && !HasConversationText(cb, "Alpha answer"),
+		            "runtime session snapshots remain isolated");
+		{
+			std::lock_guard<std::mutex> lock(events_mutex);
+			ok &= Check(streamed_alpha == "Alpha answer" && alpha_complete == 1 && alpha_sequence_ok &&
+			            HasConversationText(ca, streamed_alpha) && ca.GetPath().GetCount() > 0,
+			            "ordered deltas assemble once and COMPLETE reconciles to the final snapshot");
+		}
+		ok &= Check(alpha.observed_tools.load() == 0 && beta.observed_tools.load() == 0 &&
+		            ia.status == "ready" && ib.status == "ready", "no-tools fake turns reach ready");
+		alpha.hold.store(true);
+		alpha.observed_tools.store(-1);
+		bool sent_cancel = runtime.Send(a, "Cancel prompt", error);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(a, ia) && ia.status == "running" && alpha.observed_tools.load() >= 0) break;
+			Sleep(5);
+		}
+		bool entered = ia.status == "running" && alpha.observed_tools.load() >= 0;
+		bool paused = runtime.Pause(a, error);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(a, ia) && ia.status == "paused") break;
+			Sleep(5);
+		}
+		alpha.hold.store(false);
+		bool resumed_after_cancel = runtime.Resume(a, false, error);
+		ok &= Check(sent_cancel && entered && paused && ia.status == "paused" && resumed_after_cancel,
+		            "running session stops and resumes through runtime API");
+		{
+			std::lock_guard<std::mutex> lock(events_mutex);
+			ok &= Check(alpha_cancelled == 1, "cancelled turn emits one CANCELLED terminal event");
+		}
+		alpha.fail.store(true);
+		bool sent_failure = runtime.Send(a, "Fail prompt", error);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(a, ia) && ia.status == "error") break;
+			Sleep(5);
+		}
+		ok &= Check(sent_failure && ia.status == "error" && !ia.last_error.IsEmpty(),
+		            "failed runtime turn reports error status");
+		{
+			std::lock_guard<std::mutex> lock(events_mutex);
+			ok &= Check(alpha_error == 1, "failed turn emits one ERROR terminal event");
+		}
+		alpha.fail.store(false);
+	}
+	String legacy_id;
+	{
+		AgentSession legacy;
+		bool loaded = SessionStore::Load(workspace, a, legacy);
+		do legacy_id = SessionStore::GenerateId();
+		while(SessionStore::Exists(workspace, legacy_id));
+		legacy.id = legacy_id;
+		ok &= Check(loaded && SessionStore::Save(workspace, legacy), "legacy session fixture is persisted");
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Alpha" ? &alpha : &beta;
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		Conversation ca, cb;
+		bool restored = runtime.GetConversation(a, ca) && runtime.GetConversation(b, cb);
+		AgentSessionInfo recovered_a, recovered_b;
+		bool recovered = runtime.GetInfo(a, recovered_a) && runtime.GetInfo(b, recovered_b);
+		ok &= Check(recovered && recovered_a.status == "paused" && recovered_b.status == "paused",
+		            "recovered sessions report paused rather than inferred completion");
+		bool resumed_a = runtime.Resume(a, false, error);
+		bool resumed_b = runtime.Resume(b, false, error);
+		ok &= Check(restored && resumed_a && resumed_b &&
+		            HasConversationText(ca, "Alpha answer") && !HasConversationText(ca, "Beta answer") &&
+		            HasConversationText(cb, "Beta answer") && !HasConversationText(cb, "Alpha answer"),
+		            "runtime reloads and resumes both isolated session histories");
+		String imported;
+		bool imported_ok = runtime.Import("Imported", legacy_id, config, imported, error);
+		Conversation ci;
+		ok &= Check(imported_ok && imported == legacy_id && runtime.GetConversation(imported, ci) &&
+		            HasConversationText(ci, "Alpha answer") && !HasConversationText(ci, "Beta answer"),
+		            "existing SessionStore history imports with its original ID");
+	}
+	DeleteFolderDeep(workspace);
+	return ok;
+}
+
+// DocEdit's one-pixel left border covers a whole terminal cell in TUI.
+// Restore each visible visual line's first character after the base paint.
+class TuiDocEdit : public DocEdit {
+ bool transcript_style_ = false;
+ bool default_paper_ = false;
+ Vector<int> paragraph_styles_;
+public:
+	Event<> WhenViewportChanged;
+	TuiDocEdit() { sb.WhenScroll = [this] { Scroll(); WhenViewportChanged(); }; }
+	void TranscriptStyle() { transcript_style_ = true; }
+	void SetParagraphStyles(const Vector<int>& styles) { paragraph_styles_ = clone(styles); Refresh(); }
+	void TerminalDefaultPaper() { default_paper_ = true; NoBackground(); }
+	bool DispatchKey(dword key, int count = 1) { return DocEdit::Key(key, count); }
+	bool AtBottom() const { return sb.Get() >= max(0, sb.GetTotal() - sb.GetPage()); }
+	int ScrollPosition() const { return sb.Get(); }
+	int ScrollMaximum() const { return max(0, sb.GetTotal() - sb.GetPage()); }
+	int ScrollPage() const { return sb.GetPage(); }
+	void PageUpView() { sb.PrevPage(); }
+	void EndView() { sb.End(); }
+	void RestoreView(const EditPos& pos) { SetCursor(min<int64>(pos.cursor, GetLength())); sb.Set(pos.sby); }
+	void ReplaceSnapshot(const String& text, bool force_bottom = false) {
+		EditPos old = GetEditPos();
+		bool follow = force_bottom || AtBottom();
+		Set(text);
+		if(follow) SetCursor(GetLength());
+		else { SetCursor(min<int64>(old.cursor, GetLength())); sb.Set(old.sby); }
+	}
+	void Paint(Draw& w) override
+	{
+		if(default_paper_) {
+			// DrawRect(Null) is transparent in CtrlCore; clear only visible cells
+			// through the TUI cell buffer so the terminal's default paper survives.
+			if(TuiDraw *tw = dynamic_cast<TuiDraw *>(&w)) {
+				Size cell = TuiCellSize(), screen = TheTuiScreen().GetSize();
+				Point origin = tw->GetOffset();
+				for(int y = 0; y < GetSize().cy; y += cell.cy)
+					for(int x = 0; x < GetSize().cx; x += cell.cx) {
+						int sx = FloorDiv(origin.x + x, cell.cx), sy = FloorDiv(origin.y + y, cell.cy);
+						if(sx >= 0 && sy >= 0 && sx < screen.cx && sy < screen.cy &&
+						   w.IsPainting(x, y, cell.cx, cell.cy)) {
+							VTCell blank; blank.chr = ' ';
+							TheTuiScreen().Fill(RectC(sx, sy, 1, 1), blank);
+						}
+					}
+			}
+		}
+		DocEdit::Paint(w);
+		int y = 1 - int(sb);
+		int pos = 0;
+		int sell, selh;
+		GetSelection32(sell, selh);
+		for(int i = 0; i < para.GetCount() && y < GetSize().cy; i++) {
+			WString raw = GetWLine(i);
+			int style = i < paragraph_styles_.GetCount() ? paragraph_styles_[i] : 0;
+			bool source_label = style == 1 || style == 2;
+			bool assistant = style == 2 || style == 3 || style == 4;
+			bool code = style == 4;
+			Fmt fmt = Format(raw);
+			int p = pos;
+			for(int line = 0; line < fmt.line.GetCount(); line++) {
+				int first = fmt.line[line];
+				int count = fmt.LineEnd(line) - first;
+				if(count > 0 && y + fmt.fi.GetHeight() > 0) {
+					Color ink = p >= sell && p < selh ? color[INK_SELECTED] :
+					            IsShowEnabled() ? color[INK_NORMAL] : color[INK_DISABLED];
+					if(transcript_style_ && (assistant || source_label) && !(p < selh && p + count > sell)) {
+						Font face = font;
+						if(code) face.Italic();
+						if(source_label) face.Underline();
+						w.DrawText(1, y, ~fmt.text + first, face,
+						           assistant ? Color::Special(code ? 12 : 4) : ink, count, fmt.width + first);
+					}
+					else {
+						if(p >= sell && p < selh) {
+							Size cell = TuiCellSize();
+							w.DrawRect(0, y - 1, cell.cx, cell.cy, color[PAPER_SELECTED]);
+						}
+						w.DrawText(1, y, ~fmt.text + first, font, ink, 1, fmt.width + first);
+					}
+				}
+				p += count;
+				y += fmt.fi.GetHeight();
+			}
+			y += after;
+			pos += GetLineLength(i) + 1;
+		}
+	}
+};
+
+class NoctiumScrollOverlay : public Ctrl {
+	TuiDocEdit *edit_ = nullptr;
+public:
+	NoctiumScrollOverlay() { IgnoreMouse(); NoWantFocus(); Transparent(); }
+	void Attach(TuiDocEdit& edit) { edit_ = &edit; edit.WhenViewportChanged = [this] { Refresh(); }; }
+	void Paint(Draw& w) override {
+		if(!edit_ || edit_->ScrollMaximum() <= 0) return;
+		TuiDraw *tw = dynamic_cast<TuiDraw *>(&w);
+		if(!tw) return;
+		Size cs = TuiCellSize(), screen = TheTuiScreen().GetSize();
+		int height = GetSize().cy / cs.cy;
+		if(height <= 0) return;
+		int track = max(1, height - 2), steps = max(1, track - 1);
+		int thumb = 1 + (int64)edit_->ScrollPosition() * steps / edit_->ScrollMaximum();
+		Point origin = tw->GetOffset();
+		for(int y = 0; y < height; y++) {
+			int xcell = FloorDiv(origin.x, cs.cx), ycell = FloorDiv(origin.y + y * cs.cy, cs.cy);
+			if(xcell < 0 || ycell < 0 || xcell >= screen.cx || ycell >= screen.cy ||
+			   !w.IsPainting(0, y * cs.cy, cs.cx, cs.cy)) continue;
+			VTCell cell;
+			cell.chr = height >= 3 ? (y == 0 ? 0x25b2 : y == height - 1 ? 0x25bc : y == thumb ? 0x2588 : 0x2502)
+			                       : (y == min(height - 1, thumb) ? 0x2588 : 0x2502);
+			TheTuiScreen().Fill(RectC(xcell, ycell, 1, 1), cell);
+		}
+	}
+};
+
+struct SessionDraft : Moveable<SessionDraft> {
+	String          text;
+	TextCtrl::EditPos edit_pos;
+	bool            composer_focus = true;
+};
+
+enum class SessionKeyAction {
+	NONE,
+	SEND,
+	REJECT_BUSY_INPUT,
+	STOP,
+	FOCUS_TRANSCRIPT,
+	FOCUS_COMPOSER,
+};
+
+static SessionKeyAction ResolveSessionKey(bool details, bool busy, dword key)
+{
+	if(!details) return SessionKeyAction::NONE;
+	if(key == K_SHIFT_TAB) return SessionKeyAction::FOCUS_COMPOSER;
+	if(key == K_F5) return busy ? SessionKeyAction::REJECT_BUSY_INPUT : SessionKeyAction::SEND;
+	if(key == K_F6) return busy ? SessionKeyAction::STOP : SessionKeyAction::NONE;
+	return SessionKeyAction::NONE;
+}
+
+static SessionDraft CaptureSessionDraft(TuiDocEdit& composer)
+{
+	SessionDraft draft;
+	draft.text = ~composer;
+	draft.edit_pos = composer.GetEditPos();
+	draft.composer_focus = composer.HasFocus();
+	return draft;
+}
+
+static void RestoreSessionDraft(TuiDocEdit& composer, const SessionDraft& draft)
+{
+	composer.Set(draft.text);
+	composer.SetEditPos(draft.edit_pos);
+}
+
+static bool RunComposerWorkflowTests()
+{
+	bool ok = true;
+	TuiDocEdit edit;
+	edit.Set(String("ab"));
+	edit.SetCursor(1);
+	edit.DispatchKey('X');
+	edit.DispatchKey(K_ENTER);
+	edit.DispatchKey('Y');
+	String inserted = ~edit;
+	edit.DispatchKey(K_BACKSPACE);
+	ok &= Check(inserted == "aX\nYb" && ~edit == "aX\nb",
+	            "composer key sequence inserts a multiline draft and backspace deletes at the caret");
+	edit.SetCursor(2);
+	edit.DispatchKey(K_DELETE);
+	ok &= Check(~edit == "aXb", "composer delete removes the character at the caret");
+	edit.Set(String("alpha\nbeta"));
+	edit.SetCursor(7);
+	SessionDraft saved = CaptureSessionDraft(edit);
+	edit.SetRect(0, 0, 120, 32); // A resize must not change draft text or the saved cursor.
+	edit.SetRect(0, 0, 80, 24);
+	bool resize_kept_draft = ~edit == saved.text && edit.GetEditPos().cursor == saved.edit_pos.cursor;
+	edit.Set(String("temporary"));
+	RestoreSessionDraft(edit, saved);
+	ok &= Check(resize_kept_draft && ~edit == "alpha\nbeta" &&
+	            edit.GetEditPos().cursor == saved.edit_pos.cursor,
+	            "draft restoration preserves multiline text and cursor across resize and re-entry");
+	ok &= Check(ResolveSessionKey(true, false, K_F5) == SessionKeyAction::SEND &&
+	            ResolveSessionKey(true, true, K_F5) == SessionKeyAction::REJECT_BUSY_INPUT &&
+	            ResolveSessionKey(true, true, K_F6) == SessionKeyAction::STOP &&
+	            ResolveSessionKey(true, false, K_TAB) == SessionKeyAction::NONE &&
+	            ResolveSessionKey(true, false, K_SHIFT_TAB) == SessionKeyAction::FOCUS_COMPOSER &&
+	            ResolveSessionKey(false, false, K_F5) == SessionKeyAction::NONE,
+	            "session key sequence maps send, stop, focus and explicit busy-input rejection");
+	return ok;
+}
+
+class SweAgentTuiWindow : public TopWindow {
+	ScriptedProvider fake_provider_;
+	Agent agent_;
+	std::atomic<int> fake_tool_calls_{0};
+	Thread worker_;
+	TuiDocEdit transcript_;
+	TuiDocEdit composer_;
+	Label status_;
+	Button send_;
+	Button stop_;
+	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+	String workspace_;
+	String task_error_;
+	bool busy_ = false;
+	bool worker_started_ = false;
+	bool smoke_mode_ = false;
+	bool smoke_success_ = false;
+	bool replay_mode_ = false;
+
+	static String FormatConversation(const Conversation& conversation)
+	{
+		StringBuffer out;
+		for(int id : conversation.GetPath()) {
+			const ConversationMessage& message = conversation.Get(id);
+			if(message.role == "system")
+				continue;
+			if(message.role == "user")
+				out << "You:\n" << message.content << "\n\n";
+			else if(message.role == "assistant") {
+				if(!message.reasoning.IsEmpty())
+					out << "Thinking:\n" << message.reasoning << "\n";
+				if(!message.content.IsEmpty())
+					out << "Assistant:\n" << message.content << "\n";
+				for(const ToolCall& call : message.tool_calls)
+					out << "Tool call " << call.name << " [" << call.id << "]\n" << call.arguments << "\n";
+				if(!message.error.IsEmpty())
+					out << "Error: " << message.error << "\n";
+				out << "\n";
+			}
+			else if(message.role == "tool")
+				out << "Tool result [" << message.tool_call_id << "]:\n" << message.content << "\n\n";
+		}
+		return String(out);
+	}
+
+	void PostStatus(const String& text)
+	{
+		auto guard = alive_;
+		String copy = text;
+		UPP::PostCallback([this, guard, copy] {
+			if(guard->load())
+				status_.SetText(copy);
+		});
+	}
+
+	void SetConversationSnapshot(const Conversation& conversation)
+	{
+		Conversation snapshot = conversation;
+		auto guard = alive_;
+		UPP::PostCallback([this, guard, snapshot] {
+			if(guard->load()) {
+				transcript_.Set(FormatConversation(snapshot));
+				transcript_.SetCursor(transcript_.GetLength());
+			}
+		});
+	}
+
+	void ConfigureLiveAgent()
+	{
+		String settings_error;
+		AuthStore::LoadSettings(agent_.config, settings_error);
+		workspace_ = GetEnv("SWEAGENT_WORKSPACE");
+		if(workspace_.IsEmpty())
+			workspace_ = agent_.config.workspace_dir.IsEmpty() || agent_.config.workspace_dir == "."
+			                 ? GetCurrentDirectory()
+			                 : agent_.config.workspace_dir;
+		agent_.config.workspace_dir = workspace_;
+		String session = GetEnv("SWEAGENT_SESSION");
+		if(!session.IsEmpty())
+			agent_.config.session_id = session;
+		else if(agent_.config.session_id.IsEmpty())
+			agent_.config.session_id = SessionStore::GenerateId();
+		String model = GetEnv("OPENROUTER_MODEL");
+		if(!model.IsEmpty())
+			agent_.config.model_name = model;
+		if(agent_.config.system_prompt.IsEmpty())
+			agent_.config.system_prompt = "You are a helpful assistant. Respond clearly and concisely.";
+		if(!settings_error.IsEmpty())
+			status_.SetText("Settings warning: " + settings_error);
+		else
+			status_.SetText("Ready. Tools are disabled in this initial vertical slice.");
+	}
+
+	void ConfigureSmokeAgent()
+	{
+		if(workspace_.IsEmpty())
+			workspace_ = NewTestWorkspace();
+		RealizeDirectory(workspace_);
+		agent_.config.workspace_dir = workspace_;
+		agent_.config.session_id = SessionStore::GenerateId();
+		agent_.config.model_name = "fake/model";
+		agent_.config.system_prompt = "Deterministic TUI smoke test.";
+		fake_provider_.script.Add(MakeToolCall("smoke-call"));
+		fake_provider_.script.Add(MakeAssistantText("Fake run completed."));
+		agent_.SetProvider(&fake_provider_);
+		agent_.AddTool(new FakeEchoTool(&fake_tool_calls_));
+		status_.SetText("Running deterministic fake-provider smoke task...");
+	}
+
+	void FinishTask(bool success, const Conversation& snapshot, const String& error)
+	{
+		worker_.Wait();
+		worker_started_ = false;
+		busy_ = false;
+		transcript_.Set(FormatConversation(snapshot));
+		transcript_.SetCursor(transcript_.GetLength());
+		composer_.Enable();
+		send_.Enable();
+		stop_.Disable();
+		status_.SetText(success ? "Completed." :
+		                error.IsEmpty() ? "Task stopped." : "Error: " + error);
+		if(smoke_mode_) {
+			smoke_success_ = success && fake_tool_calls_.load() == 1 &&
+			                 HasSuccessfulToolTranscript(snapshot, "Fake run completed.");
+			if(!replay_mode_)
+				Break();
+		}
+	}
+
+	void StartTask(String prompt)
+	{
+		if(busy_)
+			return;
+		prompt = TrimBoth(prompt);
+		if(prompt.IsEmpty()) {
+			status_.SetText("Enter a prompt first.");
+			return;
+		}
+		busy_ = true;
+		worker_started_ = true;
+		task_error_.Clear();
+		composer_.Disable();
+		send_.Disable();
+		stop_.Enable();
+		status_.SetText("Agent running...");
+		auto guard = alive_;
+		worker_.Run([this, guard, prompt] {
+			bool success = agent_.ExecuteTask(prompt);
+			Conversation snapshot = agent_.conversation;
+			String error = task_error_;
+			UPP::PostCallback([this, guard, success, snapshot, error] {
+				if(guard->load())
+					FinishTask(success, snapshot, error);
+			});
+		});
+	}
+
+public:
+	SweAgentTuiWindow(bool smoke_mode, const String& smoke_workspace = String(), bool replay_mode = false)
+		: agent_(20), smoke_mode_(smoke_mode), replay_mode_(replay_mode)
+	{
+		Title("SuperIntelligence - CtrlCore TUI");
+		SetRect(0, 0, 800, 560);
+		Sizeable().Zoomable();
+		transcript_.SetReadOnly();
+		transcript_.SetFont(Monospace());
+		composer_.SetFont(Monospace());
+		send_.SetLabel("Send");
+		stop_.SetLabel("Stop");
+		stop_.Disable();
+		Add(transcript_.HSizePosZ(8, 8).VSizePosZ(8, 132));
+		Add(status_.HSizePosZ(8, 8).BottomPosZ(108, 24));
+		Add(composer_.HSizePosZ(8, 184).BottomPosZ(8, 72));
+		Add(send_.RightPosZ(92, 82).BottomPosZ(36, 28));
+		Add(stop_.RightPosZ(8, 76).BottomPosZ(36, 28));
+		send_.WhenAction = [this] { StartTask(~composer_); };
+		stop_.WhenAction = [this] {
+			if(busy_) {
+				agent_.Cancel();
+				status_.SetText("Stopping agent...");
+			}
+		};
+		ConfigureLiveAgent();
+		if(smoke_mode_) {
+			if(!smoke_workspace.IsEmpty())
+				workspace_ = smoke_workspace;
+			ConfigureSmokeAgent();
+			composer_.Set(FakeTaskPrompt());
+			if(replay_mode_)
+				status_.SetText("Replay ready: F5 runs, F10 exits.");
+		}
+		auto guard = alive_;
+		agent_.WhenConversationChanged = [this, guard](const Conversation& conversation) {
+			if(guard->load())
+				SetConversationSnapshot(conversation);
+		};
+		agent_.WhenReasoning = [this, guard](const String& text) {
+			if(guard->load())
+				PostStatus("Thinking: " + text.Left(120));
+		};
+		agent_.WhenThought = [this, guard](const String& text) {
+			if(guard->load())
+				PostStatus("Assistant response received...");
+		};
+		agent_.WhenAction = [this, guard](const String& name, const ValueMap&) {
+			if(guard->load())
+				PostStatus("Running tool: " + name);
+		};
+		agent_.WhenObservation = [this, guard](const String& name, const String&) {
+			if(guard->load())
+				PostStatus("Tool completed: " + name);
+		};
+		agent_.WhenError = [this, guard](const String& error) {
+			if(!guard->load())
+				return;
+			task_error_ = error;
+			PostStatus("Error: " + error);
+		};
+		if(!smoke_mode_ && SessionStore::Exists(workspace_, agent_.config.session_id))
+			agent_.ResumeSession(agent_.config.session_id);
+		if(smoke_mode_ && !replay_mode_)
+			UPP::PostCallback([this, guard] {
+				if(guard->load())
+					StartTask(~composer_);
+			});
+	}
+	bool Key(dword key, int count) override
+	{
+		if(replay_mode_ && key == K_F5) { StartTask(~composer_); return true; }
+		if(replay_mode_ && key == K_F10 && !busy_) { Break(); return true; }
+		return TopWindow::Key(key, count);
+	}
+
+	~SweAgentTuiWindow() override
+	{
+		alive_->store(false);
+		if(worker_started_) {
+			agent_.Cancel();
+			worker_.Wait();
+			worker_started_ = false;
+		}
+	}
+
+	bool SmokeSucceeded() const { return smoke_success_; }
+};
+
+class NoctiumBar : public Label {
+	Color background_ = Color::Special(6);
+	bool endcap_ = false;
+	bool shortcuts_ = false;
+public:
+	void Background(Color c) { background_ = c; Refresh(); }
+	void Endcap() { endcap_ = true; }
+	void ShortcutColors() { shortcuts_ = true; }
+	void Paint(Draw& w) override {
+		w.DrawRect(GetSize(), background_);
+		w.DrawText(0, 0, GetText(), Monospace(), Color::Special(0));
+		if(shortcuts_) {
+			String line = GetText();
+			const char *tokens[] = { "↑", "↓", "→", "←", "PgUp", "PgDn", "Home", "End", "Ctrl-d", "ESC" };
+			for(const char *token : tokens) {
+				int from = 0;
+				while((from = line.Find(token, from)) >= 0) {
+					int x = ToUnicode(line.Left(from), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
+					w.DrawText(x, 0, ToUnicode(token, CHARSET_UTF8), Monospace(), Color::Special(1));
+					from += (int)strlen(token);
+				}
+			}
+			int focus = line.Find("FocusInput:i");
+			if(focus >= 0) {
+				int x = ToUnicode(line.Left(focus + 11), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
+				w.DrawText(x, 0, "i", Monospace(), Color::Special(1));
+			}
+		}
+		if(endcap_ && GetSize().cx >= 2 * TuiCellSize().cx)
+			w.DrawText(GetSize().cx - 2 * TuiCellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), Monospace(), Color::Special(0));
+	}
+};
+
+class SessionWindow;
+static SessionWindow* s_session_window = nullptr;
+static bool SessionKeyHook(Ctrl*, dword key, int count);
+static bool SessionPointerHook(Ctrl*, bool, int, Point, int, dword);
+static std::atomic<int> s_late_callback_runs{0};
+
+static String ReconcileStreamedText(const String& snapshot_answer, const String& streamed)
+{
+	if(snapshot_answer.Find(streamed) == 0) return String();
+	if(snapshot_answer.GetCount() <= streamed.GetCount() && streamed.Find(snapshot_answer) == 0)
+		return streamed.Mid(snapshot_answer.GetCount());
+	return streamed;
+}
+
+static String SafeTranscriptText(const String& text)
+{
+	String out;
+	for(int i = 0; i < text.GetCount(); i++) {
+		byte c = (byte)text[i];
+		out.Cat(c < 32 && c != '\n' && c != '\t' ? '?' : c == 127 ? '?' : c);
+	}
+	return out;
+}
+
+struct TranscriptPresentation {
+    String text, previous;
+    Vector<int> styles;
+    bool at_start = true;
+    void Put(const String& value, int style = 0) {
+        for(int i = 0; i < value.GetCount(); i++) {
+            if(at_start) { styles.Add(style); at_start = false; }
+            text.Cat(value[i]);
+            if(value[i] == '\n') at_start = true;
+        }
+    }
+    void Message(const String& role, const String& input) {
+        if(input.IsEmpty()) return;
+        bool assistant = role == "assistant";
+        if(previous != role) {
+            if(!text.IsEmpty()) Put("\n");
+            Put(assistant ? "Octium:\n" : "You:\n", assistant ? 2 : 1);
+            previous = role;
+        }
+        String content = SafeTranscriptText(input);
+        bool fenced = false;
+        int start = 0;
+        while(start < content.GetCount()) {
+            int end = content.Find('\n', start);
+            if(end < 0) end = content.GetCount();
+            String line = content.Mid(start, end - start);
+            bool marker = assistant && line.StartsWith("```");
+            if(marker && !fenced && start > 0) Put("\n");
+            int style = assistant ? (fenced || marker ? 4 : 3) : 0;
+            Put(line, style);
+            Put("\n", style);
+            if(marker) fenced = !fenced;
+            start = end + 1;
+        }
+    }
+};
+
+class SessionWindow : public TopWindow {
+	std::vector<std::unique_ptr<SessionReplayProvider>> providers_;
+	VectorMap<String, SessionReplayProvider*> fake_by_name_;
+	std::unique_ptr<AgentSessionRuntime> runtime_;
+	AgentConfig config_;
+	TuiDocEdit list_, transcript_, composer_;
+	NoctiumScrollOverlay history_scroll_;
+	NoctiumBar status_, header_, navigation_;
+	VectorMap<String, bool> saw_running_, completed_;
+	VectorMap<String, SessionDraft> drafts_;
+	VectorMap<String, TextCtrl::EditPos> view_positions_;
+	VectorMap<String, bool> view_follow_;
+	VectorMap<String, String> stream_turns_, stream_text_;
+	VectorMap<String, int64> stream_next_sequence_;
+	String selected_id_, rendered_text_;
+	int selected_ = 0;
+	bool details_ = false, fake_ = false, viewport_test_ = false, markdown_test_ = false;
+	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+
+	String StatusFor(const AgentSessionInfo& info) const {
+		int i = completed_.Find(info.id);
+		if(info.status == "ready" && i >= 0 && completed_[i]) return "completed";
+		if(info.status == "paused" && !info.pending_messages.IsEmpty())
+			return Format("paused, %d waiting", info.pending_messages.GetCount());
+		if(info.status == "error") return "failed";
+		if(info.status == "queued") return "waiting";
+		return info.status;
+	}
+	void UpdateList() {
+		if(!runtime_) return;
+		Vector<AgentSessionInfo> items = runtime_->List();
+		selected_ = items.IsEmpty() ? 0 : minmax(selected_, 0, items.GetCount() - 1);
+		String text = "Sessions\n\n";
+		for(int i = 0; i < items.GetCount(); i++)
+			text << (i == selected_ ? "> " : "  ") << items[i].name << " [" << StatusFor(items[i]) << "]\n";
+		list_.Set(text);
+	}
+	static TranscriptPresentation FormatTranscript(const Conversation& conversation, int width = 70,
+                                   int override_id = -1, const String& override_text = String()) {
+        (void)width;
+        TranscriptPresentation result;
+        for(int id : conversation.GetPath()) {
+            const ConversationMessage& msg = conversation.Get(id);
+            if(msg.role == "system") continue;
+            if(msg.role == "user") result.Message("user", msg.content);
+            else if(msg.role == "assistant") {
+                if(!msg.reasoning.IsEmpty()) result.Put("Thinking: " + SafeTranscriptText(msg.reasoning) + "\n");
+                result.Message("assistant", msg.id == override_id ? override_text : msg.content);
+                for(const ToolCall& call : msg.tool_calls)
+                    result.Put("Tool call " + call.name + " [" + call.id + "]\n" + SafeTranscriptText(call.arguments) + "\n");
+                if(!msg.error.IsEmpty()) result.Put("Error: " + SafeTranscriptText(msg.error) + "\n");
+                if(!msg.finish.IsEmpty()) result.Put("Finish: " + SafeTranscriptText(msg.finish) + "\n");
+                if(msg.usage.total_tokens > 0)
+                    result.Put(Format("Usage: %d prompt + %d completion = %d tokens\n", msg.usage.prompt_tokens, msg.usage.completion_tokens, msg.usage.total_tokens));
+            }
+            else if(msg.role == "tool") result.Put("Tool result [" + msg.tool_call_id + "]: " + SafeTranscriptText(msg.content) + "\n");
+        }
+        return result;
+    }
+
+	void RefreshConversation(bool initial = false) {
+		Conversation snapshot;
+		if(!selected_id_.IsEmpty() && runtime_->GetConversation(selected_id_, snapshot)) {
+			Size cell = TuiCellSize();
+			int width = cell.cx > 0 ? max(2, transcript_.GetSize().cx / cell.cx - 11) : 70;
+			String streamed, snapshot_answer, remainder;
+			int answer_id = -1, override_id = -1;
+			int stream = stream_text_.Find(selected_id_);
+			if(stream >= 0 && !stream_text_[stream].IsEmpty()) {
+				streamed = stream_text_[stream];
+				Vector<int> path = snapshot.GetPath();
+				if(!path.IsEmpty()) {
+					const ConversationMessage& msg = snapshot.Get(path.Top());
+					if(msg.role == "assistant" && !msg.content.IsEmpty()) { snapshot_answer = msg.content; answer_id = msg.id; }
+				}
+				remainder = ReconcileStreamedText(snapshot_answer, streamed);
+				if(!remainder.IsEmpty() && !snapshot_answer.IsEmpty() && streamed.StartsWith(snapshot_answer))
+					override_id = answer_id;
+			}
+			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, streamed);
+			if(override_id < 0 && !remainder.IsEmpty()) display.Message("assistant", remainder);
+			if(initial || display.text != rendered_text_) {
+				transcript_.SetParagraphStyles(display.styles);
+				transcript_.ReplaceSnapshot(display.text, initial);
+				rendered_text_ = display.text;
+			}
+		}
+	}
+	String SessionStatus(const AgentSessionInfo& info) const {
+		String text = "What can I help with? | SESSION " + info.name + " " + StatusFor(info);
+		if(viewport_test_)
+			return text + Format(" VIEW %s %d/%d", transcript_.AtBottom() ? "bottom" : "away",
+			                     transcript_.ScrollPosition(), transcript_.ScrollMaximum());
+		return text + " | What can I help with?";
+	}
+	void UpdateNavigation(bool history) {
+		navigation_.SetText(history ? "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusInput:i Back:ESC"
+		                            : "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusHistory:ESC");
+	}
+	bool IsSessionBusy() const {
+		AgentSessionInfo info;
+		return details_ && runtime_ && runtime_->GetInfo(selected_id_, info) &&
+		       (info.status == "running" || info.status == "queued");
+	}
+	void ShowList() {
+		if(details_ && !selected_id_.IsEmpty()) {
+			drafts_.GetAdd(selected_id_) = CaptureSessionDraft(composer_);
+			view_positions_.GetAdd(selected_id_) = transcript_.GetEditPos();
+			view_follow_.GetAdd(selected_id_, false) = transcript_.AtBottom();
+		}
+		details_ = false;
+		header_.SetText("Sessions");
+		transcript_.Hide(); composer_.Hide(); history_scroll_.Hide(); list_.Show();
+		UpdateList();
+		status_.SetText("LIST F2 new F3 open F7/F8 select F9 import F10 exit");
+		list_.SetFocus();
+	}
+	void CreateSession() {
+		String id, error;
+		String name = Format("Session %d", runtime_->List().GetCount() + 1);
+		if(!runtime_->Create(name, config_, id, error)) { status_.SetText("Create failed: " + error); return; }
+		selected_ = runtime_->List().GetCount() - 1;
+		UpdateList();
+		status_.SetText("LIST created " + name);
+	}
+	void ImportSession() {
+		String id, error, existing = GetEnv("SWEAGENT_SESSION");
+		if(existing.IsEmpty()) { status_.SetText("Import: set SWEAGENT_SESSION to an existing session ID"); return; }
+		if(!runtime_->Import("Imported session", existing, config_, id, error)) { status_.SetText("Import failed: " + error); return; }
+		selected_ = runtime_->List().GetCount() - 1;
+		UpdateList(); status_.SetText("LIST imported session");
+	}
+	void OpenSession() {
+		Vector<AgentSessionInfo> items = runtime_->List();
+		if(items.IsEmpty() || selected_ >= items.GetCount()) { status_.SetText("LIST no sessions"); return; }
+		AgentSessionInfo info = items[selected_];
+		if(info.status == "paused" || info.status == "needs review") {
+			String error;
+			if(!runtime_->Resume(info.id, false, error)) { status_.SetText("Resume failed: " + error); return; }
+			runtime_->GetInfo(info.id, info);
+		}
+		selected_id_ = info.id; details_ = true;
+		UpdateNavigation(false);
+		header_.SetText("Thread: " + info.name + " | workspace: " + (fake_ ? String("(test workspace)") : config_.workspace_dir));
+		list_.Hide(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
+		int draft = drafts_.Find(info.id);
+		SessionDraft initial_draft;
+		if(draft >= 0)
+			initial_draft = drafts_[draft];
+		else
+			initial_draft.text = fake_ ? (markdown_test_ && GetEnv("SWEAGENT_STYLE_NEGATIVE") == "1" ?
+			                     String("Octium:\n```sh\nUSER_SENTINEL\n```") : "Prompt " + info.name) : String();
+		if(draft < 0)
+			initial_draft.edit_pos.cursor = initial_draft.text.GetCount();
+		RestoreSessionDraft(composer_, initial_draft);
+		RefreshConversation(true);
+		int saved = view_positions_.Find(info.id);
+		int follow = view_follow_.Find(info.id);
+		if(saved >= 0 && follow >= 0 && !view_follow_[follow])
+			transcript_.RestoreView(view_positions_[saved]);
+		if(draft >= 0 && !drafts_[draft].composer_focus)
+			transcript_.SetFocus();
+		else
+			composer_.SetFocus();
+		UpdateNavigation(transcript_.HasFocus());
+		status_.SetText(SessionStatus(info));
+	}
+	void Send() {
+		String error;
+		AgentSessionInfo info;
+		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info) &&
+		   (info.status == "running" || info.status == "queued")) {
+			status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
+			return;
+		}
+		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, ~composer_, error)) {
+			status_.SetText("Send failed: " + error); return;
+		}
+		composer_.Set(String());
+		TextCtrl::EditPos empty;
+		composer_.SetEditPos(empty);
+	}
+	void OnChanged(const String& id) {
+		AgentSessionInfo info;
+		if(!runtime_ || !runtime_->GetInfo(id, info)) return;
+		auto guard = alive_;
+		PostCallback([this, guard, info] {
+			if(!guard->load()) return;
+			if(info.status == "running") { saw_running_.GetAdd(info.id, false) = true; completed_.GetAdd(info.id, false) = false; }
+			else if(info.status == "ready" && saw_running_.GetAdd(info.id, false)) {
+				completed_.GetAdd(info.id, false) = true; saw_running_.GetAdd(info.id, false) = false;
+			}
+			else if(info.status == "error" || info.status == "paused") { saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false; }
+			UpdateList();
+			if(details_ && selected_id_ == info.id) {
+				RefreshConversation(); status_.SetText(SessionStatus(info));
+			}
+		});
+	}
+	void OnStream(const AgentSessionStreamEvent& event) {
+		// Runtime events arrive on worker threads. Capture owned values before posting.
+		String session_id = event.session_id, turn_id = event.turn_id;
+		int64 sequence = event.sequence;
+		AgentSessionStreamKind kind = event.kind;
+		String delta = event.text, error = event.error;
+		auto guard = alive_;
+		PostCallback([this, guard, session_id, turn_id, sequence, kind, delta, error] {
+			if(!guard->load() || !runtime_) return;
+			if(kind == AgentSessionStreamKind::TEXT_DELTA) {
+				int turn = stream_turns_.Find(session_id);
+				if(turn < 0 || stream_turns_[turn] != turn_id) {
+					stream_turns_.GetAdd(session_id) = turn_id;
+					stream_text_.GetAdd(session_id).Clear();
+					stream_next_sequence_.GetAdd(session_id) = 0;
+				}
+				int next = stream_next_sequence_.Find(session_id);
+				if(next < 0 || stream_next_sequence_[next] != sequence) return;
+				stream_text_.GetAdd(session_id) << delta;
+				stream_next_sequence_.GetAdd(session_id) = sequence + 1;
+			}
+			else {
+				int turn = stream_turns_.Find(session_id);
+				if(turn >= 0 && stream_turns_[turn] == turn_id) {
+					stream_turns_.Remove(turn);
+					int text = stream_text_.Find(session_id);
+					if(text >= 0) stream_text_.Remove(text);
+					int next = stream_next_sequence_.Find(session_id);
+					if(next >= 0) stream_next_sequence_.Remove(next);
+				}
+				if(kind == AgentSessionStreamKind::ERROR && !error.IsEmpty())
+					status_.SetText("Stream error: " + error);
+			}
+			if(details_ && selected_id_ == session_id) {
+				RefreshConversation();
+				AgentSessionInfo info;
+				if(runtime_->GetInfo(session_id, info))
+					status_.SetText(SessionStatus(info) + (kind == AgentSessionStreamKind::TEXT_DELTA ? " streaming" : ""));
+			}
+		});
+	}
+public:
+	static String RenderSnapshotForTest(const Conversation& conversation) { return FormatTranscript(conversation).text; }
+	void Layout() override {
+		TopWindow::Layout();
+		Size cs = TuiCellSize(), sz = GetSize();
+		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
+		header_.SetRect(0, 0, sz.cx, row);
+		list_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
+		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
+		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
+		history_scroll_.Refresh();
+		status_.SetRect(0, label_y, sz.cx, row);
+		composer_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
+		navigation_.SetRect(0, max(0, sz.cy - row), sz.cx, row);
+		if(runtime_ && details_) RefreshConversation();
+	}
+	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false)
+		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test) {
+		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
+		list_.SetReadOnly(); transcript_.SetReadOnly();
+		list_.SetFont(Monospace()); transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
+		header_.Background(Color::Special(2));
+		status_.Endcap();
+		navigation_.ShortcutColors();
+		transcript_.TerminalDefaultPaper();
+		composer_.TerminalDefaultPaper();
+		transcript_.TranscriptStyle();
+		list_.SetFrame(NullFrame()); transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
+		Add(list_.HSizePosZ(8, 8).VSizePosZ(8, 45));
+		Add(transcript_.HSizePosZ(8, 8).VSizePosZ(8, 132));
+		Add(composer_.HSizePosZ(8, 8).BottomPosZ(8, 72));
+		Add(status_.HSizePosZ(8, 8).BottomPosZ(108, 24));
+		header_.SetText("Thread: SweAgent");
+		UpdateNavigation(false);
+		Add(header_); Add(navigation_);
+		history_scroll_.Attach(transcript_); Add(history_scroll_);
+		String error;
+		if(!fake_) AuthStore::LoadSettings(config_, error);
+		if(!work.IsEmpty()) config_.workspace_dir = work;
+		else if(config_.workspace_dir.IsEmpty() || config_.workspace_dir == ".") config_.workspace_dir = GetCurrentDirectory();
+		if(fake_) { config_.model_name = "fake/model"; config_.provider_endpoint = "http://127.0.0.1/fake"; }
+		String catalog = fake_ ? AppendFileName(work, "catalog.json") : String();
+		Function<LlmProvider*(const AgentSessionInfo&)> factory;
+		if(fake_) factory = [this](const AgentSessionInfo& info) -> LlmProvider* {
+			String reply = info.name + " answer";
+			if(viewport_test_) {
+				reply.Clear();
+				for(int i = 0; i < 40; i++) reply << Format("History line %02d\n", i);
+			}
+			if(markdown_test_) reply = "# Title\n\nA **bold** and [link](https://x.test).\n```sh\necho hello\n```\n";
+			auto p = std::make_unique<SessionReplayProvider>(reply);
+			if(markdown_test_) { p->markdown_chunks = true; p->hold_second.store(true); }
+			p->hold.store(true); SessionReplayProvider* raw = p.get();
+			providers_.push_back(std::move(p)); fake_by_name_.GetAdd(info.name) = raw; return raw;
+		};
+		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), AgentSessionToolPolicy::NO_TOOLS,
+		                                                AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
+		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
+		s_session_window = this; Ctrl::InstallKeyHook(SessionKeyHook);
+		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::InstallMouseHook(SessionPointerHook);
+		ShowList();
+		if(!runtime_->IsBrokerReady()) status_.SetText("Session broker unavailable; close the other owner");
+		else if(!error.IsEmpty()) status_.SetText("Settings warning: " + error);
+	}
+	bool HandleKey(dword key) {
+		if(details_ && key == K_TAB && composer_.HasFocus()) {
+			composer_.RemoveSelection();
+			int pos = composer_.GetCursor();
+			composer_.Insert(pos, "\t");
+			composer_.SetCursor(pos + 1);
+			if(markdown_test_ && String(~composer_).Find('\t') >= 0)
+				status_.SetText("Composer tab inserted");
+			return true;
+		}
+		if(details_ && key == K_ESCAPE) {
+			if(composer_.HasFocus()) { transcript_.SetFocus(); status_.SetText("What can I help with? | Focus: transcript"); UpdateNavigation(true); }
+			else ShowList();
+			return true;
+		}
+		if(details_ && key == 'i' && transcript_.HasFocus()) {
+			composer_.SetFocus(); status_.SetText("What can I help with? | Focus: composer"); UpdateNavigation(false); return true;
+		}
+		if(details_ && key == K_CTRL_D) {
+			if(IsSessionBusy()) status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
+			else Send();
+			return true;
+		}
+		SessionKeyAction action = ResolveSessionKey(details_, IsSessionBusy(), key);
+		if(action == SessionKeyAction::FOCUS_TRANSCRIPT) {
+			transcript_.SetFocus(); status_.SetText("What can I help with? | Focus: transcript"); UpdateNavigation(true); return true;
+		}
+		if(action == SessionKeyAction::FOCUS_COMPOSER) {
+			composer_.SetFocus(); status_.SetText("What can I help with? | Focus: composer"); UpdateNavigation(false); return true;
+		}
+		if(action == SessionKeyAction::REJECT_BUSY_INPUT) {
+			status_.SetText("Busy: draft preserved; wait or stop with F6 before sending."); return true;
+		}
+		if(action == SessionKeyAction::SEND) { Send(); return true; }
+		if(action == SessionKeyAction::STOP) {
+			if(fake_) {
+				AgentSessionInfo info;
+				if(runtime_->GetInfo(selected_id_, info)) {
+					int i = fake_by_name_.Find(info.name);
+					if(i >= 0) fake_by_name_[i]->hold.store(false);
+				}
+			}
+			else {
+				String error;
+				if(!runtime_->Pause(selected_id_, error)) status_.SetText("Stop failed: " + error);
+			}
+			return true;
+		}
+		if(key == K_F10) { Break(); return true; }
+		if(!details_ && key == K_F2) { CreateSession(); return true; }
+		if(!details_ && key == K_F3) { OpenSession(); return true; }
+		if(!details_ && key == K_F7) { selected_--; UpdateList(); return true; }
+		if(!details_ && key == K_F8) { selected_++; UpdateList(); return true; }
+		if(!details_ && key == K_F9) { ImportSession(); return true; }
+		if(!details_ && fake_ && key == K_F11) {
+			Vector<AgentSessionInfo> items = runtime_->List();
+			if(!items.IsEmpty() && selected_ < items.GetCount()) {
+				String error;
+				if(!runtime_->Pause(items[selected_].id, error) ||
+				   !runtime_->Send(items[selected_].id, "Prompt " + items[selected_].name, error))
+					status_.SetText("Queue failed: " + error);
+			}
+			return true;
+		}
+		if(details_ && key == K_F4) { ShowList(); return true; }
+		if(details_ && (key == K_F7 || key == K_F8)) {
+			if(key == K_F7) transcript_.PageUpView(); else transcript_.EndView();
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(selected_id_, info)) status_.SetText(SessionStatus(info));
+			return true;
+		}
+		if(details_ && fake_ && key == K_F9) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(selected_id_, info)) {
+				int i = fake_by_name_.Find(info.name);
+				if(i >= 0) {
+					fake_by_name_[i]->fail.store(true);
+					composer_.Set(String("Trigger fake failure"));
+					Send();
+				}
+			}
+			return true;
+		}
+		if(details_ && markdown_test_ && key == K_F12) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(selected_id_, info)) {
+				int i = fake_by_name_.Find(info.name);
+				if(i >= 0) fake_by_name_[i]->hold_second.store(false);
+			}
+			return true;
+		}
+		if(details_ && viewport_test_ && key == K_F11) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(selected_id_, info)) {
+				int i = fake_by_name_.Find(info.name);
+				if(i >= 0) {
+					fake_by_name_[i]->hold.store(true);
+					composer_.Set(String("Viewport update"));
+					Send();
+				}
+			}
+			return true;
+		}
+		return false;
+	}
+	~SessionWindow() override {
+		// In viewport replay, queue a real update immediately before closing so
+		// the post-destruction event-loop drain verifies the lifetime guard.
+		if(viewport_test_ && runtime_ && !selected_id_.IsEmpty()) {
+			OnChanged(selected_id_);
+			PostCallback([] { s_late_callback_runs.fetch_add(1); });
+		}
+		alive_->store(false); Ctrl::DeinstallKeyHook(SessionKeyHook);
+		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::DeinstallMouseHook(SessionPointerHook);
+		s_session_window = nullptr;
+		if(runtime_) runtime_->Shutdown();
+	}
+};
+
+static bool SessionKeyHook(Ctrl*, dword key, int) {
+	return s_session_window && s_session_window->HandleKey(key);
+}
+
+static bool SessionPointerHook(Ctrl *ctrl, bool, int event, Point p, int, dword)
+{
+	String path = GetEnv("SWEAGENT_POINTER_LOG");
+	if(!ctrl || path.IsEmpty()) return false;
+	const char *name = event == Ctrl::LEFTDOWN ? "down" : event == Ctrl::LEFTUP ? "up" :
+	                   event == Ctrl::MOUSEMOVE && GetMouseLeft() ? "motion" : nullptr;
+	if(name) {
+		Point xy = ctrl->GetScreenRect().TopLeft() + p;
+		Size cs = TuiCellSize();
+		SaveFile(path, LoadFile(path) + Format("%s %d,%d\n", name, xy.x / cs.cx, xy.y / cs.cy));
+	}
+	return false;
+}
+
+static bool RunViewportFormatTests()
+{
+	bool stream_reconcile = ReconcileStreamedText("", "hello") == "hello" &&
+	                        ReconcileStreamedText("hel", "hello") == "lo" &&
+	                        ReconcileStreamedText("hello", "hello").IsEmpty() &&
+	                        ReconcileStreamedText("hello world", "hello").IsEmpty();
+	bool ok = Check(stream_reconcile,
+	                "stream text reconciles with empty, partial and authoritative snapshots without duplication");
+	Conversation c;
+	int root = c.Add(-1, "user", "Show details").id;
+	int answer = c.Add(root, "assistant", "Working").id;
+	ConversationMessage& msg = c.Get(answer);
+	msg.reasoning = "Reasoning preserved";
+	msg.finish = "tool_calls";
+	msg.usage.prompt_tokens = 7; msg.usage.completion_tokens = 3; msg.usage.total_tokens = 10;
+	ToolCall& call = msg.tool_calls.Add();
+	call.name = "example"; call.id = "call-42"; call.arguments = "{\"x\":1}";
+	int tool = c.AddToolResult(answer, "call-42", "paired observation").id;
+	int failed = c.Add(tool, "assistant", "partial reply").id;
+	c.Get(failed).error = "provider failed";
+	c.Add(root, "assistant", "unselected alternate");
+	c.SelectBranch(answer);
+	String rendered = SessionWindow::RenderSnapshotForTest(c);
+	ok &= Check(rendered.Find("Reasoning preserved") >= 0 &&
+	                rendered.Find("Tool call example [call-42]") >= 0 &&
+	                rendered.Find("{\"x\":1}") >= 0 &&
+	                rendered.Find("Tool result [call-42]: paired observation") >= 0 &&
+	                rendered.Find("Error: provider failed") >= 0 &&
+	                rendered.Find("Finish: tool_calls") >= 0 &&
+	                rendered.Find("Usage: 7 prompt + 3 completion = 10 tokens") >= 0 &&
+	                rendered.Find("unselected alternate") < 0,
+	                "snapshot rendering preserves branch, reasoning, paired tools, finish and usage");
+	if(ok) Cout() << "VIEWPORT_FORMAT_PASS\n";
+	return ok;
+}
+
+static bool RunMarkdownGoldenTests()
+{
+	struct Fixture { const char *name; const char *source; int width; };
+	const Fixture cases[] = {
+		{"headings", "# Heading\n## Subheading\n", 80},
+		{"inline", "A **strong** and *soft* [site](https://x.test) and `x*y`.\n", 80},
+		{"lists", "- alpha beta gamma\n+ delta\n1. first\n", 12},
+		{"fence", "```cpp\nint x = 1;\n``` \n", 80},
+		{"fence-narrow", "```\nabcdefghijkl\n```\n", 10},
+		{"partial", "before\n```cpp\nint x = 1;\n", 80},
+		{"malformed", "broken [link](https://x and **open\n", 80},
+		{"unicode", "A界 e\xCC\x81 日\n", 6},
+		{"control", "plain \x1b[31m\n", 80},
+		{"stream-open", "Intro\n```sh\necho hello", 80},
+		{"stream-closed", "Intro\n```sh\necho hello\n```\n", 80},
+		{"plain", "plain text remains unchanged\nsecond line\n", 80},
+	};
+	String dir = GetEnv("SWEAGENT_MARKDOWN_GOLDENS");
+	if(dir.IsEmpty()) dir = AppendFileName(GetCurrentDirectory(), "examples/SweAgentTui/markdown-goldens");
+	bool ok = true;
+	for(const Fixture& test : cases) {
+		String path = AppendFileName(dir, String(test.name) + ".txt");
+		String actual = RenderTuiMarkdown(test.source, test.width);
+		String expected = LoadFile(path);
+		bool match = FileExists(path) && actual == expected && actual == RenderTuiMarkdown(test.source, test.width);
+		String description = String("Markdown golden ") + test.name;
+		ok &= Check(match, ~description);
+		if(!match) Cerr() << "actual " << test.name << ":\n" << actual << "\n";
+		int cells = 0;
+		for(wchar ch : ToUnicode(actual, CHARSET_UTF8)) {
+			if(ch == '\n') { ok &= Check(cells <= test.width, "Markdown line fits cell width"); cells = 0; }
+			else cells += max(0, GetCharWidth(ch));
+		}
+		ok &= Check(cells <= test.width, "Markdown final line fits cell width");
+	}
+	if(ok) Cout() << "MARKDOWN_GOLDEN_PASS\n";
+	return ok;
+}
+
+static int FindArgument(const Vector<String>& arguments, const String& wanted)
+{
+	for(int i = 0; i < arguments.GetCount(); i++)
+		if(arguments[i] == wanted)
+			return i;
+	return -1;
+}
+
+GUI_APP_MAIN
+{
+	const Vector<String>& arguments = CommandLine();
+	if(FindArgument(arguments, "--test-markdown") >= 0) {
+		SetExitCode(RunMarkdownGoldenTests() ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test-viewport") >= 0) {
+		SetExitCode(RunViewportFormatTests() ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test-sessions") >= 0) {
+		bool ok = RunFakeSessionTests();
+		if(ok) Cout() << "SESSION_TEST_PASS\n";
+		SetExitCode(ok ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test") >= 0) {
+		SetExitCode(RunFakeAgentTests() ? 0 : 1);
+		return;
+	}
+	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
+	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
+	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay;
+	bool replay = FindArgument(arguments, "--replay") >= 0;
+	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
+	if(!smoke) {
+		String work = sessions_replay ? NewTestWorkspace() : GetEnv("SWEAGENT_WORKSPACE");
+		if(sessions_replay) RealizeDirectory(work);
+		{ SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay); window.Run(); }
+		if(viewport_replay) {
+			for(int i = 0; i < 10; i++) {
+				Sleep(5);
+				Ctrl::ProcessEvents();
+			}
+			if(s_late_callback_runs.load() != 0) {
+				Cerr() << "VIEWPORT_TEARDOWN_FAIL\n";
+				SetExitCode(1);
+			}
+			else Cout() << "VIEWPORT_TEARDOWN_PASS\n";
+		}
+		if(sessions_replay) DeleteFolderDeep(work);
+		return;
+	}
+	String smoke_workspace;
+	if(smoke) {
+		smoke_workspace = NewTestWorkspace();
+		RealizeDirectory(smoke_workspace);
+	}
+	bool smoke_ok = false;
+	{
+		SweAgentTuiWindow window(smoke, smoke_workspace, replay);
+		window.Run();
+		if(smoke)
+			smoke_ok = window.SmokeSucceeded();
+	}
+	if(smoke) {
+		DeleteFolderDeep(smoke_workspace);
+		if(smoke_ok)
+			Cout() << "TUI_SMOKE_PASS\n";
+		else {
+			Cerr() << "TUI_SMOKE_FAIL\n";
+			SetExitCode(1);
+		}
+	}
+}
