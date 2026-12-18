@@ -32,11 +32,21 @@ struct AgentSessionRuntime::RuntimeSession {
 	RuntimeSession() : agent(20) {}
 };
 
+// SWEAGENT_BROKER_SOCKET overrides the broker socket path so isolated test runs
+// do not collide with a live instance owning the default <catalog>/agent-runtime/sessions.sock.
+static String ResolveBrokerSocketPath(const String& catalog_path)
+{
+	String override_path = GetEnv("SWEAGENT_BROKER_SOCKET");
+	if(!override_path.IsEmpty())
+		return override_path;
+	return AppendFileName(AppendFileName(GetFileFolder(catalog_path), "agent-runtime"), "sessions.sock");
+}
+
 AgentSessionRuntime::AgentSessionRuntime(
 	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory,
 	AgentSessionToolPolicy tool_policy, AgentSessionTextStreamPolicy stream_policy)
 	: catalog_path_(catalog_path.IsEmpty() ? ConfigFile("neutral_agent_sessions.json") : catalog_path),
-	  broker_path_(AppendFileName(AppendFileName(GetFileFolder(catalog_path_), "agent-runtime"), "sessions.sock")),
+	  broker_path_(ResolveBrokerSocketPath(catalog_path_)),
 	  tool_policy_(tool_policy), stream_policy_(stream_policy)
 {
 	WhenProvider = pick(provider_factory);
