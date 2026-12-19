@@ -63,3 +63,9 @@ python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --negativ
 ```
 
 The golden test reads `examples/SweAgentTui/markdown-goldens` relative to the checkout root; `SWEAGENT_MARKDOWN_GOLDENS` can specify another directory. Twelve package fixtures cover the experimental formatter. The session replay holds an unclosed streamed fence, releases its closing chunk, checks that the final answer occurs once, exercises Ctrl-D, Esc, `i`, selection and resizes, and compares two complete artifact trees.
+
+## Themes (Task40)
+
+`Theme.h` holds the whole theme layer: one `Theme` table of semantic roles (`text`, `user_label`, `assistant_label`, `assistant_text`, `code_text`, `header_bg`, `header_text`, `status_bg`, `status_text`, `nav_bg`, `nav_text`, `nav_key`). Each role is a color plus bold, underline and italic flags; a Null color inherits the widget's Chameleon ink or paper. A theme is only the values of that table in `Theme.cpp`; painting code looks up roles and never tests the theme name, so the same table serves GUI and TUI builds. Colors may be `Color::Special(n)` ANSI slots or RGB, which the TUI backend maps to the terminal's color capability.
+
+`--theme noctium` (default) reproduces the earlier palette-slot look exactly; `--theme kilo` uses the truecolor values from the kilo 7.9.0 captures. An unknown or missing name prints the available themes and exits with code 2. With the default theme, all replay variants are byte-identical to the pre-theme build.
