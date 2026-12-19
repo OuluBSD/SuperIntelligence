@@ -32,11 +32,22 @@ struct PopupSpec {
 	int            min_width = 0; // minimum content width in cells
 	int            spare_rows = 0; // empty rows below the input row (noctium's name/search boxes have one)
 	String         initial;        // starting text of the input row, selected so typing replaces it
+	int            focus = 0;      // row focused first (noctium focuses the current value of a yes/no question)
+	// A long list scrolls: the box is at most the screen height - 2 (noctium's model chooser).
+	// Up on the first row wraps to the last; PgUp/PgDn/Home/End move by pages.
+	bool           tall = false;
+	// Typing filters the rows (case-insensitive substring); the query is shown in the
+	// blank row below the message, Backspace edits it and ESC clears it before cancelling.
+	bool           search = false;
+	// Noctium's question box: 4 cells smaller than the screen in each direction, the
+	// message hard-wrapped one cell before the right border, the rows at the bottom.
+	bool           fill = false;
 
 	PopupSpec() = default;
 	PopupSpec(const PopupSpec& o) : id(o.id), message(o.message), rows(clone(o.rows)),
 	                                input(o.input), masked(o.masked), min_width(o.min_width),
-	                                spare_rows(o.spare_rows), initial(o.initial) {}
+	                                spare_rows(o.spare_rows), initial(o.initial), focus(o.focus),
+	                                tall(o.tall), search(o.search), fill(o.fill) {}
 };
 
 struct PopupResult : Moveable<PopupResult> {
@@ -46,8 +57,16 @@ struct PopupResult : Moveable<PopupResult> {
 
 using PopupRunner = Function<PopupResult (const PopupSpec&)>;
 
-// The box size in cells, border included.
-Size PopupBoxCells(const PopupSpec& spec);
+// The screen (TUI) or the active window (GUI) in cells; tall and fill boxes follow it.
+Size PopupScreenCells();
+
+// The box size in cells, border included. `screen` limits tall boxes and sizes fill
+// boxes; Size(0, 0) means no screen (tall boxes keep their natural height).
+Size PopupBoxCells(const PopupSpec& spec, Size screen = Size(0, 0));
+// The message lines as shown (fill boxes wrap them).
+Vector<String> PopupMessageLines(const PopupSpec& spec, Size screen = Size(0, 0));
+// Row indexes whose text contains `query`, case-insensitive (all for an empty query).
+Vector<int> FilterPopupRows(const Vector<String>& rows, const String& query);
 
 // A modal, frameless TopWindow with a bordered box. ESC cancels, Up/Down move
 // between rows, Enter (or Space) picks the focused row or accepts the input.
@@ -66,14 +85,21 @@ class PopupBox : public TopWindow {
 	struct Input : EditString {
 		void Paint(Draw& w) override;
 	};
-	PopupSpec  spec_;
-	Text       text_;
-	Array<Row> rows_;
-	Input      input_;
-	Size       cells_;
+	PopupSpec   spec_;
+	Text        text_;
+	Text        query_line_;
+	Array<Row>  rows_;      // visible row slots; a tall list scrolls through them
+	Input       input_;
+	Size        cells_;
+	Vector<int> items_;     // spec rows shown (all, or those matching the query)
+	int         top_ = 0;   // first item in the first slot
+	int         cursor_ = 0; // focused item
+	String      query_;
 
-	void Pick(int i);
-	void Move(int delta);
+	void Pick(int slot);
+	void Move(int delta, bool wrap = true);
+	void ShowItems();
+	void Filter();
 
 public:
 	explicit PopupBox(const PopupSpec& spec);

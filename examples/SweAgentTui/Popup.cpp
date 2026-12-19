@@ -77,20 +77,78 @@ static int Cells(const String& utf8)
 	return ToUnicode(utf8, CHARSET_UTF8).GetCount();
 }
 
-static Vector<String> MessageLines(const PopupSpec& spec)
+static const int ROW_CODE = 100; // Break codes for rows: clear of IDOK and IDCANCEL
+
+Size PopupScreenCells()
 {
-	return spec.message.IsEmpty() ? Vector<String>() : Split(spec.message, '\n', false);
+	Size cs = CellSize();
+#ifdef PLATFORM_TUI
+	(void)cs;
+	return TheTuiScreen().GetSize();
+#else
+	Ctrl *w = Ctrl::GetActiveWindow();
+	while(w && dynamic_cast<PopupBox *>(w) && w->GetOwner())
+		w = w->GetOwner()->GetTopCtrl();
+	Size area = w ? w->GetSize() : Ctrl::GetPrimaryWorkArea().GetSize();
+	return Size(area.cx / max(1, cs.cx), area.cy / max(1, cs.cy));
+#endif
 }
 
-Size PopupBoxCells(const PopupSpec& spec)
+static bool FillsScreen(const PopupSpec& spec, Size screen)
 {
-	Vector<String> lines = MessageLines(spec);
+	return spec.fill && screen.cx > 6 && screen.cy > 6;
+}
+
+Vector<String> PopupMessageLines(const PopupSpec& spec, Size screen)
+{
+	Vector<String> lines = spec.message.IsEmpty() ? Vector<String>() : Split(spec.message, '\n', false);
+	if(!FillsScreen(spec, screen))
+		return lines;
+	// Hard wrap, as in noctium's question box ("...from OpenRout" / "er)").
+	int width = max(1, screen.cx - 4 - 3);
+	Vector<String> wrapped;
+	for(const String& line : lines) {
+		WString w = ToUnicode(line, CHARSET_UTF8);
+		if(w.IsEmpty())
+			wrapped.Add();
+		for(int i = 0; i < w.GetCount(); i += width)
+			wrapped.Add(FromUnicode(w.Mid(i, width), CHARSET_UTF8));
+	}
+	return wrapped;
+}
+
+Vector<int> FilterPopupRows(const Vector<String>& rows, const String& query)
+{
+	Vector<int> items;
+	WString q = ToLower(ToUnicode(query, CHARSET_UTF8));
+	for(int i = 0; i < rows.GetCount(); i++)
+		if(q.IsEmpty() || ToLower(ToUnicode(rows[i], CHARSET_UTF8)).Find(q) >= 0)
+			items.Add(i);
+	return items;
+}
+
+// Visible row slots: all rows, or as many as fit a tall box.
+static int VisibleRows(const PopupSpec& spec, Size screen)
+{
+	int n = spec.rows.GetCount();
+	if(!spec.tall || screen.cy <= 0 || n == 0)
+		return n;
+	int fixed = PopupMessageLines(spec, screen).GetCount() + 1 + 2; // message, blank row, border
+	return minmax(screen.cy - 2 - fixed, 1, n);
+}
+
+Size PopupBoxCells(const PopupSpec& spec, Size screen)
+{
+	if(FillsScreen(spec, screen))
+		return Size(screen.cx - 4, screen.cy - 4);
+	Vector<String> lines = PopupMessageLines(spec, screen);
 	int width = max(1, spec.min_width);
 	for(const String& line : lines)
 		width = max(width, Cells(line));
 	for(const String& row : spec.rows)
 		width = max(width, Cells(row));
-	int height = lines.GetCount() + (spec.rows.GetCount() ? 1 + spec.rows.GetCount() : 0) +
+	int rows = VisibleRows(spec, screen);
+	int height = lines.GetCount() + (rows ? 1 + rows : 0) +
 	             (spec.input ? 1 + max(0, spec.spare_rows) : 0);
 	return Size(width + 2, max(1, height) + 2);
 }
@@ -142,14 +200,15 @@ PopupBox::PopupBox(const PopupSpec& spec) : spec_(spec)
 {
 	const Theme& t = ActiveTheme();
 	FrameLess();
-	cells_ = PopupBoxCells(spec_);
+	Size screen = spec_.tall || spec_.fill ? PopupScreenCells() : Size(0, 0);
+	cells_ = PopupBoxCells(spec_, screen);
 	Size cs = CellSize();
 	SetRect(0, 0, cells_.cx * cs.cx, cells_.cy * cs.cy);
 	int width = cells_.cx - 2;
-	Vector<String> lines = MessageLines(spec_);
+	Vector<String> lines = PopupMessageLines(spec_, screen);
 	int y = 1;
 	if(lines.GetCount()) {
-		text_.SetText(spec_.message);
+		text_.SetText(Join(lines, "\n"));
 		Add(text_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, lines.GetCount() * cs.cy));
 		y += lines.GetCount();
 	}
@@ -166,39 +225,83 @@ PopupBox::PopupBox(const PopupSpec& spec) : spec_(spec)
 		Add(input_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, cs.cy));
 		y++;
 	}
-	if(spec_.rows.GetCount())
+	if(spec_.rows.GetCount()) {
+		if(spec_.search)
+			Add(query_line_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, cs.cy));
 		y++;
-	for(int i = 0; i < spec_.rows.GetCount(); i++) {
+	}
+	int visible = FillsScreen(spec_, screen) ? spec_.rows.GetCount() : VisibleRows(spec_, screen);
+	if(FillsScreen(spec_, screen))
+		y = cells_.cy - 1 - visible;
+	for(int i = 0; i < visible; i++) {
 		Row& row = rows_.Add();
 		row.box = this;
 		row.SetFrame(NullFrame());
-		row.SetLabel(spec_.rows[i]);
 		row.WhenAction = [=] { Pick(i); };
 		Add(row.LeftPos(cs.cx, width * cs.cx).TopPos((y + i) * cs.cy, cs.cy));
 	}
+	items_ = FilterPopupRows(spec_.rows, String());
+	cursor_ = minmax(spec_.focus, 0, max(0, items_.GetCount() - 1));
+	top_ = max(0, cursor_ - visible + 1);
+	if(spec_.search)
+		WantFocus();
 	if(spec_.input)
 		ActiveFocus(input_);
-	else if(rows_.GetCount())
-		ActiveFocus(rows_[0]);
+	ShowItems();
 }
 
-static const int ROW_CODE = 100; // Break codes for rows: clear of IDOK and IDCANCEL
-
-void PopupBox::Pick(int i)
+void PopupBox::ShowItems()
 {
-	Break(ROW_CODE + i);
+	int visible = rows_.GetCount();
+	top_ = minmax(top_, 0, max(0, items_.GetCount() - visible));
+	for(int i = 0; i < visible; i++) {
+		int item = top_ + i;
+		bool shown = item < items_.GetCount();
+		rows_[i].SetLabel(shown ? spec_.rows[items_[item]] : String());
+		rows_[i].Show(shown);
+		rows_[i].Refresh();
+	}
+	if(spec_.search)
+		query_line_.SetText(query_.IsEmpty() ? String() : "Search: " + query_);
+	if(spec_.input)
+		return;
+	int slot = cursor_ - top_;
+	if(slot >= 0 && slot < visible && cursor_ < items_.GetCount()) {
+		if(IsOpen())
+			rows_[slot].SetFocus();
+		else
+			ActiveFocus(rows_[slot]);
+	}
+	else if(IsOpen())
+		SetFocus();
 }
 
-void PopupBox::Move(int delta)
+void PopupBox::Filter()
 {
-	int n = rows_.GetCount();
+	items_ = FilterPopupRows(spec_.rows, query_);
+	cursor_ = top_ = 0;
+	ShowItems();
+}
+
+void PopupBox::Pick(int slot)
+{
+	int item = top_ + slot;
+	if(item >= 0 && item < items_.GetCount())
+		Break(ROW_CODE + items_[item]);
+}
+
+void PopupBox::Move(int delta, bool wrap)
+{
+	int n = items_.GetCount();
 	if(n == 0)
 		return;
-	int at = 0;
-	for(int i = 0; i < n; i++)
-		if(rows_[i].HasFocus())
-			at = i;
-	rows_[(at + delta + n) % n].SetFocus();
+	cursor_ = wrap ? (cursor_ + delta % n + n) % n : minmax(cursor_ + delta, 0, n - 1);
+	int visible = rows_.GetCount();
+	if(cursor_ < top_)
+		top_ = cursor_;
+	else if(cursor_ >= top_ + visible)
+		top_ = cursor_ - visible + 1;
+	ShowItems();
 }
 
 void PopupBox::Paint(Draw& w)
@@ -222,12 +325,41 @@ void PopupBox::Paint(Draw& w)
 bool PopupBox::Key(dword key, int count)
 {
 	if(key == K_ESCAPE) {
-		Break(IDCANCEL);
+		if(spec_.search && !query_.IsEmpty()) {
+			query_.Clear();
+			Filter();
+		}
+		else
+			Break(IDCANCEL);
 		return true;
 	}
 	if(key == K_UP || key == K_DOWN) {
 		Move(key == K_UP ? -1 : 1);
 		return true;
+	}
+	if(!spec_.input && rows_.GetCount() < spec_.rows.GetCount()) {
+		int page = max(1, rows_.GetCount() - 1);
+		switch(key) {
+		case K_PAGEUP:   Move(-page, false); return true;
+		case K_PAGEDOWN: Move(page, false); return true;
+		case K_HOME:     Move(-items_.GetCount(), false); return true;
+		case K_END:      Move(items_.GetCount(), false); return true;
+		}
+	}
+	if(spec_.search && !spec_.input) {
+		if(key == K_BACKSPACE) {
+			if(!query_.IsEmpty()) {
+				WString q = ToUnicode(query_, CHARSET_UTF8);
+				query_ = FromUnicode(q.Left(q.GetCount() - 1), CHARSET_UTF8);
+				Filter();
+			}
+			return true;
+		}
+		if(key > ' ' && key < K_CHAR_LIM && key != 127) {
+			query_ << FromUnicode(WString((wchar)key, 1), CHARSET_UTF8);
+			Filter();
+			return true;
+		}
 	}
 	if(key == K_ENTER && spec_.input) {
 		Break(IDOK);
@@ -244,7 +376,7 @@ PopupResult PopupBox::Run()
 		result.choice = 0;
 		result.input = ~input_;
 	}
-	else if(code >= ROW_CODE && code < ROW_CODE + rows_.GetCount())
+	else if(code >= ROW_CODE && code < ROW_CODE + spec_.rows.GetCount())
 		result.choice = code - ROW_CODE;
 	return result;
 }
