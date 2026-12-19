@@ -18,7 +18,9 @@ file
 	ThreadList.cpp,
 	ThreadList.h,
 	ThreadView.cpp,
-	ThreadView.h;
+	ThreadView.h,
+	ConfigMenu.cpp,
+	ConfigMenu.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

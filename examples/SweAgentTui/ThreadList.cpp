@@ -340,15 +340,6 @@ PopupSpec ConfigurationSpec()
 	return s;
 }
 
-PopupSpec NotAvailableSpec(const String& what)
-{
-	PopupSpec s;
-	s.id = "not-available";
-	s.message = what + " is not available yet.";
-	s.rows << "OK";
-	return s;
-}
-
 // ---- tests (run from --test-sessions) ----
 
 static bool Expect(bool condition, const char *message)

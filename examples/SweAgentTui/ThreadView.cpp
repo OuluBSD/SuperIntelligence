@@ -62,6 +62,8 @@ TurnProgress ConversationProgress(const Conversation& conversation, bool running
 		if(m.role == "assistant") {
 			p.requests++;
 			p.answering = true;
+			if(!m.reasoning.IsEmpty())
+				p.reasoning = m.reasoning;
 		}
 		else if(m.role == "tool")
 			p.tools++;
@@ -84,6 +86,25 @@ String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress
 		return String();
 	return "[time:" + AsString(max<int64>(0, turn_secs)) + "s req:" + AsString(progress.requests) +
 	       " tools:" + AsString(progress.tools) + "]";
+}
+
+String InputBarWithReasoning(const String& bar, const String& reasoning, int max_cells)
+{
+	String line;
+	for(const String& l : Split(reasoning, '\n'))
+		if(!TrimBoth(l).IsEmpty()) {
+			line = TrimBoth(l);
+			break;
+		}
+	if(line.IsEmpty())
+		return bar;
+	WString w = ToUnicode(line, CHARSET_UTF8);
+	for(int i = 0; i < w.GetCount(); i++)
+		if(w[i] < ' ')
+			w.Set(i, ' ');
+	if(w.GetCount() > max_cells)
+		w = w.Left(max(0, max_cells - 3)) + WString("...");
+	return bar + " " + FromUnicode(w, CHARSET_UTF8);
 }
 
 Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens)
@@ -318,6 +339,12 @@ bool RunThreadViewTests()
 	             InputBarRight(true, 2, ConversationProgress(c, false)) == "[time:2s req:1 tools:1]" &&
 	             InputBarRight(false, 2, p).IsEmpty(),
 	             "input bar texts follow the captures");
+	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
+	p = ConversationProgress(c, true);
+	ok &= Expect(InputBarWithReasoning("Processing(2s)...", p.reasoning) == "Processing(2s)... First step: list files." &&
+	             InputBarWithReasoning("Thinking(0s)...", String()) == "Thinking(0s)..." &&
+	             InputBarWithReasoning("x", String('r', 100), 10) == "x rrrrrrr...",
+	             "show-reasoning appends the first reasoning line of the turn, clipped");
 	Size pane(104, 54);
 	auto at = [&](const PopupSpec& s) { Size b = PopupBoxCells(s); return Rect(Point((pane.cx - b.cx) / 2, (pane.cy - b.cy) / 2), b); };
 	ok &= Expect(at(ThreadViewTipsSpec()) == RectC(14, 16, 75, 22), "thread view tips box is 75x22 at (14,16)");

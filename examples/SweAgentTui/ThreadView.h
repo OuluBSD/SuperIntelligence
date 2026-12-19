@@ -25,6 +25,7 @@ struct TurnProgress {
 	int  tools = 0;
 	int  tool_calls = 0;     // tool calls on the whole branch (for the first-time popup)
 	bool answering = false;  // text or a tool call has arrived in this turn
+	String reasoning;        // the latest reasoning of this turn's assistant messages
 };
 TurnProgress ConversationProgress(const Conversation& conversation, bool running);
 
@@ -33,6 +34,9 @@ TurnProgress ConversationProgress(const Conversation& conversation, bool running
 // the right, before the O₂ end cap.
 String InputBarText(bool running, bool answering, int64 phase_secs);
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress);
+// Preferences "Show reasoning in input pane while running": the bar text followed by
+// the first line of the turn's latest reasoning (at most `max_cells` cells of it).
+String InputBarWithReasoning(const String& bar, const String& reasoning, int max_cells = 80);
 
 // Footer hints as alternating label and key segments. History focus adds
 // Workspace:w and Rename:n. A non-empty token counter follows the hints.

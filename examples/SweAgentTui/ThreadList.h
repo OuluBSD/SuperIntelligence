@@ -88,7 +88,6 @@ PopupSpec NewThreadSpec();
 PopupSpec SearchThreadsSpec();
 PopupSpec FirstThreadSpec();
 PopupSpec ConfigurationSpec();
-PopupSpec NotAvailableSpec(const String& what);
 
 bool RunThreadListTests();
 

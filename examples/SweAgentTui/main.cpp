@@ -11,6 +11,7 @@
 #include "StartFlow.h"
 #include "ThreadList.h"
 #include "ThreadView.h"
+#include "ConfigMenu.h"
 
 using namespace Upp;
 
@@ -1106,6 +1107,7 @@ class SessionWindow : public TopWindow {
 	bool tips_shown_ = false, started_shown_ = false, running_shown_ = false, running_pending_ = false;
 	VectorMap<String, int> known_tool_calls_;
 	VectorMap<String, int64> turn_start_, answer_start_;
+	TuiConfig prefs_; // Preferences from sweagenttui.json (reloaded after the configuration menu)
 	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
 	String StatusFor(const AgentSessionInfo& info) const {
@@ -1178,7 +1180,7 @@ class SessionWindow : public TopWindow {
 		PopupResult r = ShowPopup(NewThreadSpec());
 		String name = TrimBoth(r.input), id, error;
 		if(r.choice < 0 || name.IsEmpty()) return;
-		if(!runtime_->Create(name, config_, id, error)) { message_ = "Create failed: " + error; UpdateList(); return; }
+		if(!runtime_->Create(name, config_, id, error)) { message_ = CreateError(error); UpdateList(); return; }
 		UpdateList(id);
 		if(first && !IsHelpDismissed("first-thread") && ShowPopup(FirstThreadSpec()).choice == 1)
 			DismissHelp("first-thread");
@@ -1197,12 +1199,27 @@ class SessionWindow : public TopWindow {
 			message_ = (archive ? "Archive failed: " : "Unarchive failed: ") + error;
 		UpdateList(id);
 	}
+	String CreateError(const String& error) const {
+		return "Create failed: " + error + (config_.model_name.IsEmpty() ? " (press c, LLM config, Model)" : "");
+	}
+	// 'c': noctium's configuration menus. The SweAgent settings they change apply to
+	// new threads and to idle threads that still follow the previous model or effort.
 	void Configure() {
-		// Placeholder until the configuration screens exist (SI Task 44).
-		PopupSpec spec = ConfigurationSpec();
-		PopupResult r = ShowPopup(spec);
-		if(r.choice >= 0 && r.choice < spec.rows.GetCount() - 1)
-			ShowPopup(NotAvailableSpec(spec.rows[r.choice]));
+		AgentConfig before, after;
+		String error;
+		AuthStore::LoadSettings(before, error);
+		RunConfigMenu([this](const PopupSpec& spec) { return ShowPopup(spec); });
+		prefs_ = LoadTuiConfig();
+		AuthStore::LoadSettings(after, error);
+		if(!fake_) { // fake-provider replays keep their fake endpoint and model
+			config_.provider_endpoint = after.provider_endpoint;
+			config_.api_key = after.api_key;
+			config_.model_name = after.model_name;
+			config_.thinking_effort = after.thinking_effort;
+			config_.mode = after.mode;
+			ApplyConfigToSessions(*runtime_, before, after);
+		}
+		UpdateList();
 	}
 	static TranscriptPresentation FormatTranscript(const Conversation& conversation, int width = 70,
                                    int override_id = -1, const String& override_text = String()) {
@@ -1271,7 +1288,10 @@ class SessionWindow : public TopWindow {
 		int64 start = turn_start_.Get(info.id, now);
 		if(running && progress.answering && answer_start_.Find(info.id) < 0) answer_start_.Add(info.id, now);
 		int64 phase = progress.answering ? answer_start_.Get(info.id, now) : start;
-		status_.SetText(InputBarText(running, progress.answering, now - phase));
+		String bar = InputBarText(running, progress.answering, now - phase);
+		if(running && prefs_.show_reasoning)
+			bar = InputBarWithReasoning(bar, progress.reasoning);
+		status_.SetText(bar);
 		status_.Right(InputBarRight(running, now - start, progress));
 	}
 	void UpdateSelectedStatus(const String& suffix = String()) {
@@ -1320,7 +1340,7 @@ class SessionWindow : public TopWindow {
 		// F2: quick create with a default name (the n key asks for a name).
 		String id, error;
 		String name = Format("Session %d", runtime_->List().GetCount() + 1);
-		if(!runtime_->Create(name, config_, id, error)) { message_ = "Create failed: " + error; UpdateList(); return; }
+		if(!runtime_->Create(name, config_, id, error)) { message_ = CreateError(error); UpdateList(); return; }
 		UpdateList(id);
 	}
 	void ImportSession() {
@@ -1364,16 +1384,26 @@ class SessionWindow : public TopWindow {
 		int follow = view_follow_.Find(info.id);
 		if(saved >= 0 && follow >= 0 && !view_follow_[follow])
 			transcript_.RestoreView(view_positions_[saved]);
-		if(draft >= 0 && !drafts_[draft].composer_focus)
+		if(draft >= 0 ? !drafts_[draft].composer_focus : prefs_.default_focus == "history")
 			transcript_.SetFocus();
 		else
 			composer_.SetFocus();
 		UpdateNavigation(transcript_.HasFocus());
 		UpdateStatus(info);
-		if(!tips_shown_ && !IsHelpDismissed(THREAD_VIEW_HELP)) {
-			tips_shown_ = true;
+		bool tips = !tips_shown_ && !IsHelpDismissed(THREAD_VIEW_HELP);
+		// Preferences "Auto-prompt workspace setup when entering a thread": the 'w' flow
+		// for a thread without a linked workspace, after the tips (one callback, so the
+		// popups follow each other instead of nesting).
+		bool workspace = prefs_.auto_workspace_prompt && info.linked_workspace.IsEmpty();
+		if(tips || workspace) {
+			tips_shown_ |= tips;
 			auto guard = alive_;
-			PostCallback([this, guard] { if(guard->load() && details_) ShowHelpOnce(THREAD_VIEW_HELP, ThreadViewTipsSpec()); });
+			String id = info.id;
+			PostCallback([this, guard, tips, workspace, id] {
+				if(!guard->load() || !details_ || selected_id_ != id) return;
+				if(tips) ShowHelpOnce(THREAD_VIEW_HELP, ThreadViewTipsSpec());
+				if(workspace && details_ && selected_id_ == id) Workspace();
+			});
 		}
 	}
 	void RenameThread() {
@@ -1555,6 +1585,8 @@ public:
 		Add(header_); Add(navigation_);
 		history_scroll_.Attach(transcript_); Add(history_scroll_);
 		String error;
+		prefs_ = LoadTuiConfig();
+		if(fake_) SetModelCatalogNetwork(false); // replays read only the fake models file
 		if(!fake_) AuthStore::LoadSettings(config_, error);
 		if(!work.IsEmpty()) config_.workspace_dir = work;
 		else if(config_.workspace_dir.IsEmpty() || config_.workspace_dir == ".") config_.workspace_dir = GetCurrentDirectory();
@@ -1878,6 +1910,10 @@ GUI_APP_MAIN
 		SetExitCode(RunStartFlowTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-config") >= 0) {
+		SetExitCode(RunConfigTests() ? 0 : 1);
+		return;
+	}
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.
@@ -1891,6 +1927,8 @@ GUI_APP_MAIN
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
 	if(!smoke) {
+		if(start_flow_replay)
+			SetModelCatalogNetwork(false); // the replay's model step reads its fake models file
 		if(start_flow && !RunStartFlowUi())
 			return;
 		String work = sessions_replay ? NewTestWorkspace() : GetEnv("SWEAGENT_WORKSPACE");
