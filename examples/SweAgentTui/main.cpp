@@ -1,12 +1,26 @@
 #include <CtrlLib/CtrlLib.h>
 #include <SweAgent/SweAgent.h>
+#ifdef PLATFORM_TUI
 #include <CtrlCore/TuiFontSys.h>
 #include <CtrlCore/TuiDraw.h>
+#endif
 #include <TerminalCore/Cell.h>
 #include "Markdown.h"
 #include "Theme.h"
 
 using namespace Upp;
+
+// One character cell: the TUI backend's logical cell, or in a GUI build the
+// monospace font's advance and height, so the same layout code serves both.
+static Size CellSize()
+{
+#ifdef PLATFORM_TUI
+	return TuiCellSize();
+#else
+	Font f = Monospace();
+	return Size(max(1, f.GetAveWidth()), max(1, f.GetCy()));
+#endif
+}
 
 class ScriptedProvider : public LlmProvider {
 public:
@@ -493,11 +507,12 @@ public:
 	}
 	void Paint(Draw& w) override
 	{
+#ifdef PLATFORM_TUI
 		if(default_paper_) {
 			// DrawRect(Null) is transparent in CtrlCore; clear only visible cells
 			// through the TUI cell buffer so the terminal's default paper survives.
 			if(TuiDraw *tw = dynamic_cast<TuiDraw *>(&w)) {
-				Size cell = TuiCellSize(), screen = TheTuiScreen().GetSize();
+				Size cell = CellSize(), screen = TheTuiScreen().GetSize();
 				Point origin = tw->GetOffset();
 				for(int y = 0; y < GetSize().cy; y += cell.cy)
 					for(int x = 0; x < GetSize().cx; x += cell.cx) {
@@ -510,6 +525,10 @@ public:
 					}
 			}
 		}
+#else
+		if(default_paper_)
+			w.DrawRect(GetSize(), SColorPaper());
+#endif
 		DocEdit::Paint(w);
 		int y = 1 - int(sb);
 		int pos = 0;
@@ -533,7 +552,7 @@ public:
 					}
 					else {
 						if(p >= sell && p < selh) {
-							Size cell = TuiCellSize();
+							Size cell = CellSize();
 							w.DrawRect(0, y - 1, cell.cx, cell.cy, color[PAPER_SELECTED]);
 						}
 						w.DrawText(1, y, ~fmt.text + first, font, ink, 1, fmt.width + first);
@@ -555,22 +574,30 @@ public:
 	void Attach(TuiDocEdit& edit) { edit_ = &edit; edit.WhenViewportChanged = [this] { Refresh(); }; }
 	void Paint(Draw& w) override {
 		if(!edit_ || edit_->ScrollMaximum() <= 0) return;
+#ifdef PLATFORM_TUI
 		TuiDraw *tw = dynamic_cast<TuiDraw *>(&w);
 		if(!tw) return;
-		Size cs = TuiCellSize(), screen = TheTuiScreen().GetSize();
+		Size screen = TheTuiScreen().GetSize();
+		Point origin = tw->GetOffset();
+#endif
+		Size cs = CellSize();
 		int height = GetSize().cy / cs.cy;
 		if(height <= 0) return;
 		int track = max(1, height - 2), steps = max(1, track - 1);
 		int thumb = 1 + (int64)edit_->ScrollPosition() * steps / edit_->ScrollMaximum();
-		Point origin = tw->GetOffset();
 		for(int y = 0; y < height; y++) {
+			int chr = height >= 3 ? (y == 0 ? 0x25b2 : y == height - 1 ? 0x25bc : y == thumb ? 0x2588 : 0x2502)
+			                      : (y == min(height - 1, thumb) ? 0x2588 : 0x2502);
+#ifdef PLATFORM_TUI
 			int xcell = FloorDiv(origin.x, cs.cx), ycell = FloorDiv(origin.y + y * cs.cy, cs.cy);
 			if(xcell < 0 || ycell < 0 || xcell >= screen.cx || ycell >= screen.cy ||
 			   !w.IsPainting(0, y * cs.cy, cs.cx, cs.cy)) continue;
 			VTCell cell;
-			cell.chr = height >= 3 ? (y == 0 ? 0x25b2 : y == height - 1 ? 0x25bc : y == thumb ? 0x2588 : 0x2502)
-			                       : (y == min(height - 1, thumb) ? 0x2588 : 0x2502);
+			cell.chr = chr;
 			TheTuiScreen().Fill(RectC(xcell, ycell, 1, 1), cell);
+#else
+			w.DrawText(0, y * cs.cy, WString(chr, 1), Monospace(), SColorText());
+#endif
 		}
 	}
 };
@@ -917,19 +944,19 @@ public:
 			for(const char *token : tokens) {
 				int from = 0;
 				while((from = line.Find(token, from)) >= 0) {
-					int x = ToUnicode(line.Left(from), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
+					int x = ToUnicode(line.Left(from), CHARSET_UTF8).GetCount() * CellSize().cx;
 					w.DrawText(x, 0, ToUnicode(token, CHARSET_UTF8), key_->Apply(Monospace()), key_->Ink(text_ink));
 					from += (int)strlen(token);
 				}
 			}
 			int focus = line.Find("FocusInput:i");
 			if(focus >= 0) {
-				int x = ToUnicode(line.Left(focus + 11), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
+				int x = ToUnicode(line.Left(focus + 11), CHARSET_UTF8).GetCount() * CellSize().cx;
 				w.DrawText(x, 0, "i", key_->Apply(Monospace()), key_->Ink(text_ink));
 			}
 		}
-		if(endcap_ && GetSize().cx >= 2 * TuiCellSize().cx)
-			w.DrawText(GetSize().cx - 2 * TuiCellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), text_font, text_ink);
+		if(endcap_ && GetSize().cx >= 2 * CellSize().cx)
+			w.DrawText(GetSize().cx - 2 * CellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), text_font, text_ink);
 	}
 };
 
@@ -1057,7 +1084,7 @@ class SessionWindow : public TopWindow {
 	void RefreshConversation(bool initial = false) {
 		Conversation snapshot;
 		if(!selected_id_.IsEmpty() && runtime_->GetConversation(selected_id_, snapshot)) {
-			Size cell = TuiCellSize();
+			Size cell = CellSize();
 			int width = cell.cx > 0 ? max(2, transcript_.GetSize().cx / cell.cx - 11) : 70;
 			String streamed, snapshot_answer, remainder;
 			int answer_id = -1, override_id = -1;
@@ -1238,7 +1265,7 @@ public:
 	static String RenderSnapshotForTest(const Conversation& conversation) { return FormatTranscript(conversation).text; }
 	void Layout() override {
 		TopWindow::Layout();
-		Size cs = TuiCellSize(), sz = GetSize();
+		Size cs = CellSize(), sz = GetSize();
 		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
 		header_.SetRect(0, 0, sz.cx, row);
 		list_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
@@ -1433,7 +1460,7 @@ static bool SessionPointerHook(Ctrl *ctrl, bool, int event, Point p, int, dword)
 	                   event == Ctrl::MOUSEMOVE && GetMouseLeft() ? "motion" : nullptr;
 	if(name) {
 		Point xy = ctrl->GetScreenRect().TopLeft() + p;
-		Size cs = TuiCellSize();
+		Size cs = CellSize();
 		SaveFile(path, LoadFile(path) + Format("%s %d,%d\n", name, xy.x / cs.cx, xy.y / cs.cy));
 	}
 	return false;
