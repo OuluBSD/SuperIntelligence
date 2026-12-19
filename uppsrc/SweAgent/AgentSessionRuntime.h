@@ -102,6 +102,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	bool needs_review = false;
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
+	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -111,7 +112,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
-	  linked_workspace(o.linked_workspace) {}
+	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -133,6 +134,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		needs_review = o.needs_review;
 		archived = o.archived;
 		linked_workspace = o.linked_workspace;
+		thinking_effort = o.thinking_effort;
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -156,7 +158,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("accessed", accessed)
 		    ("needs_review", needs_review)
 		    ("archived", archived)
-		    ("linked_workspace", linked_workspace);
+		    ("linked_workspace", linked_workspace)
+		    ("thinking_effort", thinking_effort);
 	}
 };
 
@@ -238,6 +241,9 @@ public:
 	bool Pause(const String& id, String& error);
 	bool Resume(const String& id, bool approve_pending, String& error);
 	bool SetModel(const String& id, const String& model, String& error);
+	// Reasoning effort for the session's next requests (AgentConfig::thinking_effort:
+	// 0 = model default, 1 low, 2 medium, 3 high). Rejected while the session runs.
+	bool SetThinkingEffort(const String& id, int effort, String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
 	// Catalog order. include_archived = false hides archived sessions.

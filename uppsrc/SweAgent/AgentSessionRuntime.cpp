@@ -125,6 +125,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.api_key = info.api_key_reference;
 	agent.config.model_name = info.model_name;
 	agent.config.use_environment_model = false;
+	agent.config.thinking_effort = info.thinking_effort;
 	agent.config.max_steps = info.max_steps;
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt =
@@ -141,6 +142,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->provider.api_key = info.api_key_reference;
 	session->provider.allow_text_action_fallback = false;
 	session->provider.timeout_secs = agent.config.timeout_secs;
+	session->provider.thinking_effort = info.thinking_effort;
 	LlmProvider* provider = WhenProvider ? WhenProvider(info) : nullptr;
 	agent.SetProvider(provider ? provider : &session->provider);
 	agent.max_steps = info.max_steps;
@@ -309,6 +311,7 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
+	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -370,6 +373,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
+	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -748,6 +752,43 @@ bool AgentSessionRuntime::SetModel(const String& id, const String& model, String
 			error = "failed to persist model selection";
 			return false;
 		}
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::SetThinkingEffort(const String& id, int effort, String& error)
+{
+	if(effort < 0 || effort > 3) {
+		error = "thinking effort must be 0 (model default), 1 (low), 2 (medium) or 3 (high)";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" ||
+		   session->agent.running.load()) {
+			error = "thinking effort cannot be changed while this agent is running";
+			return false;
+		}
+		if(session->info.thinking_effort == effort)
+			return true;
+		int old = session->info.thinking_effort;
+		int64 old_updated = session->info.updated;
+		session->info.thinking_effort = effort;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.thinking_effort = old;
+			session->info.updated = old_updated;
+			error = "failed to persist thinking effort";
+			return false;
+		}
+		session->agent.config.thinking_effort = effort;
+		session->provider.thinking_effort = effort;
 	}
 	Notify(id);
 	return true;

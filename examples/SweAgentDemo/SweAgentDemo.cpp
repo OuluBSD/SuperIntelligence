@@ -4806,6 +4806,114 @@ static bool RunTest47()
 	return success;
 }
 
+static bool RunTest48()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 48: Session Model and Thinking Effort       ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_effort_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/effort";
+	config.thinking_effort = 2;
+	config.max_steps = 3;
+	ToolPolicyMockProvider provider;
+	HoldingMockProvider held;
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Held" ? static_cast<LlmProvider*>(&held) : static_cast<LlmProvider*>(&provider);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig no_model = config;
+		no_model.model_name.Clear();
+		error.Clear();
+		check(!runtime.Create("NoModel", no_model, a, error) && error.Find("model") >= 0,
+		      "a session without a model is rejected");
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Held", config, b, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.thinking_effort == 2, "Create takes the config's thinking effort");
+		check(runtime.SetThinkingEffort(a, 3, error) && runtime.GetInfo(a, info) && info.thinking_effort == 3,
+		      "SetThinkingEffort changes an idle session");
+		check(runtime.SetThinkingEffort(a, 0, error) && runtime.GetInfo(a, info) && info.thinking_effort == 0,
+		      "0 returns to the model default");
+		error.Clear();
+		check(!runtime.SetThinkingEffort(a, 4, error) && !error.IsEmpty() &&
+		      !runtime.SetThinkingEffort(a, -1, error), "out-of-range levels are rejected");
+		check(!runtime.SetThinkingEffort("no-such-session", 1, error), "an unknown session is rejected");
+		check(runtime.SetModel(a, "test/other", error) && runtime.GetInfo(a, info) && info.model_name == "test/other",
+		      "SetModel changes an idle session's model");
+		check(runtime.Send(b, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		error.Clear();
+		check(held.entered.load() && !runtime.SetThinkingEffort(b, 1, error) && error.Find("running") >= 0,
+		      "a running session's effort cannot be changed");
+		check(!runtime.SetModel(b, "test/other", error), "a running session's model cannot be changed");
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(b, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.SetThinkingEffort(b, 1, error), "the idle session's effort can change");
+		check(runtime.SetThinkingEffort(a, 3, error), "effort set before reload");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo ia, ib;
+		check(runtime.GetInfo(a, ia) && ia.thinking_effort == 3 && ia.model_name == "test/other" &&
+		      runtime.GetInfo(b, ib) && ib.thinking_effort == 1,
+		      "effort and model survive a catalog reload");
+		Value saved = ParseJSON(LoadFile(catalog));
+		check(saved["sessions"][0]["thinking_effort"] == 3, "thinking_effort is written to the catalog");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before thinking_effort existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.thinking_effort == 0,
+		      "an old catalog loads with the model default effort");
+		check(runtime.SetThinkingEffort("old-session", 2, error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["thinking_effort"] == 2,
+		      "the effort of an old catalog entry is written");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 48 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -4977,6 +5085,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 48) {
+			bool success = RunTest48();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 47) {
 			bool success = RunTest47();
 			SetExitCode(success ? 0 : 1);
