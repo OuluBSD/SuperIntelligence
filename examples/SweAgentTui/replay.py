@@ -21,14 +21,16 @@ parser.add_argument('--thread-list', action='store_true',
                     help='walk the noctium thread list at 104x54: new, search, archive, unarchive, configuration')
 parser.add_argument('--thread-view', action='store_true',
                     help='walk the noctium thread view at 104x54: tips, send, popups, tokens, rename, workspace')
+parser.add_argument('--config', action='store_true',
+                    help='walk the noctium configuration menus at 104x54: LLM config, model chooser, preferences, security')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view)) > 1:
-    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list and --thread-view '
-                 'are separate cases')
-WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list or args.thread_view else (80, 25)
+        args.thread_view, args.config)) > 1:
+    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view and '
+                 '--config are separate cases')
+WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list or args.thread_view or args.config else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
@@ -39,6 +41,30 @@ repo = root / 'repo'
 if args.thread_view:
     repo.mkdir()
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+# The model ids of noctium's OpenRouter chooser (150536.201, 150620.467), used as the
+# fake ~/openrouter-models.txt of the --start-flow and --config replays.
+MODELS = [
+    'anthropic/claude-haiku-4.5', 'anthropic/claude-sonnet-4.5', 'anthropic/claude-sonnet-4.6',
+    'anthropic/claude-opus-4.6', 'anthropic/claude-opus-4.7', 'anthropic/claude-fable-5',
+    'anthropic/claude-fable-5.1', 'anthropic/claude-opus-5', 'anthropic/claude-sonnet-5',
+    'anthropic/claude-opus-5.5', 'anthropic/claude-sonnet-5.5', 'anthropic/claude-haiku-5.5',
+    'anthropic/claude-fable-5.2', 'deepseek/deepseek-r1', 'deepseek/deepseek-v3.2',
+    'google/gemini-2.5-flash', 'google/gemini-2.5-flash-lite', 'google/gemini-2.5-pro',
+    'google/gemini-3-flash-preview', 'google/gemini-3-pro-preview', 'google/gemini-3.1-flash-lite-preview',
+    'google/gemini-3.1-pro-preview', 'google/gemini-3.1-pro-preview-customtools', 'google/gemini-3.5-flash',
+    'google/gemini-3.5-flash-lite', 'google/gemini-3.6-flash', 'google/gemini-3.7-flash',
+    'google/gemini-3.8-flash', 'google/gemini-4-argon', 'google/gemini-4-carbon', 'google/gemini-4-hydrogen',
+    'google/gemini-4-neon', 'meta-llama/llama-3.3-70b-instruct', 'mistralai/codestral-2508',
+    'mistralai/mistral-large', 'mistralai/mistral-medium-3.1', 'mistralai/mistral-small-3.2-24b-instruct',
+    'moonshotai/kimi-k2-thinking', 'moonshotai/kimi-k2.5', 'openai/gpt-5', 'openai/gpt-5-mini',
+    'openai/gpt-5-nano', 'openai/gpt-5.1', 'openai/gpt-5.2', 'openai/gpt-5.2-pro', 'openai/gpt-oss-120b',
+    'openai/gpt-5.3-codex', 'openai/gpt-5.3-chat', 'openai/gpt-5.4', 'openai/gpt-5.4-mini',
+    'openai/gpt-5.4-nano', 'openai/gpt-5.4-pro', 'openai/gpt-5.5', 'openai/gpt-5.5-pro',
+    'openai/gpt-5.6-sol', 'openai/gpt-5.6-terra', 'openai/gpt-5.6-luna', 'openai/gpt-6-astra',
+    'openai/gpt-6.1-sol', 'openai/gpt-6.1-terra', 'openai/gpt-6-luna', 'openai/gpt-6.2-astra',
+    'openai/gpt-6.2-sol', 'perplexity/sonar', 'perplexity/sonar-pro', 'qwen/qwen3-235b-a22b', 'x-ai/grok-3',
+    'x-ai/grok-3-mini', 'x-ai/grok-4',
+]
 # First-time popups of the thread view, dismissed for the replays that predate them.
 THREAD_VIEW_HELP = ['thread-view', 'thread-started', 'running-commands', 'workspace-intro']
 
@@ -221,7 +247,19 @@ for run in (1, 2):
     home.mkdir()
     if not (args.start_flow or args.thread_view):
         (home / '.sweagent').mkdir()
-        (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(THREAD_VIEW_HELP).replace("'", '"'))
+        dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config else [])
+        (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(dismissed).replace("'", '"'))
+    if args.start_flow or args.config:
+        (home / 'openrouter-models.txt').write_text('\n'.join(MODELS) + '\n')
+    if args.config:
+        # The captured state: OpenRouter with a key and openai/gpt-6.1-terra. Effort and
+        # approvals keep SweAgent's defaults (default, on), so the walk changes them.
+        key = home / 'openrouter-apikey.txt'
+        key.write_text(FAKE_KEY)
+        key.chmod(0o600)
+        (home / '.sweagent' / 'settings.yaml').write_text(
+            'agent:\n  provider_endpoint: "https://openrouter.ai/api/v1/chat/completions"\n'
+            '  api_key: "${file:~/openrouter-apikey.txt}"\n  model_name: "openai/gpt-6.1-terra"\n')
     sock = f'sweagent-replay-{os.getpid()}-{run}'
     try:
         # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
@@ -234,7 +272,7 @@ for run in (1, 2):
         launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
-                  (' --start-flow-replay' if args.start_flow else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list else ' --replay'))
+                  (' --start-flow-replay' if args.start_flow else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -267,7 +305,9 @@ for run in (1, 2):
                 ('Escape', b'An API key is required to continue.', (b'Enter API key', b'Change vendor', b'Quit'), ()),
                 ('Enter', b'Enter your OpenRouter API key (ESC to cancel):', (), (b'required',)),
                 ('TEXT:' + FAKE_KEY, stars, (), (fake,)),
-                ('Enter', b'Threads are saved conversations.', (b'OK', b"Don't show again"), (stars,)),
+                # No model is configured: the model step lists the fake models file.
+                ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5',), (stars,)),
+                ('Enter', b'Threads are saved conversations.', (b'OK', b"Don't show again"), (b'Choose a',)),
                 ('Enter', b'Quit:ESC', (b'Thread#',), (b'Threads are saved',)),
                 # Relaunch with the stored key: vendor and key steps are skipped.
                 ('F10', b'Threads are saved conversations.', (), (b'Welcome', b'Choose an LLM vendor')),
@@ -428,6 +468,51 @@ for run in (1, 2):
                 ('Enter', b'Thread: renamed | workspace: ' + str(repo).encode(), (), (b'A git repository',)),
                 ('Escape', b'Quit:ESC', (('done', 'renamed'),), (b'Thread: renamed',), 'renamed'),
             ]
+        elif args.config:
+            name_box = b'Enter new thread name (ESC to cancel):'
+            menu = (b'LLM config', b'Preferences', b'Security', b'Back')
+            prefs = b'Preferences:'
+            steps = [
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('n', name_box, (), ()),
+                ('TEXT:testi', name_box, (b'testi',), ()),
+                ('Enter', b'Archive:a', (('idle', 'testi'),), (name_box,), 'testi'),
+                # 4: c: Configuration; Enter: LLM config with the current values.
+                ('c', b'Configuration:', menu, ()),
+                ('Enter', b'LLM config:', (b'Vendor [openrouter]', b'Model [openai/gpt-6.1-terra]', b'API key [set]'), ()),
+                ('Down', b'LLM config:', (), ()),
+                # 7: the tall model chooser; Up wraps to the end of the list.
+                ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
+                ('Up', b'x-ai/grok-4', (b'openai/gpt-6.1-terra*', b'google/gemini-3.1-pro-preview'), (b'anthropic/',)),
+                ('Up', b'x-ai/grok-4', (), ()),
+                # 10: type-to-search: "luna" leaves the two luna models.
+                ('TEXT:luna', b'Search: luna', (b'openai/gpt-5.6-luna', b'openai/gpt-6-luna'), (b'x-ai/grok-4', b'terra')),
+                ('Down', b'Search: luna', (), ()),
+                ('Enter', b'Model [openai/gpt-6-luna]', (b'Vendor [openrouter]',), (b'Choose a',)),
+                ('Up', b'Model [openai/gpt-6-luna]', (), ()),
+                ('Enter', b'Configuration:', menu, (b'LLM config:',)),
+                ('Down', b'Configuration:', (), ()),
+                # 16: Preferences, the yes/no question (No is the current value) and the effort popup.
+                ('Enter', prefs, (b'Reasoning effort (low/medium/high) [default]', b'Text wrapping in frames [word]'), ()),
+                ('Enter', b'Summarize dialogue when continuing threads?', (b'Yes', b'No'), (prefs,)),
+                ('Enter', prefs, (b'Summarize dialogue when continuing threads [off]',), (b'Yes',)),
+                ('Down', prefs, (), ()),
+                ('Enter', b'Reasoning effort:', (b'Low', b'Medium (default)', b'High'), (prefs,)),
+                ('Down', b'Reasoning effort:', (), ()),
+                ('Enter', b'Reasoning effort (low/medium/high) [medium]', (), (b'Reasoning effort:',)),
+                ('Up', prefs, (), ()),
+                ('Enter', b'Configuration:', menu, (prefs,)),
+                ('Down', b'Configuration:', (), ()),
+                ('Down', b'Configuration:', (), ()),
+                # 27: Security; Enter toggles the approvals row (SweAgent's default: on).
+                ('Enter', b'Security:', (b'Require approvals for running shell commands [on]',
+                                         b'Enable audit logging (logs prompts/tool use) [on]'), ()),
+                ('Enter', b'Require approvals for running shell commands [off]', (), ()),
+                ('Up', b'Security:', (), ()),
+                ('Enter', b'Configuration:', menu, (b'Security:',)),
+                ('Up', b'Configuration:', (), ()),
+                ('Enter', b'Quit:ESC', (('idle', 'testi'),), (b'Configuration:',), 'testi'),
+            ]
         else:
             steps = [
                 (None, b'Replay ready:', (b' Run the fake tool\n', b' and return its result.\n'), ()),
@@ -579,7 +664,8 @@ for run in (1, 2):
                 raise RuntimeError(f'masked key row missing; artifacts: {root}')
             settings = (home / '.sweagent' / 'settings.yaml').read_text()
             if ((home / 'openrouter-apikey.txt').read_text() != FAKE_KEY or FAKE_KEY in settings or
-                    '${file:~/openrouter-apikey.txt}' not in settings or 'openrouter.ai/api/v1' not in settings):
+                    '${file:~/openrouter-apikey.txt}' not in settings or 'openrouter.ai/api/v1' not in settings or
+                    not re.search(r'^  model_name: "?anthropic/claude-haiku-4\.5"?$', settings, re.M)):
                 raise RuntimeError(f'key not stored through the key file and AuthStore reference; artifacts: {root}')
             if 'threads' not in (home / '.sweagent' / 'sweagenttui.json').read_text():
                 raise RuntimeError(f'"Don\'t show again" not saved; artifacts: {root}')
@@ -591,7 +677,7 @@ for run in (1, 2):
                          ('vendor', 1, '143803.339', range(23, 31), (23, 24, 25, 26, 27, 30)),
                          ('key', 5, '144644.039', range(24, 29), range(24, 29)),
                          ('required', 6, '143938.509', range(23, 30), range(23, 30)),
-                         ('help', 9, '144951.240', range(20, 34), range(20, 34))]
+                         ('help', 10, '144951.240', range(20, 34), range(20, 34))]
                 for name, step, stamp, rows, strict in cases:
                     if not cap(stamp).exists():
                         report.append(f'{name}: capture {stamp} missing'); continue
@@ -642,6 +728,58 @@ for run in (1, 2):
             else:
                 report.append(f'captures not found at {args.captures}; comparison skipped')
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+        if args.config:
+            for path in sorted(result.iterdir()):
+                if FAKE_KEY.encode() in path.read_bytes() or b'sk-' in path.read_bytes():
+                    raise RuntimeError(f'key-like text in {path.name}; artifacts: {root}')
+            settings = (home / '.sweagent' / 'settings.yaml').read_text()
+            setting = lambda name, value: re.search(r'^  %s: "?%s"?$' % (name, re.escape(value)), settings, re.M)
+            if (not setting('model_name', 'openai/gpt-6-luna') or not setting('thinking_effort', '2') or
+                    not setting('mode', 'yolo') or FAKE_KEY in settings):
+                raise RuntimeError(f'model, effort or approval mode not saved: {settings!r}; artifacts: {root}')
+            report = []
+            failures = []
+            if args.captures.is_dir():
+                cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
+                menu_rows, chooser_rows = range(23, 31), range(2, 53)
+                prefs_rows = range(21, 33)
+                not25 = [y for y in prefs_rows if y != 25]
+                # (name, step, capture, rows, strict rows, columns)
+                cases = [('configuration', 4, '150456.958', menu_rows, menu_rows, None),
+                         ('llm config', 5, '150514.968', menu_rows, menu_rows, None),
+                         ('model chooser', 7, '150536.201', chooser_rows, chooser_rows, None),
+                         ('model chooser top border', 7, '150536.201', (1,), (), range(30, 73)),
+                         ('model chooser wrapped to the end', 8, '150620.467', chooser_rows, chooser_rows, None),
+                         ('model chooser up', 9, '150621.514', chooser_rows, chooser_rows, None),
+                         ('llm config new model', 12, '150622.579', menu_rows, menu_rows, None),
+                         ('configuration after back', 14, '150645.784', menu_rows, menu_rows, None),
+                         ('configuration preferences focused', 15, '150646.312', menu_rows, menu_rows, None),
+                         ('preferences', 16, '150656.116', prefs_rows, not25, None),
+                         ('summarize question', 17, '150741.436', range(2, 52), range(2, 52), None),
+                         ('preferences after no', 18, '150759.887', prefs_rows, not25, None),
+                         ('preferences effort focused', 19, '150806.566', prefs_rows, not25, None),
+                         ('effort popup', 20, '150807.093', range(23, 30), range(23, 30), None),
+                         ('effort medium focused', 21, '150837.344', range(23, 30), range(23, 30), None),
+                         ('preferences after medium', 22, '150838.380', prefs_rows, prefs_rows, None),
+                         ('preferences back focused', 23, '150841.464', prefs_rows, prefs_rows, None),
+                         ('configuration from preferences', 24, '150841.985', menu_rows, menu_rows, None),
+                         ('configuration preferences', 25, '150842.506', menu_rows, menu_rows, None),
+                         ('configuration security focused', 26, '150843.028', menu_rows, menu_rows, None),
+                         ('security default', 27, '150843.549', range(23, 30), (23, 24, 25, 27, 28, 29), None),
+                         ('security approvals off', 28, '150843.549', range(23, 30), range(23, 30), None)]
+                for name, step, stamp, rows, strict, columns in cases:
+                    if not cap(stamp).exists():
+                        report.append(f'{name}: capture {stamp} missing'); continue
+                    lines, failed = compare_with_capture(name, (result / f'step{step}.ansi').read_bytes(),
+                                                         cap(stamp), rows, strict, columns, carry=True)
+                    report.extend(lines)
+                    if failed:
+                        failures.append(f'{name} ({stamp}) rows {failed}')
+            else:
+                report.append(f'captures not found at {args.captures}; comparison skipped')
+            (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+            if failures:
+                raise RuntimeError('differs from the captures: ' + '; '.join(failures) + f'; artifacts: {root}')
         if args.thread_view:
             for path in sorted(result.iterdir()):
                 if b'sk-' in path.read_bytes():
@@ -697,7 +835,7 @@ for run in (1, 2):
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
-        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view else 'F10')
+        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
