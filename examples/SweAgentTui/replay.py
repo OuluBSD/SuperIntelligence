@@ -88,7 +88,10 @@ for run in (1, 2):
     home.mkdir()
     sock = f'sweagent-replay-{os.getpid()}-{run}'
     try:
-        command = ('cd ' + shlex.quote(str(work)) + ' && env TERM=xterm-256color HOME=' +
+        # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
+        # exactly one cell high paints as error graphics; the app's DocEdit and
+        # Label fonts are snapped to cell text instead, as before that commit.
+        command = ('cd ' + shlex.quote(str(work)) + ' && env TERM=xterm-256color UPP_TUI_STRICT_FONTS=0 HOME=' +
                    shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                    shlex.quote(str(dump)) + ' ' + shlex.quote(str(binary)) +
                    (' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions else ' --replay') +

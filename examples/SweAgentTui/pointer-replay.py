@@ -53,7 +53,7 @@ try:
         sock=f'sweagent-pointer-{os.getpid()}-{run}'; xterm=None
         try:
             tm(sock,'new-session','-d','-s','probe','-x','80','-y','25',
-               f'env TERM=xterm-256color HOME={home} SWEAGENT_POINTER_LOG={work / "pointer.log"} UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR={dump} {binary} --viewport-replay')
+               f'env TERM=xterm-256color UPP_TUI_STRICT_FONTS=0 HOME={home} SWEAGENT_POINTER_LOG={work / "pointer.log"} UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR={dump} {binary} --viewport-replay')
             tm(sock,'set-option','-g','status','off'); tm(sock,'set-option','-g','mouse','on'); tm(sock,'set-option','-g','window-size','manual')
             title=f'sweagent-pointer-{os.getpid()}-{run}'
             xterm=subprocess.Popen(['xterm','-title',title,'-geometry','80x25+20+20','-fn','9x15','-e','tmux','-L',sock,'attach','-t','probe'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
