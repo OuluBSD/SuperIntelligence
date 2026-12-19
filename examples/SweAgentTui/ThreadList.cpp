@@ -11,7 +11,7 @@ int ThreadColumnCells(int column)
 	return column >= 0 && column < TC_COUNT ? s_column_cells[column] : 0;
 }
 
-static int Cells(const String& utf8)
+static int ListCells(const String& utf8)
 {
 	return ToUnicode(utf8, CHARSET_UTF8).GetCount();
 }
@@ -30,7 +30,7 @@ String ThreadCell(int column, const String& text)
 		return "│ " + text;
 	int inner = cells - 3;
 	String t = FitCells(text, inner);
-	return "│ " + String(' ', inner - Cells(t)) + t + " ";
+	return "│ " + String(' ', inner - ListCells(t)) + t + " ";
 }
 
 bool ThreadColumnVisible(int column, int width_cells)
@@ -342,7 +342,7 @@ PopupSpec ConfigurationSpec()
 
 // ---- tests (run from --test-sessions) ----
 
-static bool Expect(bool condition, const char *message)
+static bool ListExpect(bool condition, const char *message)
 {
 	if(!condition)
 		Cerr() << "FAIL: " << message << "\n";
@@ -361,32 +361,32 @@ bool RunThreadListTests()
 {
 	bool ok = true;
 	// Exact strings of the noctium captures (145318.288, 145524.576, 150948.171).
-	ok &= Expect(ThreadHeaderLine(80) == "│  Thread# │    State │      Last Modified │ Name",
+	ok &= ListExpect(ThreadHeaderLine(80) == "│  Thread# │    State │      Last Modified │ Name",
 	             "an 80-cell header leaves out Last Accessed and Created");
-	ok &= Expect(ThreadHeaderLine() ==
+	ok &= ListExpect(ThreadHeaderLine() ==
 	             "│  Thread# │    State │      Last Accessed │      Last Modified │            Created │ Name",
 	             "thread header matches the capture");
-	ok &= Expect(JoinSegments(ThreadFooterSegments(false, false, false)) ==
+	ok &= ListExpect(JoinSegments(ThreadFooterSegments(false, false, false)) ==
 	             "Nav:↑/↓/PgUp/PgDn/Home/End Select:⏎ New:n Search:/ Config:c Quit:ESC",
 	             "empty-list footer matches the capture");
-	ok &= Expect(JoinSegments(ThreadFooterSegments(false, true, false)) ==
+	ok &= ListExpect(JoinSegments(ThreadFooterSegments(false, true, false)) ==
 	             "Nav:↑/↓/PgUp/PgDn/Home/End Select:⏎ Archive:a New:n Search:/ Config:c Quit:ESC",
 	             "footer with a thread adds Archive:a");
-	ok &= Expect(JoinSegments(ThreadFooterSegments(true, true, false)) ==
+	ok &= ListExpect(JoinSegments(ThreadFooterSegments(true, true, false)) ==
 	             "Nav:↑/↓/PgUp/PgDn/Home/End Select:⏎ Archive:a Config:c Exit Search:ESC",
 	             "search-mode footer matches the capture");
-	ok &= Expect(JoinSegments(ThreadFooterSegments(true, true, true)).Find(" Unarchive:u ") >= 0,
+	ok &= ListExpect(JoinSegments(ThreadFooterSegments(true, true, true)).Find(" Unarchive:u ") >= 0,
 	             "an archived selection offers Unarchive:u");
 
 	String old_tz = GetEnv("TZ");
 	SetTz("UTC");
 	const int64 now = 1797692040; // 2026-12-19 14:54:00 UTC
-	ok &= Expect(FormatThreadTime(now, now) == "Today 02:54pm", "same day: Today 02:54pm");
-	ok &= Expect(FormatThreadTime(now - 14 * 3600 - 54 * 60 + 5 * 60, now) == "Today 12:05am", "midnight hour is 12am");
-	ok &= Expect(FormatThreadTime(now - 24 * 3600, now) == "Yesterday 02:54pm", "previous day: Yesterday");
-	ok &= Expect(FormatThreadTime(now - 2 * 24 * 3600 + 3600, now) == "Dec 17 03:54pm", "this year: month and day");
-	ok &= Expect(FormatThreadTime(now - 400LL * 24 * 3600, now) == "2025-11-14 02:54pm", "older: ISO date");
-	ok &= Expect(FormatThreadTime(0, now).IsEmpty(), "no timestamp: empty");
+	ok &= ListExpect(FormatThreadTime(now, now) == "Today 02:54pm", "same day: Today 02:54pm");
+	ok &= ListExpect(FormatThreadTime(now - 14 * 3600 - 54 * 60 + 5 * 60, now) == "Today 12:05am", "midnight hour is 12am");
+	ok &= ListExpect(FormatThreadTime(now - 24 * 3600, now) == "Yesterday 02:54pm", "previous day: Yesterday");
+	ok &= ListExpect(FormatThreadTime(now - 2 * 24 * 3600 + 3600, now) == "Dec 17 03:54pm", "this year: month and day");
+	ok &= ListExpect(FormatThreadTime(now - 400LL * 24 * 3600, now) == "2025-11-14 02:54pm", "older: ISO date");
+	ok &= ListExpect(FormatThreadTime(0, now).IsEmpty(), "no timestamp: empty");
 
 	Vector<AgentSessionInfo> all;
 	const char *names[] = { "testi", "Test two", "other" };
@@ -405,30 +405,30 @@ bool RunThreadListTests()
 	Vector<ThreadRow> rows = BuildThreadRows(all, label, now, false, String());
 	String line = rows.GetCount() ? rows[0].cells[0] + rows[0].cells[1] + rows[0].cells[2] + rows[0].cells[3] +
 	                                rows[0].cells[4] + rows[0].cells[5] : String();
-	ok &= Expect(line == "│        1 │     idle │      Today 02:54pm │      Today 02:54pm │      Today 02:54pm │ testi",
+	ok &= ListExpect(line == "│        1 │     idle │      Today 02:54pm │      Today 02:54pm │      Today 02:54pm │ testi",
 	             "a thread row matches the capture");
-	ok &= Expect(rows.GetCount() == 2 && rows[1].cells[TC_NUMBER] == ThreadCell(TC_NUMBER, "3"),
+	ok &= ListExpect(rows.GetCount() == 2 && rows[1].cells[TC_NUMBER] == ThreadCell(TC_NUMBER, "3"),
 	             "archived threads are hidden and Thread# keeps catalog positions");
-	ok &= Expect(rows.GetCount() == 2 && rows[1].cells[TC_MODIFIED] == ThreadCell(TC_MODIFIED, "Today 02:53pm") &&
+	ok &= ListExpect(rows.GetCount() == 2 && rows[1].cells[TC_MODIFIED] == ThreadCell(TC_MODIFIED, "Today 02:53pm") &&
 	             rows[1].cells[TC_ACCESSED] == rows[1].cells[TC_MODIFIED],
 	             "missing modified/accessed fall back to updated");
 	rows = BuildThreadRows(all, label, now, true, "est");
-	ok &= Expect(rows.GetCount() == 2 && rows[0].id == "0" && rows[1].id == "1" && rows[1].archived &&
+	ok &= ListExpect(rows.GetCount() == 2 && rows[0].id == "0" && rows[1].id == "1" && rows[1].archived &&
 	             rows[1].cells[TC_STATE] == ThreadCell(TC_STATE, "archived"),
 	             "search matches substrings, includes archived threads");
-	ok &= Expect(BuildThreadRows(all, label, now, true, "test").GetCount() == 1,
+	ok &= ListExpect(BuildThreadRows(all, label, now, true, "test").GetCount() == 1,
 	             "search is case-sensitive");
-	ok &= Expect(ThreadStateWord("completed", false) == "done" && ThreadStateWord("paused, 2 waiting", false) == "waiting" &&
+	ok &= ListExpect(ThreadStateWord("completed", false) == "done" && ThreadStateWord("paused, 2 waiting", false) == "waiting" &&
 	             ThreadStateWord("running", false) == "running" && ThreadStateWord("failed", false) == "failed",
 	             "status labels map to short state words");
 	SetTz(old_tz.IsEmpty() ? nullptr : ~old_tz);
 
 	Size pane(104, 54);
 	auto at = [&](const PopupSpec& s) { Size b = PopupBoxCells(s); return Rect(Point((pane.cx - b.cx) / 2, (pane.cy - b.cy) / 2), b); };
-	ok &= Expect(at(NewThreadSpec()) == RectC(32, 24, 40, 5), "name popup is 40x5 at (32,24)");
-	ok &= Expect(at(SearchThreadsSpec()) == RectC(27, 24, 49, 5), "search popup is 49x5 at (27,24)");
-	ok &= Expect(at(FirstThreadSpec()) == RectC(34, 21, 35, 12), "first-thread popup is 35x12 at (34,21)");
-	ok &= Expect(at(ConfigurationSpec()) == RectC(37, 23, 30, 8), "configuration popup is 30x8 at (37,23)");
+	ok &= ListExpect(at(NewThreadSpec()) == RectC(32, 24, 40, 5), "name popup is 40x5 at (32,24)");
+	ok &= ListExpect(at(SearchThreadsSpec()) == RectC(27, 24, 49, 5), "search popup is 49x5 at (27,24)");
+	ok &= ListExpect(at(FirstThreadSpec()) == RectC(34, 21, 35, 12), "first-thread popup is 35x12 at (34,21)");
+	ok &= ListExpect(at(ConfigurationSpec()) == RectC(37, 23, 30, 8), "configuration popup is 30x8 at (37,23)");
 	if(ok)
 		Cout() << "THREAD_LIST_TEST_PASS\n";
 	return ok;

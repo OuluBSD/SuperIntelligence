@@ -327,7 +327,7 @@ int ApplyConfigToSessions(AgentSessionRuntime& runtime, const AgentConfig& befor
 
 // ---- --test-config ----
 
-static bool Expect(bool condition, const char *message)
+static bool ConfigExpect(bool condition, const char *message)
 {
 	if(!condition)
 		Cerr() << "FAIL: " << message << "\n";
@@ -349,7 +349,7 @@ struct ScriptedAnswers {
 	bool Done() const { return next == answers.GetCount(); }
 };
 
-static void SetTestEnv(const char *name, const String& value)
+static void ConfigSetTestEnv(const char *name, const String& value)
 {
 #ifdef PLATFORM_POSIX
 	setenv(name, ~value, 1);
@@ -390,8 +390,8 @@ bool RunConfigTests()
 	String home = AppendFileName(GetTempPath(), "sweagent_tui_config_" + SessionStore::GenerateId());
 	RealizeDirectory(home);
 	SetHomeDirectory(home);
-	SetTestEnv("SWEAGENT_SETTINGS", AppendFileName(home, ".sweagent/settings.yaml"));
-	bool ok = Expect(AuthStore::GetSettingsPath().StartsWith(home) && GetHomeDirectory() == home,
+	ConfigSetTestEnv("SWEAGENT_SETTINGS", AppendFileName(home, ".sweagent/settings.yaml"));
+	bool ok = ConfigExpect(AuthStore::GetSettingsPath().StartsWith(home) && GetHomeDirectory() == home,
 	                 "config test runs in a temporary HOME");
 	if(!ok)
 		return false;
@@ -405,17 +405,17 @@ bool RunConfigTests()
 	{
 		AgentConfig c;
 		TuiConfig t = LoadTuiConfig();
-		ok &= Expect(RequiresShellApproval(c) && t.audit_logging && !t.summarize_on_continue &&
+		ok &= ConfigExpect(RequiresShellApproval(c) && t.audit_logging && !t.summarize_on_continue &&
 		             t.default_focus == "input" && t.text_wrapping == "word" && ReasoningEffortText(c.thinking_effort) == "default",
 		             "defaults: approvals on (mode confirm), audit on, effort default, focus input, word wrap");
 		RealizeDirectory(GetFileFolder(GetTuiConfigPath()));
 		SaveFile(GetTuiConfigPath(), "{\"dismissed_help\":[\"threads\"]}");
 		t = LoadTuiConfig();
-		ok &= Expect(t.dismissed_help.GetCount() == 1 && t.audit_logging && t.default_focus == "input",
+		ok &= ConfigExpect(t.dismissed_help.GetCount() == 1 && t.audit_logging && t.default_focus == "input",
 		             "a sweagenttui.json from before Task 44 keeps the defaults");
 		SaveFile(AuthStore::GetSettingsPath(), "agent:\n  model_name: \"m/partial\"\n");
 		String error;
-		ok &= Expect(AuthStore::LoadSettings(c, error) && c.model_name == "m/partial" && c.mode == "confirm" &&
+		ok &= ConfigExpect(AuthStore::LoadSettings(c, error) && c.model_name == "m/partial" && c.mode == "confirm" &&
 		             c.provider_endpoint == GetStartVendor(OPENROUTER).endpoint,
 		             "a partial settings.yaml keeps the other defaults");
 	}
@@ -427,26 +427,26 @@ bool RunConfigTests()
 	config.model_name = "openai/gpt-6.1-terra";
 	config.thinking_effort = 2;
 	config.mode = "yolo";
-	ok &= Expect(StoreVendorKey(config, OPENROUTER, fake_key, error), "the fake key is stored");
+	ok &= ConfigExpect(StoreVendorKey(config, OPENROUTER, fake_key, error), "the fake key is stored");
 	TuiConfig tui = LoadTuiConfig();
 
 	// Rows and geometry at the captured 104x54 pane.
 	Size pane(104, 54);
-	ok &= Expect(At(ConfigurationSpec(), pane) == RectC(37, 23, 30, 8), "Configuration box at (37,23) 30x8");
+	ok &= ConfigExpect(At(ConfigurationSpec(), pane) == RectC(37, 23, 30, 8), "Configuration box at (37,23) 30x8");
 	PopupSpec llm = LlmConfigSpec(config);
-	ok &= Expect(Join(llm.rows, "|") == "Vendor [openrouter]|Model [openai/gpt-6.1-terra]|API key [set]|Back" &&
+	ok &= ConfigExpect(Join(llm.rows, "|") == "Vendor [openrouter]|Model [openai/gpt-6.1-terra]|API key [set]|Back" &&
 	             At(llm, pane) == RectC(37, 23, 30, 8), "LLM config rows and box as captured (150514)");
 	PopupSpec chooser = ModelChooserSpec(OPENROUTER, models, config.model_name);
-	ok &= Expect(chooser.message == "Choose a OpenRouter model:" && chooser.rows.GetCount() == 69 &&
+	ok &= ConfigExpect(chooser.message == "Choose a OpenRouter model:" && chooser.rows.GetCount() == 69 &&
 	             chooser.rows[59] == "openai/gpt-6.1-terra*" && chooser.rows[0] == "anthropic/claude-haiku-4.5",
 	             "model chooser rows: the captured list with the current model starred");
-	ok &= Expect(At(chooser, pane) == RectC(30, 1, 43, 52), "model chooser box at (30,1) 43x52 (150536)");
-	ok &= Expect(PopupBoxCells(chooser).cy == 69 + 4, "without a screen the chooser keeps its natural height");
+	ok &= ConfigExpect(At(chooser, pane) == RectC(30, 1, 43, 52), "model chooser box at (30,1) 43x52 (150536)");
+	ok &= ConfigExpect(PopupBoxCells(chooser).cy == 69 + 4, "without a screen the chooser keeps its natural height");
 	Vector<int> luna = FilterPopupRows(chooser.rows, "LUNA");
-	ok &= Expect(luna.GetCount() == 2 && chooser.rows[luna[0]] == "openai/gpt-5.6-luna" &&
+	ok &= ConfigExpect(luna.GetCount() == 2 && chooser.rows[luna[0]] == "openai/gpt-5.6-luna" &&
 	             chooser.rows[luna[1]] == "openai/gpt-6-luna", "search filters case-insensitively");
 	PopupSpec prefs = PreferencesSpec(config, tui);
-	ok &= Expect(Join(prefs.rows, "|") ==
+	ok &= ConfigExpect(Join(prefs.rows, "|") ==
 	             "Summarize dialogue when continuing threads [off]|Reasoning effort (low/medium/high) [medium]|"
 	             "Show reasoning in input pane while running [off]|Auto-prompt workspace setup when entering a thread [off]|"
 	             "Thread view default focus (input/history) [input]|Text wrapping in frames [word]|"
@@ -454,12 +454,12 @@ bool RunConfigTests()
 	             "Preferences rows and box as captured (150656)");
 	PopupSpec question = SummarizeQuestionSpec(config, false);
 	Vector<String> qlines = PopupMessageLines(question, pane);
-	ok &= Expect(At(question, pane) == RectC(2, 2, 100, 50) && question.focus == 1 && qlines.GetCount() == 2 &&
+	ok &= ConfigExpect(At(question, pane) == RectC(2, 2, 100, 50) && question.focus == 1 && qlines.GetCount() == 2 &&
 	             qlines[0].EndsWith("replies from OpenRout") && qlines[1] == "er)",
 	             "summarize question fills the pane, wraps as captured and focuses the current No (150741)");
-	ok &= Expect(At(ReasoningEffortSpec(), pane) == RectC(37, 23, 30, 7), "effort box at (37,23) 30x7 (150807)");
+	ok &= ConfigExpect(At(ReasoningEffortSpec(), pane) == RectC(37, 23, 30, 7), "effort box at (37,23) 30x7 (150807)");
 	PopupSpec security = SecuritySpec(config, tui);
-	ok &= Expect(Join(security.rows, "|") == "Require approvals for running shell commands [off]|"
+	ok &= ConfigExpect(Join(security.rows, "|") == "Require approvals for running shell commands [off]|"
 	             "Enable audit logging (logs prompts/tool use) [on]|Back" && At(security, pane) == RectC(26, 23, 52, 7),
 	             "Security rows and box as captured (150843)");
 
@@ -483,27 +483,27 @@ bool RunConfigTests()
 	    .Pick(3);              // configuration: Back
 	Vector<String> trace;
 	bool changed = RunConfigMenu(walk.Runner(), &trace);
-	ok &= Expect(changed && walk.Done() && Join(trace, " ") ==
+	ok &= ConfigExpect(changed && walk.Done() && Join(trace, " ") ==
 	             "configuration:0 llm-config:1 model:60 llm-config:3 configuration:1 preferences:0 summarize:0 "
 	             "preferences:1 effort:2 preferences:2 show-reasoning:0 preferences:3 auto-workspace:0 preferences:4 "
 	             "default-focus:1 preferences:5 text-wrapping:1 preferences:6 help-reset:0 preferences:7 "
 	             "configuration:2 security:0 security:1 security:2 configuration:3",
 	             "the walk visits every menu and row");
 	if(walk.shown.GetCount() > 6) {
-		ok &= Expect(walk.shown[3].rows[1] == "Model [openai/gpt-6-luna]" && walk.shown[3].focus == 0,
+		ok &= ConfigExpect(walk.shown[3].rows[1] == "Model [openai/gpt-6-luna]" && walk.shown[3].focus == 0,
 		             "LLM config shows the picked model, focus on the first row (150622)");
-		ok &= Expect(walk.shown[6].fill && walk.shown[6].focus == 1, "summarize question starts on No");
+		ok &= ConfigExpect(walk.shown[6].fill && walk.shown[6].focus == 1, "summarize question starts on No");
 	}
 	AgentConfig stored;
-	ok &= Expect(AuthStore::LoadSettings(stored, error) && stored.model_name == "openai/gpt-6-luna" &&
+	ok &= ConfigExpect(AuthStore::LoadSettings(stored, error) && stored.model_name == "openai/gpt-6-luna" &&
 	             stored.thinking_effort == 3 && stored.mode == "confirm" &&
 	             stored.api_key == "${file:~/openrouter-apikey.txt}",
 	             "model, effort and approval mode are saved through AuthStore");
 	tui = LoadTuiConfig();
-	ok &= Expect(tui.summarize_on_continue && tui.show_reasoning && tui.auto_workspace_prompt &&
+	ok &= ConfigExpect(tui.summarize_on_continue && tui.show_reasoning && tui.auto_workspace_prompt &&
 	             tui.default_focus == "history" && tui.text_wrapping == "character" && !tui.audit_logging &&
 	             tui.dismissed_help.IsEmpty(), "preferences and audit logging are saved in sweagenttui.json");
-	ok &= Expect(walk.shown.Top().id == "configuration", "Back from Security returns to Configuration");
+	ok &= ConfigExpect(walk.shown.Top().id == "configuration", "Back from Security returns to Configuration");
 
 	// Vendor change without a key: the key prompt, then the model step (no list: an input box).
 	ScriptedAnswers vendor;
@@ -514,20 +514,20 @@ bool RunConfigTests()
 	      .Pick(3).Pick(-1);    // back; ESC
 	trace.Clear();
 	RunConfigMenu(vendor.Runner(), &trace);
-	ok &= Expect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:2 key:0 model-input:0 llm-config:3 configuration:esc",
+	ok &= ConfigExpect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:2 key:0 model-input:0 llm-config:3 configuration:esc",
 	             "a vendor without a key asks for one, then for a model");
 	if(vendor.shown.GetCount() > 5)
-		ok &= Expect(vendor.shown[3].masked && vendor.shown[3].message.Find("OpenAI API key") >= 0 &&
+		ok &= ConfigExpect(vendor.shown[3].masked && vendor.shown[3].message.Find("OpenAI API key") >= 0 &&
 		             vendor.shown[5].rows[0] == "Vendor [openai]" && vendor.shown[5].rows[1] == "Model [gpt-test-x]",
 		             "the key prompt is masked and LLM config shows the new vendor and model");
-	ok &= Expect(AuthStore::LoadSettings(stored, error) && stored.provider_endpoint == GetStartVendor(OPENAI).endpoint &&
+	ok &= ConfigExpect(AuthStore::LoadSettings(stored, error) && stored.provider_endpoint == GetStartVendor(OPENAI).endpoint &&
 	             stored.api_key == "${file:~/openai-apikey.txt}" && stored.model_name == "gpt-test-x" &&
 	             LoadFile(AppendFileName(home, "openai-apikey.txt")) == fake_key2 &&
 	             LoadFile(AuthStore::GetSettingsPath()).Find(fake_key2) < 0,
 	             "the new vendor's key file, reference, endpoint and model are saved; no key text in settings");
 #ifdef PLATFORM_POSIX
 	struct stat st;
-	ok &= Expect(stat(AppendFileName(home, "openai-apikey.txt"), &st) == 0 && (st.st_mode & 0777) == 0600,
+	ok &= ConfigExpect(stat(AppendFileName(home, "openai-apikey.txt"), &st) == 0 && (st.st_mode & 0777) == 0600,
 	             "the new key file is 0600");
 #endif
 	// Back to OpenRouter: its key exists, so no key prompt; ESC in the chooser keeps the model.
@@ -535,7 +535,7 @@ bool RunConfigTests()
 	back.Pick(0).Pick(0).Pick(OPENROUTER).Pick(-1).Pick(-1).Pick(-1);
 	trace.Clear();
 	RunConfigMenu(back.Runner(), &trace);
-	ok &= Expect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:3 model:esc llm-config:esc configuration:esc" &&
+	ok &= ConfigExpect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:3 model:esc llm-config:esc configuration:esc" &&
 	             AuthStore::LoadSettings(stored, error) && stored.provider_endpoint == GetStartVendor(OPENROUTER).endpoint &&
 	             stored.api_key == "${file:~/openrouter-apikey.txt}" && stored.model_name == "gpt-test-x",
 	             "a vendor with a stored key switches without a prompt; ESC keeps the model");
@@ -545,7 +545,7 @@ bool RunConfigTests()
 	cancel.Pick(0).Pick(0).Pick(1).Pick(-1).Pick(-1).Pick(-1);
 	trace.Clear();
 	RunConfigMenu(cancel.Runner(), &trace);
-	ok &= Expect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:1 key:esc llm-config:esc configuration:esc" &&
+	ok &= ConfigExpect(Join(trace, " ") == "configuration:0 llm-config:0 vendor:1 key:esc llm-config:esc configuration:esc" &&
 	             AuthStore::LoadSettings(stored, error) && stored.provider_endpoint == GetStartVendor(OPENROUTER).endpoint,
 	             "ESC at the new vendor's key prompt keeps the old vendor");
 	// API key row: re-enter the key, masked.
@@ -553,13 +553,13 @@ bool RunConfigTests()
 	key.Pick(0).Pick(2).Type(fake_key + "-new").Pick(-1).Pick(-1);
 	trace.Clear();
 	RunConfigMenu(key.Runner(), &trace);
-	ok &= Expect(Join(trace, " ") == "configuration:0 llm-config:2 key:0 llm-config:esc configuration:esc" &&
+	ok &= ConfigExpect(Join(trace, " ") == "configuration:0 llm-config:2 key:0 llm-config:esc configuration:esc" &&
 	             key.shown.GetCount() > 2 && key.shown[2].masked &&
 	             LoadFile(AppendFileName(home, "openrouter-apikey.txt")) == fake_key + "-new",
 	             "the API key row stores a new key through the key file");
 	for(const String& line : trace)
-		ok &= Expect(line.Find("FAKE") < 0, "traces never contain a key");
-	ok &= Expect(LoadFile(AuthStore::GetSettingsPath()).Find("FAKE") < 0 && LoadFile(GetTuiConfigPath()).Find("FAKE") < 0,
+		ok &= ConfigExpect(line.Find("FAKE") < 0, "traces never contain a key");
+	ok &= ConfigExpect(LoadFile(AuthStore::GetSettingsPath()).Find("FAKE") < 0 && LoadFile(GetTuiConfigPath()).Find("FAKE") < 0,
 	             "no key text in settings.yaml or sweagenttui.json");
 
 	// Applying a new model and effort to idle sessions that follow the old settings.
@@ -595,7 +595,7 @@ bool RunConfigTests()
 		int n = ApplyConfigToSessions(runtime, before, after);
 		AgentSessionInfo a, b, c;
 		runtime.GetInfo(follow, a); runtime.GetInfo(custom, b); runtime.GetInfo(foreign, c);
-		ok &= Expect(made && n == 3 && a.model_name == "new/model" && a.thinking_effort == 3 &&
+		ok &= ConfigExpect(made && n == 3 && a.model_name == "new/model" && a.thinking_effort == 3 &&
 		             b.model_name == "picked/by-hand" && b.thinking_effort == 3 &&
 		             c.model_name == "openai-only" && c.thinking_effort == 3,
 		             "idle sessions following the old model get the new one; other vendors and hand-picked models keep theirs");

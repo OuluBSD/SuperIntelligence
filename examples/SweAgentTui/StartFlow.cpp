@@ -343,7 +343,7 @@ bool RunStartFlowUi()
 
 // ---- --test-start-flow ----
 
-static bool Expect(bool condition, const char *message)
+static bool StartExpect(bool condition, const char *message)
 {
 	if(!condition)
 		Cerr() << "FAIL: " << message << "\n";
@@ -371,7 +371,7 @@ static Point CenteredCell(const PopupSpec& spec, Size screen)
 	return Point((screen.cx - box.cx) / 2, (screen.cy - box.cy) / 2);
 }
 
-static void SetTestEnv(const char *name, const String& value)
+static void StartSetTestEnv(const char *name, const String& value)
 {
 #ifdef PLATFORM_POSIX
 	setenv(name, ~value, 1);
@@ -385,8 +385,8 @@ bool RunStartFlowTests()
 	String home = AppendFileName(GetTempPath(), "sweagent_tui_start_" + SessionStore::GenerateId());
 	RealizeDirectory(home);
 	SetHomeDirectory(home);
-	SetTestEnv("SWEAGENT_SETTINGS", AppendFileName(home, ".sweagent/settings.yaml"));
-	bool ok = Expect(AuthStore::GetSettingsPath().StartsWith(home) && GetHomeDirectory() == home,
+	StartSetTestEnv("SWEAGENT_SETTINGS", AppendFileName(home, ".sweagent/settings.yaml"));
+	bool ok = StartExpect(AuthStore::GetSettingsPath().StartsWith(home) && GetHomeDirectory() == home,
 	                 "start-flow test runs in a temporary HOME");
 	if(!ok)
 		return false;
@@ -396,19 +396,19 @@ bool RunStartFlowTests()
 
 	// Geometry at the captured 104x54 pane: these boxes match the captures cell for cell.
 	Size pane(104, 54);
-	ok &= Expect(PopupBoxCells(KeySpec(3)) == Size(63, 5) && CenteredCell(KeySpec(3), pane) == Point(20, 24),
+	ok &= StartExpect(PopupBoxCells(KeySpec(3)) == Size(63, 5) && CenteredCell(KeySpec(3), pane) == Point(20, 24),
 	             "OpenRouter key box is 63x5 at (20,24)");
-	ok &= Expect(PopupBoxCells(KeySpec(2)) == Size(73, 5) && CenteredCell(KeySpec(2), pane) == Point(15, 24),
+	ok &= StartExpect(PopupBoxCells(KeySpec(2)) == Size(73, 5) && CenteredCell(KeySpec(2), pane) == Point(15, 24),
 	             "OpenAI key box is 73x5 at (15,24)");
-	ok &= Expect(PopupBoxCells(VendorSpec(3)) == Size(30, 8) && CenteredCell(VendorSpec(3), pane) == Point(37, 23),
+	ok &= StartExpect(PopupBoxCells(VendorSpec(3)) == Size(30, 8) && CenteredCell(VendorSpec(3), pane) == Point(37, 23),
 	             "vendor box is 30x8 at (37,23)");
-	ok &= Expect(PopupBoxCells(RequiredSpec()) == Size(37, 7) && CenteredCell(RequiredSpec(), pane) == Point(33, 23),
+	ok &= StartExpect(PopupBoxCells(RequiredSpec()) == Size(37, 7) && CenteredCell(RequiredSpec(), pane) == Point(33, 23),
 	             "key-required box is 37x7 at (33,23)");
-	ok &= Expect(PopupBoxCells(WelcomeSpec()).cy == 8 && PopupBoxCells(HelpSpec()).cy == 14,
+	ok &= StartExpect(PopupBoxCells(WelcomeSpec()).cy == 8 && PopupBoxCells(HelpSpec()).cy == 14,
 	             "welcome and help boxes have the captured heights");
 
 	AgentConfig config;
-	ok &= Expect(!IsApiKeyConfigured(config), "an empty HOME has no key");
+	ok &= StartExpect(!IsApiKeyConfigured(config), "an empty HOME has no key");
 
 	// First start: detours through ESC, an empty key, the key-required dialog and a vendor change.
 	ScriptedPopups first;
@@ -424,36 +424,36 @@ bool RunStartFlowTests()
 	     .Pick(0);           // help: OK
 	Vector<String> trace;
 	bool started = RunStartFlow(first.Runner(), &trace);
-	ok &= Expect(started && Join(trace, " ") ==
+	ok &= StartExpect(started && Join(trace, " ") ==
 	             "welcome:0 vendor:3 key:esc required:1 vendor:2 key:0 required:0 key:0 model:1 help:0",
 	             "first start walks welcome, vendor, key, key-required, model and help");
 	if(first.shown.GetCount() >= 9) {
-		ok &= Expect(first.shown[8].message == "Choose a OpenAI model:" && first.shown[8].tall &&
+		ok &= StartExpect(first.shown[8].message == "Choose a OpenAI model:" && first.shown[8].tall &&
 		             first.shown[8].search && first.shown[8].rows.GetCount() == 2 &&
 		             first.shown[8].rows[0] == "gpt-test-a", "the model step lists the vendor's models file");
-		ok &= Expect(first.shown[1].rows[3] == "OpenRouter*" && first.shown[1].rows[2] == "OpenAI",
+		ok &= StartExpect(first.shown[1].rows[3] == "OpenRouter*" && first.shown[1].rows[2] == "OpenAI",
 		             "the configured vendor carries the * marker");
-		ok &= Expect(first.shown[2].message.Find("https://openrouter.ai/keys") >= 0 &&
+		ok &= StartExpect(first.shown[2].message.Find("https://openrouter.ai/keys") >= 0 &&
 		             first.shown[2].message.Find("Enter your OpenRouter API key (ESC to cancel):") >= 0,
 		             "OpenRouter key prompt shows its key link");
-		ok &= Expect(first.shown[7].message.Find("https://platform.openai.com/api-keys") >= 0 &&
+		ok &= StartExpect(first.shown[7].message.Find("https://platform.openai.com/api-keys") >= 0 &&
 		             first.shown[7].input && first.shown[7].masked,
 		             "OpenAI key prompt shows its link and masks the input");
 	}
 	for(const String& line : trace)
-		ok &= Expect(line.Find(fake_key) < 0, "the trace never contains the key");
+		ok &= StartExpect(line.Find(fake_key) < 0, "the trace never contains the key");
 
 	String settings = LoadFile(AuthStore::GetSettingsPath());
 	String key_path = AppendFileName(home, "openai-apikey.txt");
-	ok &= Expect(LoadFile(key_path) == fake_key, "key is written to the vendor key file");
-	ok &= Expect(settings.Find(fake_key) < 0, "settings file holds no key text");
+	ok &= StartExpect(LoadFile(key_path) == fake_key, "key is written to the vendor key file");
+	ok &= StartExpect(settings.Find(fake_key) < 0, "settings file holds no key text");
 #ifdef PLATFORM_POSIX
 	struct stat st;
-	ok &= Expect(stat(key_path, &st) == 0 && (st.st_mode & 0777) == 0600, "key file mode is 0600");
+	ok &= StartExpect(stat(key_path, &st) == 0 && (st.st_mode & 0777) == 0600, "key file mode is 0600");
 #endif
 	AgentConfig stored;
 	String error;
-	ok &= Expect(AuthStore::LoadSettings(stored, error) &&
+	ok &= StartExpect(AuthStore::LoadSettings(stored, error) &&
 	             stored.api_key == "${file:~/openai-apikey.txt}" &&
 	             stored.provider_endpoint == GetStartVendor(2).endpoint &&
 	             stored.model_name == "gpt-test-b" &&
@@ -464,14 +464,14 @@ bool RunStartFlowTests()
 	ScriptedPopups second;
 	second.Pick(1);
 	trace.Clear();
-	ok &= Expect(RunStartFlow(second.Runner(), &trace) && Join(trace, " ") == "help:1" &&
+	ok &= StartExpect(RunStartFlow(second.Runner(), &trace) && Join(trace, " ") == "help:1" &&
 	             IsHelpDismissed("threads") && FileExists(GetTuiConfigPath()),
 	             "configured start shows only help; Don't show again is saved");
 
 	// Third start: nothing to show.
 	ScriptedPopups third;
 	trace.Clear();
-	ok &= Expect(RunStartFlow(third.Runner(), &trace) && trace.IsEmpty(), "dismissed help is not shown again");
+	ok &= StartExpect(RunStartFlow(third.Runner(), &trace) && trace.IsEmpty(), "dismissed help is not shown again");
 
 	// A key but no model and no model list: the model step asks for an id; ESC skips it.
 	stored.model_name.Clear();
@@ -480,12 +480,12 @@ bool RunStartFlowTests()
 	ScriptedPopups no_model;
 	no_model.Pick(-1);
 	trace.Clear();
-	ok &= Expect(RunStartFlow(no_model.Runner(), &trace) && Join(trace, " ") == "model-input:esc",
+	ok &= StartExpect(RunStartFlow(no_model.Runner(), &trace) && Join(trace, " ") == "model-input:esc",
 	             "without a model list the model step is an input box, and ESC skips it");
 	ScriptedPopups typed_model;
 	typed_model.Type("  vendor/typed-model ");
 	trace.Clear();
-	ok &= Expect(RunStartFlow(typed_model.Runner(), &trace) && Join(trace, " ") == "model-input:0" &&
+	ok &= StartExpect(RunStartFlow(typed_model.Runner(), &trace) && Join(trace, " ") == "model-input:0" &&
 	             AuthStore::LoadSettings(stored, error) && stored.model_name == "vendor/typed-model",
 	             "a typed model id is trimmed and saved");
 
@@ -495,15 +495,15 @@ bool RunStartFlowTests()
 	ScriptedPopups quit;
 	quit.Pick(1);
 	trace.Clear();
-	ok &= Expect(!RunStartFlow(quit.Runner(), &trace) && Join(trace, " ") == "welcome:1", "Quit ends the flow");
+	ok &= StartExpect(!RunStartFlow(quit.Runner(), &trace) && Join(trace, " ") == "welcome:1", "Quit ends the flow");
 	ScriptedPopups esc;
 	esc.Pick(-1);
 	trace.Clear();
-	ok &= Expect(!RunStartFlow(esc.Runner(), &trace) && Join(trace, " ") == "welcome:esc", "ESC on welcome ends the flow");
+	ok &= StartExpect(!RunStartFlow(esc.Runner(), &trace) && Join(trace, " ") == "welcome:esc", "ESC on welcome ends the flow");
 	ScriptedPopups required_quit;
 	required_quit.Pick(0).Pick(0).Pick(-1).Pick(2);
 	trace.Clear();
-	ok &= Expect(!RunStartFlow(required_quit.Runner(), &trace) &&
+	ok &= StartExpect(!RunStartFlow(required_quit.Runner(), &trace) &&
 	             Join(trace, " ") == "welcome:0 vendor:0 key:esc required:2" &&
 	             !FileExists(AuthStore::GetSettingsPath()),
 	             "Quit in the key-required dialog stores nothing");

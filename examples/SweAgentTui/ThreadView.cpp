@@ -289,7 +289,7 @@ PopupSpec ThreadErrorSpec(const String& text)
 	return s;
 }
 
-static bool Expect(bool condition, const char *what)
+static bool ViewExpect(bool condition, const char *what)
 {
 	if(!condition)
 		Cerr() << "FAIL: " << what << "\n";
@@ -299,20 +299,20 @@ static bool Expect(bool condition, const char *what)
 bool RunThreadViewTests()
 {
 	bool ok = true;
-	ok &= Expect(ThreadTitle("testi", String()) == "Thread: testi | workspace: (not configured)",
+	ok &= ViewExpect(ThreadTitle("testi", String()) == "Thread: testi | workspace: (not configured)",
 	             "title without a workspace matches the capture");
-	ok &= Expect(ThreadTitle("testi", "/home/u/repo") == "Thread: testi | workspace: /home/u/repo",
+	ok &= ViewExpect(ThreadTitle("testi", "/home/u/repo") == "Thread: testi | workspace: /home/u/repo",
 	             "title shows the linked folder");
-	ok &= Expect(FormatTokenCount(12) == "12" && FormatTokenCount(999) == "999" &&
+	ok &= ViewExpect(FormatTokenCount(12) == "12" && FormatTokenCount(999) == "999" &&
 	             FormatTokenCount(2234) == "2.23K" && FormatTokenCount(4600) == "4.60K" &&
 	             FormatTokenCount(7080) == "7.08K" && FormatTokenCount(1250000) == "1.25M",
 	             "token counts use noctium's K form");
-	ok &= Expect(TokenCounterText(2234, 12) == "[tokens:{in:2.23K out:12}]" && TokenCounterText(0, 0).IsEmpty(),
+	ok &= ViewExpect(TokenCounterText(2234, 12) == "[tokens:{in:2.23K out:12}]" && TokenCounterText(0, 0).IsEmpty(),
 	             "token counter text matches the capture");
-	ok &= Expect(JoinSegments(ThreadViewFooterSegments(false, String())) ==
+	ok &= ViewExpect(JoinSegments(ThreadViewFooterSegments(false, String())) ==
 	             "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusHistory:ESC",
 	             "input focus footer matches the capture");
-	ok &= Expect(JoinSegments(ThreadViewFooterSegments(true, "[tokens:{in:7.08K out:94}]")) ==
+	ok &= ViewExpect(JoinSegments(ThreadViewFooterSegments(true, "[tokens:{in:7.08K out:94}]")) ==
 	             "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusInput:i Workspace:w Rename:n Back:ESC [tokens:{in:7.08K out:94}]",
 	             "history focus footer matches the capture");
 	Conversation c;
@@ -329,41 +329,41 @@ bool RunThreadViewTests()
 	c.AddToolResult(a2, "t1", "listing");
 	int64 in, out;
 	ConversationTokens(c, in, out);
-	ok &= Expect(in == 4600 && out == 82 && TokenCounterText(in, out) == "[tokens:{in:4.60K out:82}]",
+	ok &= ViewExpect(in == 4600 && out == 82 && TokenCounterText(in, out) == "[tokens:{in:4.60K out:82}]",
 	             "the counter sums the usage of the branch");
 	TurnProgress p = ConversationProgress(c, true);
-	ok &= Expect(p.requests == 2 && p.tools == 1 && p.tool_calls == 1 && p.answering,
+	ok &= ViewExpect(p.requests == 2 && p.tools == 1 && p.tool_calls == 1 && p.answering,
 	             "turn progress counts requests and tools since the last user message");
-	ok &= Expect(InputBarText(false, false, 0) == "What can I help with?" &&
+	ok &= ViewExpect(InputBarText(false, false, 0) == "What can I help with?" &&
 	             InputBarText(true, false, 0) == "Thinking(0s)..." && InputBarText(true, true, 2) == "Processing(2s)..." &&
 	             InputBarRight(true, 2, ConversationProgress(c, false)) == "[time:2s req:1 tools:1]" &&
 	             InputBarRight(false, 2, p).IsEmpty(),
 	             "input bar texts follow the captures");
 	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
 	p = ConversationProgress(c, true);
-	ok &= Expect(InputBarWithReasoning("Processing(2s)...", p.reasoning) == "Processing(2s)... First step: list files." &&
+	ok &= ViewExpect(InputBarWithReasoning("Processing(2s)...", p.reasoning) == "Processing(2s)... First step: list files." &&
 	             InputBarWithReasoning("Thinking(0s)...", String()) == "Thinking(0s)..." &&
 	             InputBarWithReasoning("x", String('r', 100), 10) == "x rrrrrrr...",
 	             "show-reasoning appends the first reasoning line of the turn, clipped");
 	Size pane(104, 54);
 	auto at = [&](const PopupSpec& s) { Size b = PopupBoxCells(s); return Rect(Point((pane.cx - b.cx) / 2, (pane.cy - b.cy) / 2), b); };
-	ok &= Expect(at(ThreadViewTipsSpec()) == RectC(14, 16, 75, 22), "thread view tips box is 75x22 at (14,16)");
-	ok &= Expect(at(ThreadStartedSpec()) == RectC(14, 21, 75, 12), "thread started box is 75x12 at (14,21)");
-	ok &= Expect(at(RunningCommandsSpec()) == RectC(11, 21, 81, 12), "running commands box is 81x12 at (11,21)");
-	ok &= Expect(at(WorkspaceIntroSpec()) == RectC(9, 21, 85, 12), "workspace intro box is 85x12 at (9,21)");
-	ok &= Expect(at(WorkspaceChooserSpec("/home/sblo/Ohjelmat/octium", "/x")) == RectC(19, 22, 66, 10),
+	ok &= ViewExpect(at(ThreadViewTipsSpec()) == RectC(14, 16, 75, 22), "thread view tips box is 75x22 at (14,16)");
+	ok &= ViewExpect(at(ThreadStartedSpec()) == RectC(14, 21, 75, 12), "thread started box is 75x12 at (14,21)");
+	ok &= ViewExpect(at(RunningCommandsSpec()) == RectC(11, 21, 81, 12), "running commands box is 81x12 at (11,21)");
+	ok &= ViewExpect(at(WorkspaceIntroSpec()) == RectC(9, 21, 85, 12), "workspace intro box is 85x12 at (9,21)");
+	ok &= ViewExpect(at(WorkspaceChooserSpec("/home/sblo/Ohjelmat/octium", "/x")) == RectC(19, 22, 66, 10),
 	             "workspace chooser box is 66x10 at (19,22)");
-	ok &= Expect(RenameThreadSpec("testi").initial == "testi" && PopupBoxCells(RenameThreadSpec("t")) == PopupBoxCells(NewThreadSpec()),
+	ok &= ViewExpect(RenameThreadSpec("testi").initial == "testi" && PopupBoxCells(RenameThreadSpec("t")) == PopupBoxCells(NewThreadSpec()),
 	             "rename uses the name box of the thread list");
 	String root = AppendFileName(GetTempPath(), "sweagent_tui_git_" + SessionStore::GenerateId());
 	String sub = AppendFileName(AppendFileName(root, "a"), "b");
 	RealizeDirectory(sub);
 	bool none = FindGitRoot(sub).IsEmpty() || FindGitRoot(sub) != root; // a parent may be a repository
 	RealizeDirectory(AppendFileName(root, ".git"));
-	ok &= Expect(none && FindGitRoot(sub) == root && FindGitRoot(root) == root, "FindGitRoot walks up to .git");
+	ok &= ViewExpect(none && FindGitRoot(sub) == root && FindGitRoot(root) == root, "FindGitRoot walks up to .git");
 	DeleteFolderDeep(root);
 	PopupSpec err = ThreadErrorSpec(String('x', 10) + " " + String('y', 100));
-	ok &= Expect(Split(err.message, '\n', false).GetCount() == 3, "long error text wraps at 96 cells");
+	ok &= ViewExpect(Split(err.message, '\n', false).GetCount() == 3, "long error text wraps at 96 cells");
 	if(ok)
 		Cout() << "THREAD_VIEW_TEST_PASS\n";
 	return ok;
