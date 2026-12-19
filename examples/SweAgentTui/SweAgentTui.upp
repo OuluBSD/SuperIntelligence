@@ -20,7 +20,9 @@ file
 	ThreadView.cpp,
 	ThreadView.h,
 	ConfigMenu.cpp,
-	ConfigMenu.h;
+	ConfigMenu.h,
+	ToolApproval.cpp,
+	ToolApproval.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

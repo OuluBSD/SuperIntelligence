@@ -12,6 +12,7 @@
 #include "ThreadList.h"
 #include "ThreadView.h"
 #include "ConfigMenu.h"
+#include "ToolApproval.h"
 
 using namespace Upp;
 
@@ -288,9 +289,27 @@ public:
 	// call first (the session has no tools, so it fails), and every request
 	// reports noctium-like usage for the footer's token counter.
 	bool thread_view = false;
+	// Tools replay (APPROVED_TOOLS): a prompt with "run" gets a real shell call; the
+	// answer reports its output or the denial.
+	bool tools = false;
 	std::atomic<int> tool_call_count{0};
 	explicit SessionReplayProvider(const String& text) : reply(text) {}
 	ChatMessage Respond(const Vector<ChatMessage>& messages) {
+		if(tools && messages.GetCount()) {
+			const ChatMessage& last = messages.Top();
+			if(last.role == MessageRole::TOOL)
+				return MakeAssistantText(last.content.StartsWith("Error: the user denied") ? String("The command was denied.")
+				                         : "Command output: " + TrimBoth(last.content));
+			if(last.role == MessageRole::USER && last.content.Find("run") >= 0) {
+				ChatMessage call;
+				call.role = MessageRole::ASSISTANT;
+				ToolCall& tc = call.tool_calls.Add();
+				tc.id = Format("tools-call-%d", ++tool_call_count);
+				tc.name = "shell";
+				tc.arguments = Format("{\"command\":\"printf 'hello from shell %d\\\\n'\"}", (int)tool_call_count);
+				return call;
+			}
+		}
 		if(thread_view && messages.GetCount()) {
 			const ChatMessage& last = messages.Top();
 			if(last.role == MessageRole::TOOL)
@@ -309,7 +328,7 @@ public:
 	}
 	GenerationUsage GetLastUsage() const override {
 		GenerationUsage u;
-		if(thread_view) { u.prompt_tokens = 2234; u.completion_tokens = 12; u.total_tokens = 2246; }
+		if(thread_view || tools) { u.prompt_tokens = 2234; u.completion_tokens = 12; u.total_tokens = 2246; }
 		return u;
 	}
 	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools, const String&, ChatMessage& response) override {
@@ -328,7 +347,7 @@ public:
 		while(hold.load() && (!cancel || !cancel->load())) Sleep(5);
 		if(cancel && cancel->load()) return false;
 		if(fail.load()) return false;
-		if(thread_view) {
+		if(thread_view || tools) {
 			response = Respond(messages);
 			if(!response.content.IsEmpty()) on_delta(response.content);
 			return true;
@@ -1103,6 +1122,8 @@ class SessionWindow : public TopWindow {
 	// The older 80x25 fake replays keep their diagnostic input bar ("SESSION <name>
 	// <state>"); the live UI and the thread view replay show noctium's bar.
 	bool thread_view_test_ = false, diagnostics_ = false;
+	// --tools-replay: fake provider with real shell calls under APPROVED_TOOLS.
+	bool tools_test_ = false, approval_pending_ = false;
 	// First-time popups are shown once per run (and never after "Don't show again").
 	bool tips_shown_ = false, started_shown_ = false, running_shown_ = false, running_pending_ = false;
 	VectorMap<String, int> known_tool_calls_;
@@ -1148,7 +1169,32 @@ class SessionWindow : public TopWindow {
 			auto guard = alive_;
 			PostCallback([this, guard] { if(guard->load()) ShowRunningCommandsHint(); });
 		}
+		if(approval_pending_) {
+			approval_pending_ = false;
+			auto guard = alive_;
+			PostCallback([this, guard] { if(guard->load()) CheckApprovals(); });
+		}
 		return r;
+	}
+	// Tool calls waiting for approval (APPROVED_TOOLS, approvals on): one popup at a
+	// time, after any open popup. The first one in the open thread follows the
+	// first-time "Running commands:" hint, so the two always come in that order.
+	void CheckApprovals() {
+		if(!runtime_) return;
+		if(popup_open_) { approval_pending_ = true; return; }
+		for(;;) {
+			AgentToolApproval approval;
+			String name;
+			for(const AgentSessionInfo& info : runtime_->List())
+				if(runtime_->GetToolApproval(info.id, approval)) { name = info.name; break; }
+			if(approval.session_id.IsEmpty()) return;
+			if(!running_shown_ && details_ && selected_id_ == approval.session_id &&
+			   !IsHelpDismissed(RUNNING_COMMANDS_HELP)) {
+				ShowRunningCommandsHint();
+				continue;
+			}
+			AskToolApproval(*runtime_, approval.session_id, name, [this](const PopupSpec& spec) { return ShowPopup(spec); });
+		}
 	}
 	// A first-time popup with OK / "Don't show again".
 	void ShowHelpOnce(const char *id, const PopupSpec& spec) {
@@ -1216,8 +1262,13 @@ class SessionWindow : public TopWindow {
 			config_.api_key = after.api_key;
 			config_.model_name = after.model_name;
 			config_.thinking_effort = after.thinking_effort;
-			config_.mode = after.mode;
 			ApplyConfigToSessions(*runtime_, before, after);
+		}
+		// Security "Require approvals": every thread, running ones from their next tool call.
+		if(after.mode != before.mode) {
+			config_.mode = after.mode;
+			for(const AgentSessionInfo& info : runtime_->List())
+				runtime_->SetApprovalMode(info.id, after.mode, error);
 		}
 		UpdateList();
 	}
@@ -1238,7 +1289,7 @@ class SessionWindow : public TopWindow {
                 if(!msg.finish.IsEmpty()) result.Put("Finish: " + SafeTranscriptText(msg.finish) + "\n");
                 // Token usage is in the footer's counter, as in noctium, not in the history.
             }
-            else if(msg.role == "tool") result.Put("Tool result [" + msg.tool_call_id + "]: " + SafeTranscriptText(msg.content) + "\n");
+            else if(msg.role == "tool") result.Put("Tool result [" + msg.tool_call_id + "]: " + SafeTranscriptText(ClipToolResult(msg.content)) + "\n");
         }
         return result;
     }
@@ -1264,6 +1315,9 @@ class SessionWindow : public TopWindow {
 			}
 			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, streamed);
 			if(override_id < 0 && !remainder.IsEmpty()) display.Message("assistant", remainder);
+			AgentSessionInfo info; // a failed turn (no key, bad model, HTTP error) ends with its error
+			if(runtime_->GetInfo(selected_id_, info) && info.status == "error" && !info.last_error.IsEmpty())
+				display.Put("Error: " + SafeTranscriptText(ReadableTurnError(info.last_error)) + "\n");
 			if(initial || display.text != rendered_text_) {
 				transcript_.SetParagraphStyles(display.styles);
 				transcript_.ReplaceSnapshot(display.text, initial);
@@ -1461,6 +1515,8 @@ class SessionWindow : public TopWindow {
 			status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
 			return;
 		}
+		String missing = fake_ || selected_id_.IsEmpty() ? String() : MissingKeyText(info);
+		if(!missing.IsEmpty()) { ShowPopup(ThreadErrorSpec(missing)); return; } // the draft stays
 		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, ~composer_, error)) {
 			status_.SetText("Send failed: " + error); return;
 		}
@@ -1496,6 +1552,7 @@ class SessionWindow : public TopWindow {
 				RefreshConversation(); UpdateStatus(info);
 				header_.SetText(ThreadTitle(info.name, info.linked_workspace));
 			}
+			CheckApprovals();
 		});
 	}
 	void OnStream(const AgentSessionStreamEvent& event) {
@@ -1557,9 +1614,10 @@ public:
 		if(runtime_ && details_) RefreshConversation();
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
-	              bool thread_view_test = false)
-		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test) {
-		diagnostics_ = fake_ && !thread_view_test_;
+	              bool thread_view_test = false, bool tools_test = false)
+		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test),
+		  tools_test_(tools_test) {
+		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_;
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		transcript_.SetReadOnly();
 		transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
@@ -1603,11 +1661,16 @@ public:
 			if(thread_view_test_) reply = "Hello world! How can I help?";
 			auto p = std::make_unique<SessionReplayProvider>(reply);
 			p->thread_view = thread_view_test_;
+			p->tools = tools_test_;
 			if(markdown_test_) { p->markdown_chunks = true; p->hold_second.store(true); }
-			p->hold.store(true); SessionReplayProvider* raw = p.get();
+			p->hold.store(!tools_test_); SessionReplayProvider* raw = p.get();
 			providers_.push_back(std::move(p)); fake_by_name_.GetAdd(info.id) = raw; return raw;
 		};
-		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), AgentSessionToolPolicy::NO_TOOLS,
+		// The live UI runs the configured provider with SweAgent's tools under the approval
+		// mode (Security); the older fake replays keep their tool-less sessions.
+		AgentSessionToolPolicy tools = !fake_ || tools_test_ ? AgentSessionToolPolicy::APPROVED_TOOLS
+		                                                     : AgentSessionToolPolicy::NO_TOOLS;
+		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), tools,
 		                                                AgentSessionTextStreamPolicy::TEXT_DELTAS);
 		if(fake_) runtime_->SetClock([] { return s_fake_now.load(); });
 		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
@@ -1914,15 +1977,22 @@ GUI_APP_MAIN
 		SetExitCode(RunConfigTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-tools") >= 0) {
+		SetExitCode(RunToolTests() ? 0 : 1);
+		return;
+	}
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.
 	bool thread_view_replay = FindArgument(arguments, "--thread-view-replay") >= 0;
+	// --tools-replay: the thread view with a fake provider whose shell calls run for real
+	// (APPROVED_TOOLS): the approval popup, approve, deny, and Security approvals off.
+	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0;
 	// --start-flow-replay: the normal start flow (in whatever HOME the caller
 	// gives), then the fake-provider session list instead of live sessions.
 	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0;
 	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
-	                       start_flow_replay || thread_view_replay;
+	                       start_flow_replay || thread_view_replay || tools_replay;
 	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
@@ -1931,9 +2001,13 @@ GUI_APP_MAIN
 			SetModelCatalogNetwork(false); // the replay's model step reads its fake models file
 		if(start_flow && !RunStartFlowUi())
 			return;
-		String work = sessions_replay ? NewTestWorkspace() : GetEnv("SWEAGENT_WORKSPACE");
+		// The tools replay names its workspace in the approval popup, so both of its runs
+		// use the folder it gives in SWEAGENT_WORKSPACE.
+		String work = sessions_replay ? (tools_replay && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
+		                                                                                     : NewTestWorkspace())
+		                              : GetEnv("SWEAGENT_WORKSPACE");
 		if(sessions_replay) RealizeDirectory(work);
-		{ SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay); window.Run(); }
+		{ SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay); window.Run(); }
 		if(viewport_replay) {
 			for(int i = 0; i < 10; i++) {
 				Sleep(5);

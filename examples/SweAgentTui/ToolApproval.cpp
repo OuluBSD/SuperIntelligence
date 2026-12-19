@@ -1,0 +1,508 @@
+#include "ToolApproval.h"
+#include "StartFlow.h"
+#ifdef PLATFORM_POSIX
+#include <arpa/inet.h>
+#include <stdlib.h>
+#endif
+#include <thread>
+
+namespace Upp {
+
+static String PrintableLine(const String& s)
+{
+	String out;
+	for(int i = 0; i < s.GetCount(); i++) {
+		byte c = (byte)s[i];
+		if(c == '\t') out << "    ";
+		else out.Cat(c < 32 || c == 127 ? '?' : (char)c);
+	}
+	return out;
+}
+
+static String ClipCells(const String& line, int cells)
+{
+	WString w = ToUnicode(line, CHARSET_UTF8);
+	if(w.GetCount() <= cells)
+		return line;
+	return FromUnicode(w.Left(max(0, cells - 3)), CHARSET_UTF8) + "...";
+}
+
+PopupSpec ToolApprovalSpec(const AgentToolApproval& approval, const String& thread)
+{
+	enum { WIDTH = 90, LINES = 8 };
+	bool shell = approval.tool == "shell";
+	PopupSpec s;
+	s.id = "tool-approval";
+	String title = shell ? String("Run this shell command?")
+	             : approval.tool == "file_write" ? String("Write this file?")
+	             : approval.tool == "file_edit" ? String("Edit this file?")
+	             : "Run the " + approval.tool + " tool?";
+	s.message << title << "\n\n";
+	String what = Nvl(approval.summary, approval.arguments);
+	Vector<String> lines = Split(what, '\n', false);
+	while(lines.GetCount() && TrimBoth(lines.Top()).IsEmpty())
+		lines.Drop();
+	for(int i = 0; i < min(lines.GetCount(), (int)LINES); i++)
+		s.message << ClipCells((i == 0 && shell ? "  $ " : "    ") + PrintableLine(lines[i]), WIDTH) << "\n";
+	if(lines.GetCount() > LINES)
+		s.message << Format("    ... (%d more lines)\n", lines.GetCount() - LINES);
+	s.message << "\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH) << "\n"
+	          << ClipCells("Directory: " + PrintableLine(approval.directory), WIDTH);
+	s.rows << (shell ? "Yes, run it" : "Yes, allow it")
+	       << "Yes, and don't ask again for " + approval.tool + " in this thread"
+	       << (shell ? "No, don't run it (ESC)" : "No, don't allow it (ESC)");
+	s.min_width = 60;
+	return s;
+}
+
+AgentToolDecision ToolApprovalDecision(int choice)
+{
+	return choice == 0 ? AgentToolDecision::APPROVE_ONCE
+	     : choice == 1 ? AgentToolDecision::APPROVE_FOR_SESSION
+	     : AgentToolDecision::DENY;
+}
+
+bool AskToolApproval(AgentSessionRuntime& runtime, const String& session_id, const String& thread, PopupRunner run)
+{
+	AgentToolApproval approval;
+	if(!runtime.GetToolApproval(session_id, approval))
+		return false;
+	PopupResult r = run(ToolApprovalSpec(approval, thread));
+	String error; // the request may have ended meanwhile (stopped, shut down): nothing to decide then
+	runtime.DecideToolApproval(session_id, approval.request_id, ToolApprovalDecision(r.choice), error);
+	return true;
+}
+
+String ClipToolResult(const String& text, int max_lines)
+{
+	Vector<String> lines = Split(text, '\n', false);
+	while(lines.GetCount() && lines.Top().IsEmpty())
+		lines.Drop();
+	if(lines.GetCount() <= max_lines)
+		return Join(lines, "\n");
+	int more = lines.GetCount() - max_lines;
+	lines.SetCount(max_lines);
+	return Join(lines, "\n") + Format("\n... (%d more lines)", more);
+}
+
+String MissingKeyText(const AgentSessionInfo& info)
+{
+	String ref = info.api_key_reference;
+	if(ref.IsEmpty()) {
+		OpenAiCompatibleProvider provider; // the runtime's provider falls back to its default key file
+		ref = "${file:" + provider.api_key_path + "}";
+	}
+	if(!ExpandValueRefs(ref).IsEmpty())
+		return String();
+	int vendor = FindStartVendor(info.provider_endpoint);
+	String name = vendor >= 0 ? String(GetStartVendor(vendor).name) : String("this endpoint");
+	return "No API key is set for " + name + ".\n"
+	       "Go back to the thread list (ESC), press c, then LLM config, API key.";
+}
+
+String ReadableTurnError(const String& error)
+{
+	String e = ToLower(error);
+	if(e.Find("401") >= 0 || e.Find("403") >= 0 || e.Find("unauthorized") >= 0 || e.Find("api key") >= 0 ||
+	   e.Find("auth") >= 0)
+		return error + "\nCheck the API key: thread list (ESC), c, LLM config, API key.";
+	if(e.Find("404") >= 0 || e.Find("model") >= 0)
+		return error + "\nCheck the model: thread list (ESC), c, LLM config, Model.";
+	return error;
+}
+
+// ---- --test-tools ----
+
+static bool ToolExpect(bool condition, const char *message)
+{
+	if(!condition)
+		Cerr() << "FAIL: " << message << "\n";
+	return condition;
+}
+
+static void ToolSetTestEnv(const char *name, const String& value)
+{
+#ifdef PLATFORM_POSIX
+	setenv(name, ~value, 1);
+#else
+	_putenv_s(name, ~value);
+#endif
+}
+
+namespace {
+
+class ScriptProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	std::atomic<int> calls{0};
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&, ChatMessage& r) override {
+		int i = calls++;
+		if(i >= script.GetCount())
+			return false;
+		r = script[i];
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+};
+
+ChatMessage ShellCall(const String& id, const String& command)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall& tc = m.tool_calls.Add();
+	tc.id = id;
+	tc.name = "shell";
+	ValueMap args;
+	args.Add("command", command);
+	tc.arguments = AsJSON(Value(args));
+	return m;
+}
+
+ChatMessage Text(const String& text)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	m.content = text;
+	return m;
+}
+
+// A local OpenAI-compatible endpoint on 127.0.0.1 with canned replies: a JSON
+// body, or (when the request asks to stream) the same reply as SSE events.
+struct FakeOpenAiServer {
+	struct Reply {
+		int status = 200;
+		String json;
+		Vector<String> events;
+		Reply() {}
+		Reply(const Reply& o) : status(o.status), json(o.json), events(clone(o.events)) {}
+		Reply(Reply&&) = default;
+		Reply& operator=(const Reply& o) { status = o.status; json = o.json; events = clone(o.events); return *this; }
+	};
+	Array<Reply> replies;
+	TcpSocket listener;
+	int port = 0;
+	std::thread thread;
+	std::atomic<bool> stop{false};
+	std::mutex mutex;
+	Vector<String> bodies, auth;
+	int next = 0;
+
+	bool Start() {
+		uint32 loopback = htonl(INADDR_LOOPBACK);
+		for(int i = 0; i < 50 && !port; i++) {
+			int p = 20000 + Random(20000);
+			if(listener.Listen(p, 5, false, true, &loopback))
+				port = p;
+		}
+		if(!port)
+			return false;
+		thread = std::thread([this] { Run(); });
+		return true;
+	}
+	void Stop() {
+		stop = true;
+		if(thread.joinable())
+			thread.join();
+		listener.Close();
+	}
+	String Url() const { return Format("http://127.0.0.1:%d/v1/chat/completions", port); }
+	void Run() {
+		while(!stop) {
+			TcpSocket s;
+			s.Timeout(100);
+			if(!s.Accept(listener))
+				continue;
+			s.Timeout(5000);
+			int length = 0;
+			String authorization;
+			for(;;) {
+				String line = TrimBoth(s.GetLine());
+				if(line.IsEmpty() || s.IsError())
+					break;
+				int colon = line.Find(':');
+				if(colon < 0)
+					continue;
+				String name = ToLower(TrimBoth(line.Left(colon))), value = TrimBoth(line.Mid(colon + 1));
+				if(name == "content-length") length = ScanInt(value);
+				if(name == "authorization") authorization = value;
+			}
+			String body = length > 0 ? s.GetAll(length) : String();
+			Reply reply;
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				bodies.Add(body);
+				auth.Add(authorization);
+				if(next < replies.GetCount())
+					reply = replies[next++];
+				else {
+					reply.status = 500;
+					reply.json = "{\"error\":{\"message\":\"no canned reply left\"}}";
+				}
+			}
+			bool stream = reply.status == 200 && body.Find("\"stream\":true") >= 0 && reply.events.GetCount();
+			String content;
+			if(stream) {
+				for(const String& e : reply.events)
+					content << "data: " << e << "\n\n";
+				content << "data: [DONE]\n\n";
+			}
+			else
+				content = reply.json;
+			String head = Format("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+			                     reply.status, reply.status == 200 ? "OK" : reply.status == 401 ? "Unauthorized" : "Error",
+			                     stream ? "text/event-stream" : "application/json", content.GetCount());
+			s.PutAll(head + content);
+			s.Close();
+		}
+	}
+};
+
+FakeOpenAiServer::Reply ToolCallReply(const String& id, const String& command)
+{
+	FakeOpenAiServer::Reply r;
+	ValueMap args;
+	args.Add("command", command);
+	String call = Format("{\"index\":0,\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":%s}}",
+	                     id, AsJSON(AsJSON(Value(args))));
+	String usage = "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}";
+	r.json = "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":null,"
+	         "\"tool_calls\":[" + call + "]},\"finish_reason\":\"tool_calls\"}]," + usage + "}";
+	r.events << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" +
+	            call + "]},\"finish_reason\":null}]}"
+	         << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]," + usage + "}";
+	return r;
+}
+
+FakeOpenAiServer::Reply TextReply(const String& a, const String& b)
+{
+	FakeOpenAiServer::Reply r;
+	String usage = "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":2,\"total_tokens\":22}";
+	r.json = "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+	         AsJSON(a + b) + "},\"finish_reason\":\"stop\"}]," + usage + "}";
+	r.events << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":" +
+	            AsJSON(a) + "},\"finish_reason\":null}]}"
+	         << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + AsJSON(b) +
+	            "},\"finish_reason\":\"stop\"}]," + usage + "}";
+	return r;
+}
+
+bool WaitApproval(AgentSessionRuntime& runtime, const String& id)
+{
+	AgentToolApproval a;
+	for(int64 end = msecs() + 10000; msecs() < end; Sleep(2))
+		if(runtime.GetToolApproval(id, a))
+			return true;
+	return false;
+}
+
+bool WaitStatus(AgentSessionRuntime& runtime, const String& id, const char *status)
+{
+	AgentSessionInfo info;
+	for(int64 end = msecs() + 10000; msecs() < end; Sleep(2))
+		if(runtime.GetInfo(id, info) && info.status == status)
+			return true;
+	return false;
+}
+
+String LastOf(AgentSessionRuntime& runtime, const String& id, const char *role)
+{
+	Conversation c;
+	runtime.GetConversation(id, c);
+	String out;
+	for(int m : c.GetPath())
+		if(c.Get(m).role == role)
+			out = c.Get(m).content;
+	return out;
+}
+
+struct Answers {
+	Vector<int> choices;
+	Array<PopupSpec> shown;
+	PopupRunner Runner() {
+		return [this](const PopupSpec& spec) {
+			shown.Add(spec);
+			PopupResult r;
+			r.choice = choices.GetCount() ? choices[0] : -1;
+			if(choices.GetCount()) choices.Remove(0);
+			return r;
+		};
+	}
+};
+
+}
+
+bool RunToolTests()
+{
+	String home = AppendFileName(GetTempPath(), "sweagent_tui_tools_" + SessionStore::GenerateId());
+	RealizeDirectory(home);
+	SetHomeDirectory(home);
+	ToolSetTestEnv("HOME", home);
+	ToolSetTestEnv("SWEAGENT_SETTINGS", AppendFileName(home, ".sweagent/settings.yaml"));
+	bool ok = ToolExpect(GetHomeDirectory() == home, "tools test runs in a temporary HOME");
+	if(!ok)
+		return false;
+	String work = AppendFileName(home, "work");
+	RealizeDirectory(work);
+
+	// The popup.
+	AgentToolApproval a;
+	a.tool = "shell"; a.summary = "echo hi\nls -l"; a.directory = "/w"; a.request_id = "c1";
+	PopupSpec spec = ToolApprovalSpec(a, "testi");
+	ok &= ToolExpect(spec.id == "tool-approval" && spec.message.StartsWith("Run this shell command?\n\n  $ echo hi\n    ls -l\n") &&
+	             spec.message.Find("Thread: testi\nDirectory: /w") >= 0 && spec.rows.GetCount() == 3 &&
+	             spec.rows[0] == "Yes, run it" && spec.rows[1] == "Yes, and don't ask again for shell in this thread" &&
+	             spec.rows[2] == "No, don't run it (ESC)" && spec.focus == 0,
+	             "the approval popup shows the command, thread, folder and three choices");
+	a.summary = "x\x1b[31m\t" + String('y', 200);
+	PopupSpec clipped = ToolApprovalSpec(a, "t");
+	ok &= ToolExpect(clipped.message.Find('\x1b') < 0 && clipped.message.Find("  $ x?[31m    yyy") >= 0 && clipped.message.Find("...\n") >= 0,
+	             "control characters are replaced and long lines clipped");
+	String many;
+	for(int i = 0; i < 12; i++) many << "line " << i << "\n";
+	a.summary = many;
+	ok &= ToolExpect(ToolApprovalSpec(a, "t").message.Find("    ... (4 more lines)") >= 0, "a long command shows 8 lines");
+	a.tool = "file_write"; a.summary = "notes.txt";
+	PopupSpec file = ToolApprovalSpec(a, "t");
+	ok &= ToolExpect(file.message.StartsWith("Write this file?\n\n    notes.txt\n") && file.rows[0] == "Yes, allow it",
+	             "a file tool shows its path");
+	ok &= ToolExpect(ToolApprovalDecision(0) == AgentToolDecision::APPROVE_ONCE &&
+	             ToolApprovalDecision(1) == AgentToolDecision::APPROVE_FOR_SESSION &&
+	             ToolApprovalDecision(2) == AgentToolDecision::DENY && ToolApprovalDecision(-1) == AgentToolDecision::DENY,
+	             "choices map to decisions; ESC denies");
+	ok &= ToolExpect(ClipToolResult("a\nb\n") == "a\nb" && ClipToolResult("1\n2\n3\n4", 2) == "1\n2\n... (2 more lines)",
+	             "long tool results are clipped in the history");
+	ok &= ToolExpect(ReadableTurnError("LLM request failed: HTTP 401 Unauthorized").Find("Check the API key") >= 0 &&
+	             ReadableTurnError("LLM request failed: HTTP 404 Not Found: model x").Find("Check the model") >= 0 &&
+	             ReadableTurnError("Max steps reached") == "Max steps reached", "turn errors get a hint");
+	AgentSessionInfo keyless;
+	keyless.provider_endpoint = "https://openrouter.ai/api/v1/chat/completions";
+	keyless.api_key_reference = "${file:~/openrouter-apikey.txt}";
+	ok &= ToolExpect(MissingKeyText(keyless).StartsWith("No API key is set for OpenRouter.") &&
+	             MissingKeyText(keyless).Find("press c, then LLM config, API key") >= 0, "a missing key points to c");
+	const String fake_key = "sk-or-v1-FAKE-tools-0123456789";
+	SaveFile(AppendFileName(home, "openrouter-apikey.txt"), fake_key);
+	ok &= ToolExpect(MissingKeyText(keyless).IsEmpty(), "a stored key is found");
+
+	// The approval flow with a fake provider and APPROVED_TOOLS.
+	AgentConfig config;
+	config.workspace_dir = work;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "fake/model";
+	config.max_steps = 4;
+	ArrayMap<String, ScriptProvider> providers;
+	providers.Add("Deny").script << ShellCall("d1", "printf x > denied.txt") << Text("ok, not run");
+	providers.Add("Esc").script << ShellCall("e1", "printf x > esc.txt") << Text("ok, not run");
+	providers.Add("Once").script << ShellCall("o1", "printf approved") << Text("ran");
+	providers.Add("Session").script << ShellCall("s1", "printf 1 > s1.txt") << ShellCall("s2", "printf 2 > s2.txt") << Text("both");
+	providers.Add("Yolo").script << ShellCall("y1", "printf y > yolo.txt") << Text("ran");
+	{
+		AgentSessionRuntime runtime(AppendFileName(home, "catalog.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String id, error;
+		Answers answers;
+		answers.choices << 2;
+		ok &= ToolExpect(runtime.Create("Deny", config, id, error) && runtime.Send(id, "run", error) && WaitApproval(runtime, id),
+		             "confirm: the shell call waits");
+		ok &= ToolExpect(AskToolApproval(runtime, id, "Deny", answers.Runner()) && answers.shown.GetCount() == 1 &&
+		             answers.shown[0].message.Find("$ printf x > denied.txt") >= 0 &&
+		             answers.shown[0].message.Find("Directory: " + work) >= 0, "the popup shows the waiting call");
+		ok &= ToolExpect(WaitStatus(runtime, id, "ready") && !FileExists(AppendFileName(work, "denied.txt")) &&
+		             LastOf(runtime, id, "tool") == Agent::DENIED_OBSERVATION && LastOf(runtime, id, "assistant") == "ok, not run",
+		             "No: the command does not run and the model is told");
+		ok &= ToolExpect(!AskToolApproval(runtime, id, "Deny", answers.Runner()) && answers.shown.GetCount() == 1,
+		             "nothing waits afterwards: no popup");
+		answers.choices << -1;
+		ok &= ToolExpect(runtime.Create("Esc", config, id, error) && runtime.Send(id, "run", error) && WaitApproval(runtime, id) &&
+		             AskToolApproval(runtime, id, "Esc", answers.Runner()) && WaitStatus(runtime, id, "ready") &&
+		             !FileExists(AppendFileName(work, "esc.txt")), "ESC denies");
+		answers.choices << 0;
+		ok &= ToolExpect(runtime.Create("Once", config, id, error) && runtime.Send(id, "run", error) && WaitApproval(runtime, id) &&
+		             AskToolApproval(runtime, id, "Once", answers.Runner()) && WaitStatus(runtime, id, "ready") &&
+		             LastOf(runtime, id, "tool").Find("approved") >= 0, "Yes: the command runs and its output is the result");
+		answers.choices << 1;
+		int shown = answers.shown.GetCount();
+		ok &= ToolExpect(runtime.Create("Session", config, id, error) && runtime.Send(id, "run", error) && WaitApproval(runtime, id) &&
+		             AskToolApproval(runtime, id, "Session", answers.Runner()) && WaitStatus(runtime, id, "ready") &&
+		             FileExists(AppendFileName(work, "s1.txt")) && FileExists(AppendFileName(work, "s2.txt")) &&
+		             answers.shown.GetCount() == shown + 1, "don't ask again: the second shell call runs without a popup");
+		AgentConfig yolo = config;
+		yolo.mode = "yolo"; // Security: Require approvals [off]
+		std::atomic<int> requests{0};
+		runtime.WhenToolApproval = [&](const AgentToolApproval&) { requests++; };
+		ok &= ToolExpect(runtime.Create("Yolo", yolo, id, error) && runtime.Send(id, "run", error) &&
+		             WaitStatus(runtime, id, "ready") && FileExists(AppendFileName(work, "yolo.txt")) && requests == 0,
+		             "yolo: the command runs without asking");
+		runtime.Shutdown();
+	}
+
+	// The real OpenAiCompatibleProvider against a local fake endpoint.
+	FakeOpenAiServer server;
+	server.replies.Add(ToolCallReply("http-call-1", "printf http-ok"));
+	server.replies.Add(TextReply("HTTP ", "done"));
+	FakeOpenAiServer::Reply denied;
+	denied.status = 401;
+	denied.json = "{\"error\":{\"message\":\"No auth credentials found\",\"code\":401}}";
+	server.replies.Add(denied);
+	ok &= ToolExpect(server.Start(), "the fake endpoint listens on 127.0.0.1");
+	if(server.port) {
+		AgentConfig http = config;
+		http.provider_endpoint = server.Url();
+		http.api_key = "${file:~/openrouter-apikey.txt}";
+		http.model_name = "fake/http-model";
+		AgentSessionRuntime runtime(AppendFileName(home, "http-catalog.json"), {}, AgentSessionToolPolicy::APPROVED_TOOLS,
+		                            AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String deltas;
+		std::mutex delta_mutex;
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& e) {
+			std::lock_guard<std::mutex> lock(delta_mutex);
+			if(e.kind == AgentSessionStreamKind::TEXT_DELTA) deltas << e.text;
+		};
+		String id, error;
+		Answers answers;
+		answers.choices << 0;
+		ok &= ToolExpect(runtime.Create("HTTP", http, id, error) && runtime.Send(id, "run printf", error) && WaitApproval(runtime, id),
+		             "HTTP: the streamed tool call waits for approval");
+		ok &= ToolExpect(AskToolApproval(runtime, id, "HTTP", answers.Runner()) && answers.shown.GetCount() == 1 &&
+		             answers.shown[0].message.Find("$ printf http-ok") >= 0, "HTTP: the popup shows the command");
+		ok &= ToolExpect(WaitStatus(runtime, id, "ready") && LastOf(runtime, id, "tool").Find("http-ok") >= 0 &&
+		             LastOf(runtime, id, "assistant") == "HTTP done", "HTTP: the command ran and the answer arrived");
+		{
+			std::lock_guard<std::mutex> lock(delta_mutex);
+			ok &= ToolExpect(deltas == "HTTP done", "HTTP: the answer streamed as deltas");
+		}
+		std::lock_guard<std::mutex> lock(server.mutex);
+		ok &= ToolExpect(server.bodies.GetCount() == 2 && server.auth.GetCount() == 2 &&
+		             server.auth[0] == "Bearer " + fake_key && server.auth[1] == server.auth[0],
+		             "HTTP: the key from the key file is sent as the bearer token");
+		ok &= ToolExpect(server.bodies.GetCount() == 2 && server.bodies[0].Find("\"fake/http-model\"") >= 0 &&
+		             server.bodies[0].Find("\"name\":\"shell\"") >= 0 && server.bodies[0].Find("\"stream\":true") >= 0 &&
+		             server.bodies[1].Find("http-ok") >= 0 && server.bodies[1].Find("http-call-1") >= 0,
+		             "HTTP: requests carry the model, the tools and the tool result");
+	}
+	if(server.port) {
+		AgentConfig http = config;
+		http.provider_endpoint = server.Url();
+		http.api_key = "${file:~/openrouter-apikey.txt}";
+		http.model_name = "fake/http-model";
+		AgentSessionRuntime runtime(AppendFileName(home, "http-error-catalog.json"), {}, AgentSessionToolPolicy::APPROVED_TOOLS,
+		                            AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String id, error;
+		AgentSessionInfo info;
+		ok &= ToolExpect(runtime.Create("HTTP error", http, id, error) && runtime.Send(id, "hello", error) &&
+		             WaitStatus(runtime, id, "error") && runtime.GetInfo(id, info) && info.last_error.Find("401") >= 0 &&
+		             ReadableTurnError(info.last_error).Find("Check the API key") >= 0,
+		             "HTTP 401: the turn fails with a readable error");
+		ok &= ToolExpect(info.last_error.Find(fake_key) < 0, "the error does not contain the key");
+		runtime.Shutdown();
+	}
+	server.Stop();
+	DeleteFolderDeep(home);
+	if(ok)
+		Cout() << "TOOLS_TEST_PASS\n";
+	return ok;
+}
+
+}
