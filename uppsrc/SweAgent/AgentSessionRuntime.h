@@ -103,6 +103,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
+	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -112,7 +113,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
-	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort) {}
+	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -135,6 +136,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		archived = o.archived;
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
+		approval_mode = o.approval_mode;
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -159,7 +161,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("needs_review", needs_review)
 		    ("archived", archived)
 		    ("linked_workspace", linked_workspace)
-		    ("thinking_effort", thinking_effort);
+		    ("thinking_effort", thinking_effort)
+		    ("approval_mode", approval_mode);
 	}
 };
 
@@ -197,7 +200,24 @@ private:
 	void Prune(int64 now);
 };
 
-enum class AgentSessionToolPolicy { STANDARD_TOOLS, NO_TOOLS };
+// STANDARD_TOOLS: shell, file and list tools, run without asking. NO_TOOLS: none.
+// APPROVED_TOOLS: the standard tools, and in a session whose approval_mode asks
+// (Agent::ApprovalRequired) each call of a tool that NeedsApproval() waits for
+// DecideToolApproval. Pause and Shutdown deny a waiting call.
+enum class AgentSessionToolPolicy { STANDARD_TOOLS, NO_TOOLS, APPROVED_TOOLS };
+
+// A tool call waiting for the user's decision (APPROVED_TOOLS).
+struct AgentToolApproval : Moveable<AgentToolApproval> {
+	String session_id;
+	String request_id; // the tool call id
+	String tool;       // "shell", "file_write", "file_edit"
+	String arguments;  // the call's raw JSON arguments
+	String summary;    // the shell command, or the file path of a file tool
+	String directory;  // where it would run: the linked workspace, else the session workspace
+	int64 created = 0;
+};
+
+enum class AgentToolDecision { DENY, APPROVE_ONCE, APPROVE_FOR_SESSION };
 
 enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS };
 
@@ -228,6 +248,8 @@ public:
 	Function<LlmProvider*(const AgentSessionInfo&)> WhenProvider;
 	// Synchronous worker-thread callback. Copy the event and marshal it to a UI thread if needed.
 	Event<const AgentSessionStreamEvent&> WhenStream;
+	// APPROVED_TOOLS: a tool call started waiting (worker thread, after WhenChanged).
+	Event<const AgentToolApproval&> WhenToolApproval;
 
 	bool Load();
 	bool Create(const String& name, const AgentConfig& config, String& id, String& error);
@@ -244,6 +266,15 @@ public:
 	// Reasoning effort for the session's next requests (AgentConfig::thinking_effort:
 	// 0 = model default, 1 low, 2 medium, 3 high). Rejected while the session runs.
 	bool SetThinkingEffort(const String& id, int effort, String& error);
+	// The session's approval mode (AgentConfig::mode: "confirm", "human" or "yolo").
+	// Allowed while the session runs; it applies to the next tool call.
+	bool SetApprovalMode(const String& id, const String& mode, String& error);
+	// The tool call this session is waiting on (APPROVED_TOOLS), if any.
+	bool GetToolApproval(const String& id, AgentToolApproval& approval) const;
+	// Decides the waiting call `request_id`. APPROVE_FOR_SESSION also approves later calls
+	// of the same tool in this session until the runtime ends (not stored in the catalog).
+	bool DecideToolApproval(const String& id, const String& request_id, AgentToolDecision decision,
+	                        String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
 	// Catalog order. include_archived = false hides archived sessions.
@@ -298,6 +329,7 @@ private:
 	RuntimeSession* FindLocked(const String& id) const;
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
+	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);
 	void StartBroker();

@@ -28,6 +28,12 @@ struct AgentSessionRuntime::RuntimeSession {
 	String stream_error;
 	bool stream_active = false;
 	bool recovered = false;
+	// APPROVED_TOOLS: the tool call waiting for a decision; guarded by the runtime's mutex_.
+	std::condition_variable approval_wake;
+	bool approval_waiting = false;
+	int approval_decision = -1; // AgentToolDecision, -1 = none yet
+	AgentToolApproval approval;
+	Index<String> approved_tools; // APPROVE_FOR_SESSION, by tool name
 
 	RuntimeSession() : agent(20) {}
 };
@@ -126,6 +132,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.model_name = info.model_name;
 	agent.config.use_environment_model = false;
 	agent.config.thinking_effort = info.thinking_effort;
+	agent.config.mode = info.approval_mode;
 	agent.config.max_steps = info.max_steps;
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt =
@@ -146,7 +153,8 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	LlmProvider* provider = WhenProvider ? WhenProvider(info) : nullptr;
 	agent.SetProvider(provider ? provider : &session->provider);
 	agent.max_steps = info.max_steps;
-	if(tool_policy_ == AgentSessionToolPolicy::STANDARD_TOOLS) {
+	if(tool_policy_ == AgentSessionToolPolicy::STANDARD_TOOLS ||
+	   tool_policy_ == AgentSessionToolPolicy::APPROVED_TOOLS) {
 		ShellTool* shell = new ShellTool;
 		shell->SetEnvironment("SWEAGENT_SOCKET", broker_path_);
 		shell->SetEnvironment("SWEAGENT_SESSION_ID", info.id);
@@ -176,6 +184,10 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->snapshot = agent.conversation;
 
 	RuntimeSession* raw = session.get();
+	if(tool_policy_ == AgentSessionToolPolicy::APPROVED_TOOLS)
+		agent.WhenApproveTool = [this, raw](const ToolCall& call, const ValueMap& args) {
+			return WaitToolApproval(raw, call, args);
+		};
 	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_DELTAS)
 		agent.WhenTextDelta = [this, raw](const String& delta) {
 			if(delta.IsEmpty())
@@ -312,6 +324,7 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
+	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -374,6 +387,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
+	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -670,6 +684,10 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 		}
 	}
 	session->agent.Cancel();
+	{
+		std::lock_guard<std::mutex> lock(mutex_); // a waiting tool call sees the cancel (denied)
+	}
+	session->approval_wake.notify_all();
 	session->wake.notify_one();
 	Notify(id);
 	return true;
@@ -794,6 +812,117 @@ bool AgentSessionRuntime::SetThinkingEffort(const String& id, int effort, String
 	return true;
 }
 
+bool AgentSessionRuntime::SetApprovalMode(const String& id, const String& mode, String& error)
+{
+	String selected = TrimBoth(mode);
+	if(selected.IsEmpty()) {
+		error = "approval mode is required";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.approval_mode == selected)
+			return true;
+		String old = session->info.approval_mode;
+		session->info.approval_mode = selected;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.approval_mode = old;
+			error = "failed to persist approval mode";
+			return false;
+		}
+		if(!session->agent.running.load())
+			session->agent.config.mode = selected;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::GetToolApproval(const String& id, AgentToolApproval& approval) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session || !session->approval_waiting || session->approval_decision >= 0)
+		return false;
+	approval = session->approval;
+	return true;
+}
+
+bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& request_id,
+                                             AgentToolDecision decision, String& error)
+{
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(!session->approval_waiting || session->approval_decision >= 0 ||
+		   session->approval.request_id != request_id) {
+			error = "no tool call is waiting for this decision";
+			return false;
+		}
+		session->approval_decision = (int)decision;
+	}
+	session->approval_wake.notify_all();
+	return true;
+}
+
+// The APPROVED_TOOLS gate (Agent::WhenApproveTool), on the session's worker thread.
+bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& call, const ValueMap& args)
+{
+	AgentToolApproval request;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
+			return false;
+		if(!Agent::ApprovalRequired(raw->info.approval_mode) || raw->approved_tools.Find(call.name) >= 0)
+			return true;
+		request.session_id = raw->info.id;
+		request.request_id = call.id;
+		request.tool = call.name;
+		request.arguments = call.arguments;
+		for(const char *key : { "command", "cmd", "path", "file" })
+			if(IsString(args[key]) && !IsNull(args[key])) {
+				request.summary = args[key];
+				break;
+			}
+		request.directory = Nvl(raw->info.linked_workspace, raw->info.workspace_dir);
+		request.created = Now();
+		raw->approval = request;
+		raw->approval_waiting = true;
+		raw->approval_decision = -1;
+	}
+	Notify(request.session_id);
+	if(WhenToolApproval)
+		WhenToolApproval(request);
+	int decision;
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		raw->approval_wake.wait(lock, [&] {
+			return raw->approval_decision >= 0 || shutting_down_ || raw->shutdown.load() ||
+			       raw->agent.cancel_requested.load();
+		});
+		decision = raw->approval_decision;
+		if(raw->agent.cancel_requested.load() || shutting_down_ || raw->shutdown.load())
+			decision = (int)AgentToolDecision::DENY;
+		raw->approval_waiting = false;
+		raw->approval_decision = -1;
+		raw->approval = AgentToolApproval();
+		if(decision == (int)AgentToolDecision::APPROVE_FOR_SESSION)
+			raw->approved_tools.FindAdd(call.name);
+	}
+	Notify(request.session_id);
+	return decision == (int)AgentToolDecision::APPROVE_ONCE || decision == (int)AgentToolDecision::APPROVE_FOR_SESSION;
+}
+
 void AgentSessionRuntime::RunSession(RuntimeSession* session)
 {
 	for(;;) {
@@ -811,6 +940,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				continue;
 			session->info.status = "running";
 			session->info.updated = Now();
+			session->agent.config.mode = session->info.approval_mode;
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
@@ -1091,8 +1221,10 @@ void AgentSessionRuntime::Shutdown()
 		}
 		SaveCatalogLocked();
 	}
-	for(RuntimeSession* session : sessions)
+	for(RuntimeSession* session : sessions) {
+		session->approval_wake.notify_all();
 		session->wake.notify_one();
+	}
 	for(RuntimeSession* session : sessions)
 		if(session->worker.joinable())
 			session->worker.join();

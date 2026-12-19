@@ -31,6 +31,15 @@ public:
 	Event<const ChatResult&>          WhenGeneration;
 	Event<const Conversation&>         WhenConversationChanged;
 	Event<const String&>                WhenInputAccepted;
+	// Tool approval gate. When set, it is called on the agent thread before each call of a
+	// tool whose NeedsApproval() is true, after WhenAction; the call blocks until it returns.
+	// false = the call is not run and the model gets a denial as the tool result. The host
+	// applies the approval mode (AgentConfig::mode, see ApprovalRequired). Without a gate,
+	// tools run as before.
+	Function<bool(const ToolCall&, const ValueMap&)> WhenApproveTool;
+	// mini-swe-agent's modes: "confirm" (the default) and "human" ask before commands, "yolo" does not.
+	static bool ApprovalRequired(const String& mode) { return mode != "yolo"; }
+	static constexpr const char *DENIED_OBSERVATION = "Error: the user denied this tool call; it was not run.";
 
 	Agent(int max_steps_ = 10);
 	~Agent() {}

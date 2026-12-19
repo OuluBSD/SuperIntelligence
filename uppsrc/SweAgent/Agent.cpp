@@ -452,6 +452,10 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			else if(!tool) {
 				observation = "Error: Tool '" + tc.name + "' not found.";
 			}
+			else if(tool->NeedsApproval() && WhenApproveTool && !WhenApproveTool(tc, args)) {
+				observation = cancel_requested.load() ? String("Error: tool call cancelled before execution.")
+				                                      : String(DENIED_OBSERVATION);
+			}
 			else {
 				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
 					shell->timeout_seconds = config.tool_timeout_secs;

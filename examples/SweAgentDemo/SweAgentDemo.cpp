@@ -4914,6 +4914,223 @@ static bool RunTest48()
 	return success;
 }
 
+static String ShellArgs(const String& command)
+{
+	ValueMap args;
+	args.Add("command", command);
+	return AsJSON(Value(args));
+}
+
+static bool WaitForToolApproval(AgentSessionRuntime& runtime, const String& id, AgentToolApproval& approval)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		if(runtime.GetToolApproval(id, approval))
+			return true;
+		Sleep(2);
+	}
+	return false;
+}
+
+static String LastToolObservation(AgentSessionRuntime& runtime, const String& id)
+{
+	Conversation conversation;
+	runtime.GetConversation(id, conversation);
+	String observation;
+	for(int message_id : conversation.GetPath())
+		if(conversation.Get(message_id).role == "tool")
+			observation = conversation.Get(message_id).content;
+	return observation;
+}
+
+static bool RunTest49()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 49: Tool Approvals (APPROVED_TOOLS)         ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_tool_approval_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/approvals";
+	config.max_steps = 4;
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "Deny", "Once", "Session", "Yolo", "Pause", "Shutdown" })
+		providers.Add(name);
+	providers.Get("Deny").script.Add(MakeToolCallResponse("deny-1", "shell", ShellArgs("echo no > denied.txt")));
+	providers.Get("Deny").script.Add(MakeContentResponse("denied, stopping"));
+	providers.Get("Once").script.Add(MakeToolCallResponse("once-1", "shell", ShellArgs("echo yes > once.txt")));
+	providers.Get("Once").script.Add(MakeToolCallResponse("once-2", "list_dir", "{\"path\":\".\"}"));
+	providers.Get("Once").script.Add(MakeContentResponse("ran once"));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-1", "shell", ShellArgs("echo 1 > s1.txt")));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-2", "shell", ShellArgs("echo 2 > s2.txt")));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-3", "file_write",
+		"{\"path\":\"w.txt\",\"content\":\"x\"}"));
+	providers.Get("Session").script.Add(MakeContentResponse("session done"));
+	providers.Get("Yolo").script.Add(MakeToolCallResponse("yolo-1", "shell", ShellArgs("echo y > yolo.txt")));
+	providers.Get("Yolo").script.Add(MakeContentResponse("yolo done"));
+	providers.Get("Pause").script.Add(MakeToolCallResponse("pause-1", "shell", ShellArgs("echo p > paused.txt")));
+	providers.Get("Shutdown").script.Add(MakeToolCallResponse("shut-1", "shell", ShellArgs("echo s > shutdown.txt")));
+	String error;
+	String deny, once, session, yolo, paused;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS);
+		check(runtime.GetToolPolicy() == AgentSessionToolPolicy::APPROVED_TOOLS, "the policy is APPROVED_TOOLS");
+		std::atomic<int> requests{0};
+		runtime.WhenToolApproval = [&](const AgentToolApproval&) { requests.fetch_add(1); };
+		AgentSessionInfo info;
+		check(runtime.Create("Deny", config, deny, error) && runtime.GetInfo(deny, info) &&
+		      info.approval_mode == "confirm", "a new session takes AgentConfig::mode (confirm)");
+
+		// Deny: the command does not run and the model gets the denial.
+		AgentToolApproval approval;
+		check(runtime.Send(deny, "run it", error) && WaitForToolApproval(runtime, deny, approval),
+		      "a shell call waits for approval");
+		check(approval.tool == "shell" && approval.request_id == "deny-1" &&
+		      approval.summary == "echo no > denied.txt" && approval.directory == workspace &&
+		      approval.session_id == deny && requests.load() == 1,
+		      "the request names the tool, command and directory");
+		check(runtime.GetInfo(deny, info) && info.status == "running", "the waiting session is running");
+		Sleep(50);
+		check(!FileExists(AppendFileName(workspace, "denied.txt")), "nothing runs while waiting");
+		error.Clear();
+		check(!runtime.DecideToolApproval(deny, "other-id", AgentToolDecision::APPROVE_ONCE, error) && !error.IsEmpty(),
+		      "a decision for another request is rejected");
+		check(runtime.DecideToolApproval(deny, "deny-1", AgentToolDecision::DENY, error), "deny is accepted");
+		check(!runtime.DecideToolApproval(deny, "deny-1", AgentToolDecision::APPROVE_ONCE, error),
+		      "a request is decided only once");
+		check(WaitForRuntimeReady(runtime, deny, providers.Get("Deny"), 2), "the denied turn completes");
+		check(!FileExists(AppendFileName(workspace, "denied.txt")), "a denied command is not run");
+		check(LastToolObservation(runtime, deny) == Agent::DENIED_OBSERVATION, "the model gets the denial");
+		check(!runtime.GetToolApproval(deny, approval), "no request is left after the decision");
+
+		// Approve once: it runs in the linked workspace; list_dir needs no approval.
+		check(runtime.Create("Once", config, once, error) && runtime.LinkWorkspace(once, repo, error),
+		      "a linked session is created");
+		check(runtime.Send(once, "run it", error) && WaitForToolApproval(runtime, once, approval) &&
+		      approval.directory == repo, "the request shows the linked workspace");
+		check(runtime.DecideToolApproval(once, approval.request_id, AgentToolDecision::APPROVE_ONCE, error) &&
+		      WaitForRuntimeReady(runtime, once, providers.Get("Once"), 3), "the approved turn completes");
+		check(FileExists(AppendFileName(repo, "once.txt")) && !FileExists(AppendFileName(workspace, "once.txt")),
+		      "an approved command runs in the linked workspace");
+		check(requests.load() == 2 && LastToolObservation(runtime, once).Find("once.txt") >= 0,
+		      "list_dir runs without approval");
+
+		// Approve for the session: later shell calls run without asking, file_write still asks.
+		check(runtime.Create("Session", config, session, error) && runtime.Send(session, "run", error) &&
+		      WaitForToolApproval(runtime, session, approval), "the first shell call asks");
+		check(runtime.DecideToolApproval(session, approval.request_id, AgentToolDecision::APPROVE_FOR_SESSION, error),
+		      "approve for the session is accepted");
+		check(WaitForToolApproval(runtime, session, approval) && approval.tool == "file_write" &&
+		      approval.summary == "w.txt", "the second shell call does not ask; file_write does");
+		check(FileExists(AppendFileName(workspace, "s1.txt")) && FileExists(AppendFileName(workspace, "s2.txt")),
+		      "both approved shell commands ran");
+		check(runtime.DecideToolApproval(session, approval.request_id, AgentToolDecision::DENY, error) &&
+		      WaitForRuntimeReady(runtime, session, providers.Get("Session"), 4) &&
+		      !FileExists(AppendFileName(workspace, "w.txt")), "a denied file_write does not write");
+
+		// Yolo: no request at all.
+		AgentConfig yolo_config = config;
+		yolo_config.mode = "yolo";
+		int before = requests.load();
+		check(runtime.Create("Yolo", yolo_config, yolo, error) && runtime.GetInfo(yolo, info) &&
+		      info.approval_mode == "yolo", "a yolo session is created");
+		check(runtime.Send(yolo, "run", error) && WaitForRuntimeReady(runtime, yolo, providers.Get("Yolo"), 2) &&
+		      FileExists(AppendFileName(workspace, "yolo.txt")) && requests.load() == before,
+		      "yolo runs the command without asking");
+
+		// Pause while waiting denies the call.
+		check(runtime.Create("Pause", config, paused, error) && runtime.Send(paused, "run", error) &&
+		      WaitForToolApproval(runtime, paused, approval), "the pause session waits");
+		check(runtime.Pause(paused, error), "pause is accepted while waiting");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(paused, info) && info.status == "paused"))
+			Sleep(2);
+		check(info.status == "paused" && !FileExists(AppendFileName(workspace, "paused.txt")) &&
+		      !runtime.GetToolApproval(paused, approval), "a paused request is denied and not run");
+
+		// SetApprovalMode switches a session.
+		check(runtime.SetApprovalMode(deny, "yolo", error) && runtime.GetInfo(deny, info) && info.approval_mode == "yolo" &&
+		      !runtime.SetApprovalMode(deny, " ", error) && !runtime.SetApprovalMode("missing", "yolo", error),
+		      "SetApprovalMode sets the mode and rejects empty modes and unknown sessions");
+		check(runtime.SetApprovalMode(deny, "confirm", error), "the mode switches back");
+
+		// Shutdown while waiting returns and does not run the command.
+		String shut;
+		check(runtime.Create("Shutdown", config, shut, error) && runtime.Send(shut, "run", error) &&
+		      WaitForToolApproval(runtime, shut, approval), "the shutdown session waits");
+		int64 t0 = msecs();
+		runtime.Shutdown();
+		check(msecs() - t0 < 5000 && !FileExists(AppendFileName(workspace, "shutdown.txt")),
+		      "shutdown ends a waiting call without running it");
+	}
+	{
+		ToolPolicyMockProvider unused;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(yolo, info) && info.approval_mode == "yolo" &&
+		      runtime.GetInfo(deny, info) && info.approval_mode == "confirm",
+		      "approval modes survive a catalog reload");
+		runtime.Shutdown();
+	}
+	{
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap item;
+		item.Add("id", "old-session");
+		item.Add("name", "Old");
+		item.Add("workspace_dir", workspace);
+		item.Add("provider_endpoint", config.provider_endpoint);
+		item.Add("model_name", config.model_name);
+		item.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(item);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		ToolPolicyMockProvider unused;
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.approval_mode == "confirm",
+		      "an old catalog loads with approvals on (confirm)");
+		runtime.Shutdown();
+	}
+	{
+		// Without a gate (STANDARD_TOOLS) tools run as before, whatever the mode.
+		String std_catalog = AppendFileName(root, "standard.json");
+		ToolPolicyMockProvider provider;
+		provider.script.Add(MakeToolCallResponse("std-1", "shell", ShellArgs("echo s > standard.txt")));
+		provider.script.Add(MakeContentResponse("standard done"));
+		AgentSessionRuntime runtime(std_catalog, [&](const AgentSessionInfo&) { return &provider; });
+		String id;
+		check(runtime.Create("Standard", config, id, error) && runtime.Send(id, "run", error) &&
+		      WaitForRuntimeReady(runtime, id, provider, 2) && FileExists(AppendFileName(workspace, "standard.txt")),
+		      "STANDARD_TOOLS runs shell calls without a gate");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 49 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -5085,6 +5302,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 49) {
+			bool success = RunTest49();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 48) {
 			bool success = RunTest48();
 			SetExitCode(success ? 0 : 1);
