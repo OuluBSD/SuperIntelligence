@@ -1,0 +1,104 @@
+#include "Theme.h"
+
+namespace Upp {
+
+Font ThemeRole::Apply(Font f) const
+{
+	if(bold) f.Bold();
+	if(underline) f.Underline();
+	if(italic) f.Italic();
+	return f;
+}
+
+static ThemeRole R(Color c, bool bold = false, bool underline = false, bool italic = false)
+{
+	ThemeRole r;
+	r.color = c;
+	r.bold = bold;
+	r.underline = underline;
+	r.italic = italic;
+	return r;
+}
+
+static Color P(int n) { return Color::Special(n); }
+
+struct NamedTheme {
+	const char *name;
+	Theme       theme;
+};
+
+static const Array<NamedTheme>& Themes()
+{
+	static Array<NamedTheme> themes = [] {
+		Array<NamedTheme> t;
+		{
+			// Noctium: ANSI palette slots, so the user's terminal palette applies.
+			NamedTheme& n = t.Add();
+			n.name = "noctium";
+			Theme& m = n.theme;
+			m.text            = R(Null);
+			m.user_label      = R(Null, false, true);
+			m.assistant_label = R(P(4), false, true);
+			m.assistant_text  = R(P(4));
+			m.code_text       = R(P(12), false, false, true);
+			m.header_bg       = R(P(2));
+			m.header_text     = R(P(0));
+			m.status_bg       = R(P(6));
+			m.status_text     = R(P(0));
+			m.nav_bg          = R(P(6));
+			m.nav_text        = R(P(0));
+			m.nav_key         = R(P(1));
+		}
+		{
+			// Kilo: truecolor values from the kilo 7.9.0 captures.
+			Color text(250, 250, 249), muted(166, 160, 155), amber(255, 221, 0),
+			      green(137, 209, 133), panel(28, 25, 23), raised(41, 37, 36),
+			      screen(12, 10, 9);
+			NamedTheme& n = t.Add();
+			n.name = "kilo";
+			Theme& m = n.theme;
+			m.text            = R(text);
+			m.user_label      = R(muted, true);
+			m.assistant_label = R(amber, true);
+			m.assistant_text  = R(text);
+			m.code_text       = R(green);
+			m.header_bg       = R(panel);
+			m.header_text     = R(text);
+			m.status_bg       = R(raised);
+			m.status_text     = R(muted);
+			m.nav_bg          = R(screen);
+			m.nav_text        = R(muted);
+			m.nav_key         = R(text);
+		}
+		return t;
+	}();
+	return themes;
+}
+
+static int s_active = 0;
+
+const Theme& ActiveTheme()
+{
+	return Themes()[s_active].theme;
+}
+
+bool SelectTheme(const String& name)
+{
+	const Array<NamedTheme>& t = Themes();
+	for(int i = 0; i < t.GetCount(); i++)
+		if(name == t[i].name) {
+			s_active = i;
+			return true;
+		}
+	return false;
+}
+
+Vector<String> ThemeNames()
+{
+	Vector<String> names;
+	for(const NamedTheme& t : Themes())
+		names.Add(t.name);
+	return names;
+}
+
+}

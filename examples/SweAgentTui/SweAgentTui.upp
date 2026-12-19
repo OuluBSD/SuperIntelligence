@@ -7,7 +7,9 @@ uses
 file
 	main.cpp,
 	Markdown.cpp,
-	Markdown.h;
+	Markdown.h,
+	Theme.cpp,
+	Theme.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

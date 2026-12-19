@@ -4,6 +4,7 @@
 #include <CtrlCore/TuiDraw.h>
 #include <TerminalCore/Cell.h>
 #include "Markdown.h"
+#include "Theme.h"
 
 using namespace Upp;
 
@@ -450,6 +451,21 @@ static bool RunFakeSessionTests()
 
 // DocEdit's one-pixel left border covers a whole terminal cell in TUI.
 // Restore each visible visual line's first character after the base paint.
+// Transcript paragraph styles produced by TranscriptPresentation.
+enum TranscriptStyle { TS_TEXT, TS_USER_LABEL, TS_ASSISTANT_LABEL, TS_ASSISTANT_TEXT, TS_CODE };
+
+static const ThemeRole& TranscriptRole(int style)
+{
+	const Theme& t = ActiveTheme();
+	switch(style) {
+	case TS_USER_LABEL:      return t.user_label;
+	case TS_ASSISTANT_LABEL: return t.assistant_label;
+	case TS_ASSISTANT_TEXT:  return t.assistant_text;
+	case TS_CODE:            return t.code_text;
+	default:                 return t.text;
+	}
+}
+
 class TuiDocEdit : public DocEdit {
  bool transcript_style_ = false;
  bool default_paper_ = false;
@@ -502,9 +518,7 @@ public:
 		for(int i = 0; i < para.GetCount() && y < GetSize().cy; i++) {
 			WString raw = GetWLine(i);
 			int style = i < paragraph_styles_.GetCount() ? paragraph_styles_[i] : 0;
-			bool source_label = style == 1 || style == 2;
-			bool assistant = style == 2 || style == 3 || style == 4;
-			bool code = style == 4;
+			const ThemeRole& role = TranscriptRole(style);
 			Fmt fmt = Format(raw);
 			int p = pos;
 			for(int line = 0; line < fmt.line.GetCount(); line++) {
@@ -513,12 +527,9 @@ public:
 				if(count > 0 && y + fmt.fi.GetHeight() > 0) {
 					Color ink = p >= sell && p < selh ? color[INK_SELECTED] :
 					            IsShowEnabled() ? color[INK_NORMAL] : color[INK_DISABLED];
-					if(transcript_style_ && (assistant || source_label) && !(p < selh && p + count > sell)) {
-						Font face = font;
-						if(code) face.Italic();
-						if(source_label) face.Underline();
-						w.DrawText(1, y, ~fmt.text + first, face,
-						           assistant ? Color::Special(code ? 12 : 4) : ink, count, fmt.width + first);
+					if(transcript_style_ && !role.IsDefault() && !(p < selh && p + count > sell)) {
+						w.DrawText(1, y, ~fmt.text + first, role.Apply(font), role.Ink(ink),
+						           count, fmt.width + first);
 					}
 					else {
 						if(p >= sell && p < selh) {
@@ -887,35 +898,38 @@ public:
 };
 
 class NoctiumBar : public Label {
-	Color background_ = Color::Special(6);
+	const ThemeRole *background_ = &ActiveTheme().status_bg;
+	const ThemeRole *text_ = &ActiveTheme().status_text;
+	const ThemeRole *key_ = nullptr;
 	bool endcap_ = false;
-	bool shortcuts_ = false;
 public:
-	void Background(Color c) { background_ = c; Refresh(); }
+	void Roles(const ThemeRole& background, const ThemeRole& text) { background_ = &background; text_ = &text; Refresh(); }
 	void Endcap() { endcap_ = true; }
-	void ShortcutColors() { shortcuts_ = true; }
+	void ShortcutColors(const ThemeRole& key) { key_ = &key; }
 	void Paint(Draw& w) override {
-		w.DrawRect(GetSize(), background_);
-		w.DrawText(0, 0, GetText(), Monospace(), Color::Special(0));
-		if(shortcuts_) {
+		Font text_font = text_->Apply(Monospace());
+		Color text_ink = text_->Ink(SColorLabel());
+		w.DrawRect(GetSize(), background_->Ink(SColorFace()));
+		w.DrawText(0, 0, GetText(), text_font, text_ink);
+		if(key_) {
 			String line = GetText();
 			const char *tokens[] = { "↑", "↓", "→", "←", "PgUp", "PgDn", "Home", "End", "Ctrl-d", "ESC" };
 			for(const char *token : tokens) {
 				int from = 0;
 				while((from = line.Find(token, from)) >= 0) {
 					int x = ToUnicode(line.Left(from), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
-					w.DrawText(x, 0, ToUnicode(token, CHARSET_UTF8), Monospace(), Color::Special(1));
+					w.DrawText(x, 0, ToUnicode(token, CHARSET_UTF8), key_->Apply(Monospace()), key_->Ink(text_ink));
 					from += (int)strlen(token);
 				}
 			}
 			int focus = line.Find("FocusInput:i");
 			if(focus >= 0) {
 				int x = ToUnicode(line.Left(focus + 11), CHARSET_UTF8).GetCount() * TuiCellSize().cx;
-				w.DrawText(x, 0, "i", Monospace(), Color::Special(1));
+				w.DrawText(x, 0, "i", key_->Apply(Monospace()), key_->Ink(text_ink));
 			}
 		}
 		if(endcap_ && GetSize().cx >= 2 * TuiCellSize().cx)
-			w.DrawText(GetSize().cx - 2 * TuiCellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), Monospace(), Color::Special(0));
+			w.DrawText(GetSize().cx - 2 * TuiCellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), text_font, text_ink);
 	}
 };
 
@@ -947,7 +961,7 @@ struct TranscriptPresentation {
     String text, previous;
     Vector<int> styles;
     bool at_start = true;
-    void Put(const String& value, int style = 0) {
+    void Put(const String& value, int style = TS_TEXT) {
         for(int i = 0; i < value.GetCount(); i++) {
             if(at_start) { styles.Add(style); at_start = false; }
             text.Cat(value[i]);
@@ -959,7 +973,7 @@ struct TranscriptPresentation {
         bool assistant = role == "assistant";
         if(previous != role) {
             if(!text.IsEmpty()) Put("\n");
-            Put(assistant ? "Octium:\n" : "You:\n", assistant ? 2 : 1);
+            Put(assistant ? "Octium:\n" : "You:\n", assistant ? TS_ASSISTANT_LABEL : TS_USER_LABEL);
             previous = role;
         }
         String content = SafeTranscriptText(input);
@@ -971,7 +985,7 @@ struct TranscriptPresentation {
             String line = content.Mid(start, end - start);
             bool marker = assistant && line.StartsWith("```");
             if(marker && !fenced && start > 0) Put("\n");
-            int style = assistant ? (fenced || marker ? 4 : 3) : 0;
+            int style = assistant ? (fenced || marker ? TS_CODE : TS_ASSISTANT_TEXT) : TS_TEXT;
             Put(line, style);
             Put("\n", style);
             if(marker) fenced = !fenced;
@@ -1241,9 +1255,12 @@ public:
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		list_.SetReadOnly(); transcript_.SetReadOnly();
 		list_.SetFont(Monospace()); transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
-		header_.Background(Color::Special(2));
+		const Theme& theme = ActiveTheme();
+		header_.Roles(theme.header_bg, theme.header_text);
+		status_.Roles(theme.status_bg, theme.status_text);
 		status_.Endcap();
-		navigation_.ShortcutColors();
+		navigation_.Roles(theme.nav_bg, theme.nav_text);
+		navigation_.ShortcutColors(theme.nav_key);
 		transcript_.TerminalDefaultPaper();
 		composer_.TerminalDefaultPaper();
 		transcript_.TranscriptStyle();
@@ -1508,6 +1525,18 @@ static int FindArgument(const Vector<String>& arguments, const String& wanted)
 GUI_APP_MAIN
 {
 	const Vector<String>& arguments = CommandLine();
+	int theme_arg = FindArgument(arguments, "--theme");
+	if(theme_arg >= 0) {
+		String name = theme_arg + 1 < arguments.GetCount() ? arguments[theme_arg + 1] : String();
+		if(!SelectTheme(name)) {
+			Cerr() << "SweAgentTui: " << (name.IsEmpty() ? String("--theme requires a name")
+			                                            : "unknown theme '" + name + "'")
+			       << "; available themes: "
+			       << Join(ThemeNames(), ", ") << "\n";
+			SetExitCode(2);
+			return;
+		}
+	}
 	if(FindArgument(arguments, "--test-markdown") >= 0) {
 		SetExitCode(RunMarkdownGoldenTests() ? 0 : 1);
 		return;
