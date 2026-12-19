@@ -69,3 +69,24 @@ The golden test reads `examples/SweAgentTui/markdown-goldens` relative to the ch
 `Theme.h` holds the whole theme layer: one `Theme` table of semantic roles (`text`, `user_label`, `assistant_label`, `assistant_text`, `code_text`, `header_bg`, `header_text`, `status_bg`, `status_text`, `nav_bg`, `nav_text`, `nav_key`). Each role is a color plus bold, underline and italic flags; a Null color inherits the widget's Chameleon ink or paper. A theme is only the values of that table in `Theme.cpp`; painting code looks up roles and never tests the theme name, so the same table serves GUI and TUI builds. Colors may be `Color::Special(n)` ANSI slots or RGB, which the TUI backend maps to the terminal's color capability.
 
 `--theme noctium` (default) reproduces the earlier palette-slot look exactly; `--theme kilo` uses the truecolor values from the kilo 7.9.0 captures. An unknown or missing name prints the available themes and exits with code 2. With the default theme, all replay variants are byte-identical to the pre-theme build.
+
+## Start flow (Task41)
+
+The normal UI starts with the noctium start flow before the session list. Each step is one `PopupBox` (`Popup.h`): a modal, frameless TopWindow with a bordered box, message lines and either a list of rows or one input row. ESC cancels, Up/Down move between rows, and Enter picks a row or accepts the input. All colors come from the theme roles `popup_bg`, `popup_border`, `popup_text`, `focus_bg`, `focus_text` and `input_text`; with a Null color, the TUI uses the terminal's default ink and paper.
+
+1. Welcome: Continue / Quit (ESC quits).
+2. Vendor: Anthropic, Google, OpenAI, OpenRouter. A `*` marks the vendor of the configured endpoint, and ESC returns to the welcome popup.
+3. API key: the vendor's key page and "Enter your <vendor> API key (ESC to cancel):". The field is masked.
+4. If the user presses ESC or enters an empty key: "An API key is required to continue." with Enter API key / Change vendor / Quit.
+5. Help: "Threads are saved conversations." with OK / "Don't show again".
+
+When a key is already configured, steps 1 to 4 are skipped. The key is written to the vendor's key file (`~/openrouter-apikey.txt`, the provider's default, or `~/anthropic-apikey.txt`, `~/google-apikey.txt`, `~/openai-apikey.txt`) with mode 0600. Only the reference `${file:~/<vendor>-apikey.txt}` and the vendor's OpenAI-compatible endpoint are saved through `AuthStore::SaveSettings` (`~/.sweagent/settings.yaml`, or `SWEAGENT_SETTINGS`), so no key text enters the settings file. "Don't show again" is saved in `sweagenttui.json` in the same folder. `--no-start-flow` skips the flow.
+
+```sh
+TERM=xterm-256color UPP_TUI_DUMP=0 script -q -e -c '/tmp/kilo/SweAgentTui-tui-owned --test-start-flow' /tmp/kilo/SweAgentTui-start-flow.log
+python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --start-flow
+```
+
+`--test-start-flow` runs in a temporary HOME with a fake key and scripted answers. It checks the step order with the ESC, empty-key and vendor-change detours, the key file and its mode, the settings reference, skipping the flow once a key exists, the saved help flag, Quit, and the box sizes against the 104×54 captures. The replay uses `--start-flow-replay`, which runs the same flow and then the fake-provider session list. At 104×54 it walks welcome, vendor, key prompt, ESC, the key-required dialog, the typed fake key, help and the session list. It then relaunches twice: the second start shows only help ("Don't show again"), and the third goes straight to the list. It fails if the fake key appears in any text, ANSI, dump or attribute capture. It compares the popup rows, cell by cell (text and SGR colors), with the noctium captures in `~/noctium-captures` and writes `capture-compare.txt`. The vendor (except the default-vendor `*` row), key prompt and key-required boxes must match exactly. The welcome and help boxes are only reported, because their text names SweAgent and this list's keys.
+
+The replay scripts set `UPP_TUI_STRICT_FONTS=0` for the app. TUI cell-buffer code is compiled only under `PLATFORM_TUI`, so a `+GUI,DEBUG` build also links and uses the same theme table.
