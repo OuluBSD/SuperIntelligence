@@ -23,14 +23,17 @@ parser.add_argument('--thread-view', action='store_true',
                     help='walk the noctium thread view at 104x54: tips, send, popups, tokens, rename, workspace')
 parser.add_argument('--config', action='store_true',
                     help='walk the noctium configuration menus at 104x54: LLM config, model chooser, preferences, security')
+parser.add_argument('--tools', action='store_true',
+                    help='walk tool approvals at 104x54: approve, deny, then Security approvals off')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view, args.config)) > 1:
-    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view and '
-                 '--config are separate cases')
-WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list or args.thread_view or args.config else (80, 25)
+        args.thread_view, args.config, args.tools)) > 1:
+    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view, '
+                 '--config and --tools are separate cases')
+WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools
+WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
@@ -247,7 +250,9 @@ for run in (1, 2):
     home.mkdir()
     if not (args.start_flow or args.thread_view):
         (home / '.sweagent').mkdir()
-        dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config else [])
+        dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config or args.tools else [])
+        if args.tools:  # the tools replay shows "Running commands:" before the first approval
+            dismissed.remove('running-commands')
         (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(dismissed).replace("'", '"'))
     if args.start_flow or args.config:
         (home / 'openrouter-models.txt').write_text('\n'.join(MODELS) + '\n')
@@ -260,6 +265,11 @@ for run in (1, 2):
         (home / '.sweagent' / 'settings.yaml').write_text(
             'agent:\n  provider_endpoint: "https://openrouter.ai/api/v1/chat/completions"\n'
             '  api_key: "${file:~/openrouter-apikey.txt}"\n  model_name: "openai/gpt-6.1-terra"\n')
+    # The tools replay's session workspace: the same folder in both runs (the approval
+    # popup shows it); the app deletes it when it exits.
+    tools_work = root / 'tools-work'
+    if args.tools:
+        tools_work.mkdir(exist_ok=True)
     sock = f'sweagent-replay-{os.getpid()}-{run}'
     try:
         # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
@@ -270,9 +280,10 @@ for run in (1, 2):
         launch_dump = lambda n: dump / str(n) if args.start_flow else dump
         # TZ=UTC: thread times are local times of a fixed fake clock.
         launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
-                  shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') +
+                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
-                  (' --start-flow-replay' if args.start_flow else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
+                  (' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -467,6 +478,49 @@ for run in (1, 2):
                 ('Enter', b'A git repository was detected', (str(repo).encode(), b'Yes, use it', b'No, choose another'), ()),
                 ('Enter', b'Thread: renamed | workspace: ' + str(repo).encode(), (), (b'A git repository',)),
                 ('Escape', b'Quit:ESC', (('done', 'renamed'),), (b'Thread: renamed',), 'renamed'),
+            ]
+        elif args.tools:
+            name_box = b'Enter new thread name (ESC to cancel):'
+            ask = b'Run this shell command?'
+            menu = (b'LLM config', b'Preferences', b'Security', b'Back')
+            steps = [
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('n', name_box, (), ()),
+                ('TEXT:tools', name_box, (b'tools',), ()),
+                ('Enter', b'Archive:a', (('idle', 'tools'),), (name_box,), 'tools'),
+                ('Enter', b'FocusHistory:ESC', (b'Thread: tools | workspace: (not configured)', b'What can I help with?'), (b'Thread#',)),
+                ('TEXT:Please run a shell command', b'Please run a shell command', (), ()),
+                # 6: the shell call: first the first-time hint, then the approval popup.
+                ('C-d', b'Running commands:', (b'without a sandbox', b'Tool call shell [tools-call-1]'), (ask,)),
+                ('Enter', ask, (b"$ printf 'hello from shell 1\\n'", b'Thread: tools', b'Directory: ' + str(root / 'tools-work').encode(),
+                                b'Yes, run it', b"Yes, and don't ask again for shell in this thread", b"No, don't run it (ESC)"),
+                 (b'Running commands:', b'Tool result')),
+                # 8: Yes, run it: the output is the tool result and the model answers with it.
+                ('Enter', b'Command output: hello from shell 1', (b'Tool result [tools-call-1]: hello from shell 1', b'What can I help with?'),
+                 (ask,)),
+                ('TEXT:Please run it again', b'Please run it again', (), ()),
+                # 10: the second call asks again (no hint); ESC denies it.
+                ('C-d', ask, (b"$ printf 'hello from shell 2\\n'",), (b'Running commands:', b'tools-call-2]: hello')),
+                ('Escape', b'The command was denied.', (b'Tool result [tools-call-2]: Error: the user denied this tool call; it was not run.',),
+                 (ask, b'hello from shell 2\n')),
+                ('Escape', b'Rename:n', (), ()),
+                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Thread: tools',), 'tools'),
+                # 14: Security: Require approvals off (AgentConfig::mode yolo) applies to the thread.
+                ('c', b'Configuration:', menu, ()),
+                ('Down', b'Configuration:', (), ()),
+                ('Down', b'Configuration:', (), ()),
+                ('Enter', b'Security:', (b'Require approvals for running shell commands [on]',), ()),
+                ('Enter', b'Require approvals for running shell commands [off]', (), ()),
+                ('Escape', b'Configuration:', menu, (b'Security:',)),
+                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Configuration:',), 'tools'),
+                # 21: the thread reopens with the History focus it was left with; i: Input.
+                ('Enter', b'Rename:n', (b'The command was denied.',), (b'Thread#',)),
+                ('i', b'FocusHistory:ESC', (), ()),
+                ('TEXT:Please run it without asking', b'Please run it without asking', (), ()),
+                # 24: no popup: the command runs at once.
+                ('C-d', b'Command output: hello from shell 3', (b'Tool result [tools-call-3]: hello from shell 3',), (ask,)),
+                ('Escape', b'Rename:n', (), ()),
+                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Thread: tools',), 'tools'),
             ]
         elif args.config:
             name_box = b'Enter new thread name (ESC to cancel):'
@@ -780,6 +834,10 @@ for run in (1, 2):
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
             if failures:
                 raise RuntimeError('differs from the captures: ' + '; '.join(failures) + f'; artifacts: {root}')
+        if args.tools:
+            # The settings now hold yolo (approvals off), and the thread's commands ran in its workspace.
+            if not re.search(r'mode:\s*"?yolo', (home / '.sweagent' / 'settings.yaml').read_text()):
+                raise RuntimeError(f'approvals off was not saved; artifacts: {root}')
         if args.thread_view:
             for path in sorted(result.iterdir()):
                 if b'sk-' in path.read_bytes():
@@ -835,7 +893,7 @@ for run in (1, 2):
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
-        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config else 'F10')
+        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config or args.tools else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
