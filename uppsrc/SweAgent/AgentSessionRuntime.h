@@ -101,6 +101,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	int64 accessed = 0; // last MarkAccessed() (a UI opened or left it); 0 in older catalogs
 	bool needs_review = false;
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
+	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -109,7 +110,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  last_error(o.last_error),
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
-	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived) {}
+	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
+	  linked_workspace(o.linked_workspace) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -130,6 +132,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		accessed = o.accessed;
 		needs_review = o.needs_review;
 		archived = o.archived;
+		linked_workspace = o.linked_workspace;
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -152,7 +155,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("modified", modified)
 		    ("accessed", accessed)
 		    ("needs_review", needs_review)
-		    ("archived", archived);
+		    ("archived", archived)
+		    ("linked_workspace", linked_workspace);
 	}
 };
 
@@ -242,6 +246,17 @@ public:
 	// queued session cannot be archived. Neither changes the conversation.
 	bool Archive(const String& id, String& error);
 	bool Restore(const String& id, String& error);
+	// Renames a session. The name is trimmed; an empty name, a name longer than
+	// MAX_SESSION_NAME characters or with control characters, and an unknown id are
+	// rejected. Duplicate names are allowed. Safe while the session runs: only the
+	// catalog entry changes, not the conversation, workspace, provider or tools.
+	enum { MAX_SESSION_NAME = 128 };
+	bool Rename(const String& id, const String& name, String& error);
+	// Links the session to a folder (for example a git repository): its tools run
+	// there from the next turn on. The conversation stays where it is stored
+	// (workspace_dir). An empty path removes the link. Only an idle session (not
+	// running or queued) can be linked, and the path must be an existing folder.
+	bool LinkWorkspace(const String& id, const String& path, String& error);
 	// Records that a user opened or left the session (AgentSessionInfo::accessed).
 	bool MarkAccessed(const String& id, String& error);
 	// Seconds since the epoch for every timestamp the runtime writes; the default is

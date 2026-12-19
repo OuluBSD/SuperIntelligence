@@ -120,6 +120,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	Agent& agent = session->agent;
 	agent.config.session_id = info.id;
 	agent.config.workspace_dir = info.workspace_dir;
+	agent.config.tool_dir = info.linked_workspace;
 	agent.config.provider_endpoint = info.provider_endpoint;
 	agent.config.api_key = info.api_key_reference;
 	agent.config.model_name = info.model_name;
@@ -901,6 +902,97 @@ bool AgentSessionRuntime::Restore(const String& id, String& error)
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(!SetArchivedLocked(id, false, error))
 			return false;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Rename(const String& id, const String& name, String& error)
+{
+	String clean = TrimBoth(name);
+	if(clean.IsEmpty()) {
+		error = "a session name is required";
+		return false;
+	}
+	WString wide = clean.ToWString();
+	if(wide.GetCount() > MAX_SESSION_NAME) {
+		error = Format("a session name can have at most %d characters", (int)MAX_SESSION_NAME);
+		return false;
+	}
+	for(wchar c : wide)
+		if(c < 32 || c == 127) {
+			error = "a session name cannot contain control characters";
+			return false;
+		}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.name == clean)
+			return true;
+		String old_name = session->info.name;
+		int64 old_updated = session->info.updated;
+		session->info.name = clean;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.name = old_name;
+			session->info.updated = old_updated;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
+{
+	String folder;
+	if(!TrimBoth(path).IsEmpty()) {
+		folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
+		while(folder.GetCount() > 1 && folder.EndsWith("/"))
+			folder.Trim(folder.GetCount() - 1);
+		if(!DirectoryExists(folder)) {
+			error = "the workspace must be an existing folder";
+			return false;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" ||
+		   session->agent.running.load()) {
+			error = "the workspace can be changed only while the thread is idle";
+			return false;
+		}
+		if(session->info.linked_workspace == folder)
+			return true;
+		String old = session->info.linked_workspace;
+		int64 old_updated = session->info.updated;
+		session->info.linked_workspace = folder;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.linked_workspace = old;
+			session->info.updated = old_updated;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		session->agent.config.tool_dir = folder;
 	}
 	Notify(id);
 	return true;

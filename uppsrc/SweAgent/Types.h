@@ -14,6 +14,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 	bool use_environment_model = true;
 	int thinking_effort = 0;
 	String workspace_dir = ".";
+	String tool_dir; // where tools run when set (a linked workspace); else workspace_dir
 	String system_prompt;
 	String system_template;
 	String instance_template;
@@ -41,6 +42,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  use_environment_model(o.use_environment_model),
 		  thinking_effort(o.thinking_effort),
 		  workspace_dir(o.workspace_dir),
+		  tool_dir(o.tool_dir),
 		  system_prompt(o.system_prompt),
 		  system_template(o.system_template),
 		  instance_template(o.instance_template),
@@ -67,6 +69,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		use_environment_model = o.use_environment_model;
 		thinking_effort = o.thinking_effort;
 		workspace_dir = o.workspace_dir;
+		tool_dir = o.tool_dir;
 		system_prompt = o.system_prompt;
 		system_template = o.system_template;
 		instance_template = o.instance_template;

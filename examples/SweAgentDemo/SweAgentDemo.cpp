@@ -4624,6 +4624,188 @@ static bool RunTest46()
 	return success;
 }
 
+// Session rename (SI issue 1) and workspace link of AgentSessionRuntime
+// (SweAgentTui thread view 'n' and 'w').
+class HoldingMockProvider : public LlmProvider {
+public:
+	std::atomic<bool> hold{true};
+	std::atomic<bool> entered{false};
+	std::atomic<bool>* cancel = nullptr;
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&, ChatMessage& response) override
+	{
+		entered.store(true);
+		while(hold.load() && !(cancel && cancel->load()))
+			Sleep(2);
+		if(cancel && cancel->load())
+			return false;
+		response = MakeContentResponse("held reply");
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
+};
+
+static bool RunTest47()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 47: Session Rename and Workspace Link       ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_rename_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	SaveFile(AppendFileName(repo, "linked-marker.txt"), "x");
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/rename";
+	config.max_steps = 3;
+	ToolPolicyMockProvider provider;
+	provider.script.Add(MakeContentResponse("rename test reply"));
+	HoldingMockProvider held;
+	std::atomic<int64> now{1000};
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Held" ? static_cast<LlmProvider*>(&held) : static_cast<LlmProvider*>(&provider);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Held", config, b, error),
+		      "two sessions are created");
+		check(runtime.Send(a, "hello", error) && WaitForRuntimeReady(runtime, a, provider, 1),
+		      "a fake turn completes before the rename");
+		int notified = 0;
+		runtime.WhenChanged = [&](const String& id) { if(id == a) notified++; };
+		now = 2000;
+		AgentSessionInfo info;
+		check(runtime.Rename(a, "  Renamed thread  ", error) && runtime.GetInfo(a, info) &&
+		      info.name == "Renamed thread" && info.updated == 2000 && info.created == 1000,
+		      "Rename trims the name and sets updated");
+		check(notified == 1, "Rename notifies once");
+		Conversation conversation;
+		bool kept = runtime.GetConversation(a, conversation);
+		bool has_reply = false;
+		for(int id : conversation.GetPath())
+			has_reply |= conversation.Get(id).content == "rename test reply";
+		check(kept && has_reply && info.workspace_dir == workspace && info.model_name == "test/rename",
+		      "Rename keeps the conversation, workspace and model");
+		error.Clear();
+		check(!runtime.Rename(a, "   ", error) && !error.IsEmpty(), "an empty name is rejected");
+		check(!runtime.Rename(a, String('x', AgentSessionRuntime::MAX_SESSION_NAME + 1), error),
+		      "a name over the limit is rejected");
+		check(runtime.Rename(a, String('y', AgentSessionRuntime::MAX_SESSION_NAME), error),
+		      "a name at the limit is accepted");
+		check(!runtime.Rename(a, "two\nlines", error), "a name with a control character is rejected");
+		check(!runtime.Rename("no-such-session", "Name", error), "an unknown session is rejected");
+		check(runtime.Rename(b, "Renamed thread", error), "duplicate names are allowed");
+		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) && info.name == "Renamed thread",
+		      "renaming back works");
+
+		// Workspace link.
+		check(runtime.GetInfo(a, info) && info.linked_workspace.IsEmpty(), "a new session has no linked workspace");
+		now = 3000;
+		check(runtime.LinkWorkspace(a, repo + "/", error) && runtime.GetInfo(a, info) &&
+		      info.linked_workspace == repo && info.workspace_dir == workspace && info.updated == 3000,
+		      "LinkWorkspace records the folder and keeps the storage workspace");
+		check(!runtime.LinkWorkspace(a, AppendFileName(root, "missing"), error) &&
+		      runtime.GetInfo(a, info) && info.linked_workspace == repo,
+		      "a missing folder is rejected and the link is kept");
+		check(!runtime.LinkWorkspace("no-such-session", repo, error), "linking an unknown session is rejected");
+
+		// A running session can be renamed but not linked.
+		check(runtime.Send(b, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		check(held.entered.load() && runtime.GetInfo(b, info) && info.status == "running", "the held session runs");
+		check(runtime.Rename(b, "Held", error) && runtime.GetInfo(b, info) && info.name == "Held",
+		      "a running session can be renamed");
+		error.Clear();
+		check(!runtime.LinkWorkspace(b, repo, error) && error.Find("idle") >= 0,
+		      "a running session cannot be linked");
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(b, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.LinkWorkspace(b, repo, error) && runtime.LinkWorkspace(b, "", error) &&
+		      runtime.GetInfo(b, info) && info.linked_workspace.IsEmpty(),
+		      "an idle session can be linked and unlinked");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.name == "Renamed thread" && info.linked_workspace == repo,
+		      "the name and the linked workspace survive a catalog reload");
+		check(ParseJSON(LoadFile(catalog))["sessions"][0]["linked_workspace"] == repo,
+		      "linked_workspace is written to the catalog");
+		runtime.Shutdown();
+	}
+	{
+		// Tools of a linked session run in the linked folder.
+		String tools_catalog = AppendFileName(root, "tools-sessions.json");
+		ToolPolicyMockProvider tool_provider;
+		tool_provider.script.Add(MakeToolCallResponse("list-1", "list_dir", "{\"path\":\".\"}"));
+		tool_provider.script.Add(MakeContentResponse("listed"));
+		AgentSessionRuntime runtime(tools_catalog, [&](const AgentSessionInfo&) { return &tool_provider; });
+		String id;
+		bool made = runtime.Create("Tools", config, id, error);
+		check(made && runtime.LinkWorkspace(id, repo, error) && runtime.Send(id, "list", error) &&
+		      WaitForRuntimeReady(runtime, id, tool_provider, 2), "a linked session runs a tool turn");
+		Conversation conversation;
+		runtime.GetConversation(id, conversation);
+		String observation;
+		for(int message_id : conversation.GetPath())
+			if(conversation.Get(message_id).role == "tool")
+				observation = conversation.Get(message_id).content;
+		check(observation.Find("linked-marker.txt") >= 0, "the tool ran in the linked folder");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before linked_workspace existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.linked_workspace.IsEmpty() && info.name == "Old",
+		      "an old catalog loads with no linked workspace");
+		check(runtime.Rename("old-session", "New", error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["name"] == "New",
+		      "a rename of an old catalog entry is written");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 47 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -4795,6 +4977,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 47) {
+			bool success = RunTest47();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 46) {
 			bool success = RunTest46();
 			SetExitCode(success ? 0 : 1);

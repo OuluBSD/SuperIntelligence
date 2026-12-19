@@ -455,7 +455,8 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			else {
 				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
 					shell->timeout_seconds = config.tool_timeout_secs;
-				Value res = tool->ExecuteCancellable(args, config.workspace_dir, &cancel_requested);
+				Value res = tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir : config.tool_dir,
+				                                     &cancel_requested);
 				observation = AsString(res);
 			}
 			}
