@@ -17,12 +17,14 @@ parser.add_argument('--markdown', action='store_true', help='exercise partial an
 parser.add_argument('--negative', action='store_true', help='ensure user text cannot impersonate assistant styles')
 parser.add_argument('--start-flow', action='store_true',
                     help='walk welcome, vendor, key, help and session list at 104x54, then relaunch twice')
+parser.add_argument('--thread-list', action='store_true',
+                    help='walk the noctium thread list at 104x54: new, search, archive, unarchive, configuration')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
-if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow)) > 1:
-    parser.error('--sessions, --viewport, --markdown, --negative and --start-flow are separate cases')
-WIDTH, HEIGHT = (104, 54) if args.start_flow else (80, 25)
+if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list)) > 1:
+    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow and --thread-list are separate cases')
+WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
@@ -72,31 +74,88 @@ def sgr_cells(ansi_row):
     return cells
 
 
-def compare_with_capture(name, ours, capture, rows, strict_rows):
-    # Per-cell text and SGR colors of the popup rows against a noctium capture.
-    theirs = capture.read_text(encoding='utf-8', errors='replace').split('\n')
-    mine = ours.decode('utf-8').split('\n')
+def screen_cells(ansi):
+    # (char, fg, bg) rows of a whole 'capture-pane -e' screen. tmux does not
+    # repeat the SGR state at the start of a row, so it carries across rows.
+    fg, bg, rows = 39, 49, []
+    for row in ansi.split('\n'):
+        cells = []
+        for part in re.split(r'(\x1b\[[0-9;]*m)', row):
+            if part.startswith('\x1b['):
+                for value in (int(x or '0') for x in part[2:-1].split(';')):
+                    if value == 0: fg, bg = 39, 49
+                    elif 30 <= value <= 39 or 90 <= value <= 97: fg = value
+                    elif 40 <= value <= 49 or 100 <= value <= 107: bg = value
+            else:
+                for c in part:
+                    if c == '\t':
+                        cells.extend((' ', fg, bg) for _ in range(8 - len(cells) % 8))
+                    else:
+                        cells.append((c, fg, bg))
+        rows.append(cells)
+    return rows
+
+
+def compare_with_capture(name, ours, capture, rows, strict_rows, columns=None, carry=False):
+    # Per-cell text and SGR colors of some rows against a noctium capture.
+    # `columns` limits the comparison (for example the footer without its
+    # right-aligned version text); `carry` decodes the SGR state across rows.
+    theirs_text = capture.read_text(encoding='utf-8', errors='replace')
+    mine_text = ours.decode('utf-8')
+    if carry:
+        theirs, mine = screen_cells(theirs_text), screen_cells(mine_text)
+    else:
+        theirs = [sgr_cells(r) for r in theirs_text.split('\n')]
+        mine = [sgr_cells(r) for r in mine_text.split('\n')]
+    span = columns or range(WIDTH)
     report, failed = [], []
     for y in rows:
-        a = sgr_cells(mine[y] if y < len(mine) else '')
-        b = sgr_cells(theirs[y] if y < len(theirs) else '')
+        a = mine[y] if y < len(mine) else []
+        b = theirs[y] if y < len(theirs) else []
         a = a + [(' ', 39, 49)] * (WIDTH - len(a)); b = b + [(' ', 39, 49)] * (WIDTH - len(b))
-        text = ''.join(c for c, _, _ in a[:WIDTH]) == ''.join(c for c, _, _ in b[:WIDTH])
-        color = [x[1:] for x in a[:WIDTH]] == [x[1:] for x in b[:WIDTH]]
+        a = [a[x] for x in span]; b = [b[x] for x in span]
+        text = ''.join(c for c, _, _ in a) == ''.join(c for c, _, _ in b)
+        color = [x[1:] for x in a] == [x[1:] for x in b]
         state = 'match' if text and color else ('text-diff' if not text else 'color-diff')
-        report.append(f'{name} row {y}: {state}')
+        where = f' cols {span[0]}-{span[-1]}' if columns else ''
+        report.append(f'{name} row {y}{where}: {state}')
         if state != 'match':
-            report.append('  ours:    ' + ''.join(c for c, _, _ in a[:WIDTH]).rstrip())
-            report.append('  noctium: ' + ''.join(c for c, _, _ in b[:WIDTH]).rstrip())
+            report.append('  ours:    ' + ''.join(c for c, _, _ in a).rstrip())
+            report.append('  noctium: ' + ''.join(c for c, _, _ in b).rstrip())
+            if not text:
+                diff = [x for x in range(len(a)) if a[x][0] != b[x][0]]
+                report.append(f'  text differs in {len(diff)} cells, first at col {span[diff[0]]}')
+            if not color:
+                diff = [x for x in range(len(a)) if a[x][1:] != b[x][1:]]
+                report.append(f'  colors differ in {len(diff)} cells, first at col {span[diff[0]]}: '
+                              f'ours fg/bg {a[diff[0]][1]}/{a[diff[0]][2]}, noctium {b[diff[0]][1]}/{b[diff[0]][2]}')
             if y in strict_rows: failed.append(y)
     return report, failed
+
+
+def row_has(screen, state, name):
+    # The thread row whose Name cell is `name` shows `state` in the State column.
+    for line in screen.decode('utf-8').split('\n'):
+        if line.rstrip().endswith('│ ' + name):
+            return f'│ {state:>8} │' in line
+    return False
+
+
+def selected_name(ansi):
+    # Name of the thread row painted with the noctium cursor paper (SGR 46).
+    for cells in screen_cells(ansi.decode('utf-8'))[1:HEIGHT - 1]:
+        text = ''.join(c for c, _, _ in cells)
+        at = text.rfind('│ ')
+        if at >= 0 and text.startswith('│') and len(cells) > at + 2 and cells[at + 2][2] == 46:
+            return text[at + 2:].rstrip()
+    return None
 
 
 def tmux(sock, *args):
     return subprocess.check_output(['tmux', '-L', sock, *args], stderr=subprocess.PIPE)
 
 
-def wait_state(sock, dump, marker):
+def wait_state(sock, dump, marker, selected=None):
     deadline = time.monotonic() + 15
     last = None
     stable = 0
@@ -111,7 +170,8 @@ def wait_state(sock, dump, marker):
             time.sleep(.1)
             continue
         state = (screen, ansi, text, attrs)
-        if marker in screen and marker in text and state == last:
+        if (marker in screen and marker in text and state == last and
+                (selected is None or selected_name(ansi) == selected)):
             stable += 1
             if stable >= 3:
                 return state
@@ -120,7 +180,7 @@ def wait_state(sock, dump, marker):
         last = state
         time.sleep(.1)
     visible = last[0].decode(errors='replace') if last else '<no capture>'
-    raise RuntimeError(f'timed out waiting for {marker!r}; last pane: {visible!r}')
+    raise RuntimeError(f'timed out waiting for {marker!r} (selected {selected!r}); last pane: {visible!r}')
 
 
 for run in (1, 2):
@@ -139,10 +199,11 @@ for run in (1, 2):
         # Each start-flow launch dumps to its own folder, so a step can only
         # match the screen of the launch it waits for.
         launch_dump = lambda n: dump / str(n) if args.start_flow else dump
-        launch = lambda n: ('env TERM=xterm-256color UPP_TUI_STRICT_FONTS=0 HOME=' +
+        # TZ=UTC: thread times are local times of a fixed fake clock.
+        launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
-                  (' --start-flow-replay' if args.start_flow else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions else ' --replay'))
+                  (' --start-flow-replay' if args.start_flow else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -166,7 +227,7 @@ for run in (1, 2):
             stars = b'*' * len(FAKE_KEY)
             fake = FAKE_KEY.encode()
             steps = [
-                (None, b'Welcome to SweAgent.', (b'Continue', b'Quit'), (b'Sessions',)),
+                (None, b'Welcome to SweAgent.', (b'Continue', b'Quit'), (b'Thread#',)),
                 ('Enter', b'Choose an LLM vendor:', (b'Anthropic', b'Google', b'OpenAI', b'OpenRouter*'), (b'Welcome',)),
                 ('Down', b'Choose an LLM vendor:', (), ()),
                 ('Down', b'Choose an LLM vendor:', (), ()),
@@ -176,18 +237,18 @@ for run in (1, 2):
                 ('Enter', b'Enter your OpenRouter API key (ESC to cancel):', (), (b'required',)),
                 ('TEXT:' + FAKE_KEY, stars, (), (fake,)),
                 ('Enter', b'Threads are saved conversations.', (b'OK', b"Don't show again"), (stars,)),
-                ('Enter', b'LIST F2 new', (b'Sessions',), (b'Threads are saved',)),
+                ('Enter', b'Quit:ESC', (b'Thread#',), (b'Threads are saved',)),
                 # Relaunch with the stored key: vendor and key steps are skipped.
                 ('F10', b'Threads are saved conversations.', (), (b'Welcome', b'Choose an LLM vendor')),
                 ('Down', b'Threads are saved conversations.', (), ()),
-                ('Enter', b'LIST F2 new', (b'Sessions',), (b'Threads are saved',)),
+                ('Enter', b'Quit:ESC', (b'Thread#',), (b'Threads are saved',)),
                 # Relaunch after "Don't show again": straight to the session list.
-                ('F10', b'LIST F2 new', (b'Sessions',), (b'Threads are saved', b'Welcome')),
+                ('F10', b'Quit:ESC', (b'Thread#',), (b'Threads are saved', b'Welcome')),
             ]
         elif args.negative:
             steps = [
-                (None, b'LIST F2 new', (b'Sessions',), ()),
-                ('F2', b'LIST created Session 1', (b'Session 1 [ready]',), ()),
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('F2', b'Session 1', (('idle', 'Session 1'),), ()),
                 ('F3', b'SESSION Session 1 ready', (b'USER_SENTINEL',), ()),
                 ('C-d', b'SESSION Session 1 running', (b'USER_SENTINEL',), ()),
                 ('F6', b'```sh', (b'USER_SENTINEL', b'echo hello'), ()),
@@ -195,8 +256,8 @@ for run in (1, 2):
             ]
         elif args.markdown:
             steps = [
-                (None, b'LIST F2 new', (b'Sessions',), ()),
-                ('F2', b'LIST created Session 1', (b'Session 1 [ready]',), ()),
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('F2', b'Session 1', (('idle', 'Session 1'),), ()),
                 ('F3', b'SESSION Session 1 ready', (b'Prompt Session 1',), ()),
                 ('TAB-SEND', b'SESSION Session 1 running', (b'Prompt Session 1',), ()),
                 ('F6', b'```sh', (b'Octium:', b'A **bold** and [link](https://x.test).', b'echo hello'), ()),
@@ -215,13 +276,13 @@ for run in (1, 2):
             ]
         elif args.viewport:
             steps = [
-                (None, b'LIST F2 new', (b'Sessions',), ()),
-                ('F2', b'LIST created Session 1', (b'Session 1 [ready]',), ()),
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('F2', b'Session 1', (('idle', 'Session 1'),), ()),
                 ('F3', b'SESSION Session 1 ready VIEW bottom', (), ()),
                 ('F5', b'SESSION Session 1 running VIEW bottom', (b'Prompt Session 1',), ()),
                 ('F6', b'SESSION Session 1 completed VIEW bottom', (b'History line 39',), ()),
                 ('F7', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
-                ('F4', b'LIST F2 new', (b'Session 1 [completed]',), ()),
+                ('F4', b'Quit:ESC', (('done', 'Session 1'),), ()),
                 ('F3', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
                 ('F11', b'SESSION Session 1 running VIEW away', (b'History line 14',), ()),
                 ('F6', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
@@ -231,17 +292,18 @@ for run in (1, 2):
                 ('F11', b'SESSION Session 1 running VIEW bottom', (b'Viewport update',), ()),
             ]
         elif args.sessions:
+            # A fifth element names the thread row that must carry the cursor paper.
             steps = [
-                (None, b'LIST F2 new', (b'Sessions',), ()),
-                ('F2', b'LIST created Session 1', (b'Session 1 [ready]',), (b'[completed]',)),
-                ('F2', b'LIST created Session 2', (b'Session 1 [ready]', b'Session 2 [ready]'), (b'[completed]',)),
-                ('F7', b'> Session 1 [ready]', (), ()),
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('F2', b'Session 1', (('idle', 'Session 1'),), (b' done ',)),
+                ('F2', b'Session 2', (('idle', 'Session 1'), ('idle', 'Session 2')), (b' done ',), 'Session 2'),
+                ('F7', b'Session 1', (), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 ready', (b'Prompt Session 1',), (b'Session 2 answer',)),
                 ('End', b'SESSION Session 1 ready', (b'Prompt Session 1',), ()),
                 ('Enter', b'SESSION Session 1 ready', (b'Prompt Session 1',), ()),
                 ('TEXT:draft-line-2', b'SESSION Session 1 ready', (b'draft-line-2',), ()),
                 ('Escape', b'Focus: transcript', (), ()),
-                ('F4', b'LIST F2 new', (b'Session 1 [ready]', b'Session 2 [ready]'), ()),
+                ('F4', b'Quit:ESC', (('idle', 'Session 1'), ('idle', 'Session 2')), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 ready', (b'draft-line-2',), ()),
                 ('TEXT:focus-probe', b'SESSION Session 1 ready', (), (b'focus-probe',)),
                 ('BTab', b'Focus: composer', (), ()),
@@ -249,22 +311,51 @@ for run in (1, 2):
                 ('F5', b'SESSION Session 1 running', (b'Prompt Session 1', b'draft-line-2cursor-restored'), (b'Session 2 answer',)),
                 ('TEXT:busy-note', b'SESSION Session 1 running', (b'busy-note',), ()),
                 ('F5', b'Busy: draft preserved', (b'busy-note',), ()),
-                ('F4', b'LIST F2 new', (b'Session 1 [running]', b'Session 2 [ready]'), ()),
-                ('F8', b'> Session 2 [ready]', (), ()),
+                ('F4', b'Quit:ESC', (('running', 'Session 1'), ('idle', 'Session 2')), (), 'Session 1'),
+                ('F8', b'Session 2', (), (), 'Session 2'),
                 ('F3', b'SESSION Session 2 ready', (b'Prompt Session 2',), (b'Prompt Session 1',)),
-                ('F4', b'LIST F2 new', (b'Session 1 [running]',), ()),
-                ('F7', b'> Session 1 [running]', (), ()),
+                ('F4', b'Quit:ESC', (('running', 'Session 1'),), (), 'Session 2'),
+                ('F7', b'Session 1', (), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 running', (b'busy-note',), (b'Session 2 answer',)),
                 ('F6', b'SESSION Session 1 completed', (b'Session 1 answer',), (b'Session 2 answer',)),
-                ('F4', b'LIST F2 new', (b'Session 1 [completed]', b'Session 2 [ready]'), ()),
-                ('F8', b'> Session 2 [ready]', (), ()),
-                ('F11', b'> Session 2 [paused, 1 waiting]', (), (b'Session 1 answer',)),
+                ('F4', b'Quit:ESC', (('done', 'Session 1'), ('idle', 'Session 2')), (), 'Session 1'),
+                ('F8', b'Session 2', (), (), 'Session 2'),
+                ('F11', b'waiting', (('waiting', 'Session 2'),), (b'Session 1 answer',), 'Session 2'),
                 ('F3', b'SESSION Session 2 running', (b'Prompt Session 2',), (b'Session 1 answer',)),
                 ('F6', b'SESSION Session 2 completed', (b'Session 2 answer',), (b'Session 1 answer',)),
                 ('F9', b'SESSION Session 2 failed', (b'Trigger fake failure',), (b'Session 1 answer',)),
-                ('F4', b'LIST F2 new', (b'Session 1 [completed]', b'Session 2 [failed]'), ()),
-                ('F7', b'> Session 1 [completed]', (), ()),
+                ('F4', b'Quit:ESC', (('done', 'Session 1'), ('failed', 'Session 2')), (), 'Session 2'),
+                ('F7', b'Session 1', (), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 completed', (b'Session 1 answer',), (b'Session 2 answer',)),
+            ]
+        elif args.thread_list:
+            name_box = b'Enter new thread name (ESC to cancel):'
+            search_box = b'Search threads (case-sensitive, ESC to cancel):'
+            tips = b"You've made your first thread."
+            steps = [
+                (None, b'Quit:ESC', (b'Thread#', b'New:n Search:/'), (b'Archive:a',)),
+                ('n', name_box, (), ()),
+                ('TEXT:testi', name_box, (b'testi',), ()),
+                ('Enter', tips, (b'Archive:a', b"Don't show again"), (), 'testi'),
+                ('Enter', b'Archive:a', (('idle', 'testi'),), (tips,), 'testi'),
+                ('n', name_box, (), ()),
+                ('TEXT:other-thread', name_box, (b'other-thread',), ()),
+                ('Enter', b'other-thread', (('idle', 'testi'), ('idle', 'other-thread')), (tips, name_box), 'other-thread'),
+                ('/', search_box, (), ()),
+                ('TEXT:test', search_box, (), ()),
+                ('Enter', b'Exit Search:ESC', (('idle', 'testi'),), (b'other-thread', b'New:n', search_box), 'testi'),
+                ('Escape', b'Quit:ESC', (('idle', 'testi'), ('idle', 'other-thread')), (b'Exit Search',), 'testi'),
+                ('a', b'Quit:ESC', (('idle', 'other-thread'),), (b'testi',), 'other-thread'),
+                ('/', search_box, (), ()),
+                ('TEXT:test', search_box, (), ()),
+                ('Enter', b'Unarchive:u', (('archived', 'testi'),), (b'other-thread',), 'testi'),
+                ('u', b'Archive:a', (('idle', 'testi'),), (b'Unarchive:u',), 'testi'),
+                ('Escape', b'Quit:ESC', (('idle', 'testi'), ('idle', 'other-thread')), (), 'testi'),
+                ('c', b'Configuration:', (b'LLM config', b'Preferences', b'Security', b'Back'), ()),
+                ('Escape', b'Quit:ESC', (b'testi',), (b'Configuration:',), 'testi'),
+                # Opening and leaving a thread updates its Last Accessed time.
+                ('Enter', b'SESSION testi ready', (b'Thread: testi',), (b'Thread#',)),
+                ('F4', b'Quit:ESC', (('idle', 'testi'),), (), 'testi'),
             ]
         else:
             steps = [
@@ -273,7 +364,7 @@ for run in (1, 2):
                                        b' fake tool observation\n', b' Assistant:\n', b' Fake run completed.\n'), ()),
             ]
         current = 1
-        for step, (key, marker, required, absent) in enumerate(steps):
+        for step, (key, marker, required, absent, *selected) in enumerate(steps):
             if args.start_flow and key == 'F10':
                 current += 1 # F10 ends this launch; the next one starts
             if key:
@@ -291,9 +382,12 @@ for run in (1, 2):
                     tmux(sock, 'send-keys', '-t', 'probe', '-l', key[5:])
                 else:
                     tmux(sock, 'send-keys', '-t', 'probe', key)
-            state = wait_state(sock, launch_dump(current), marker)
+            state = wait_state(sock, launch_dump(current), marker, selected[0] if selected else None)
             for expected in required:
-                if expected not in state[0]:
+                if isinstance(expected, tuple):
+                    if not row_has(state[0], *expected):
+                        raise RuntimeError(f'step {step}: thread {expected[1]!r} is not {expected[0]!r}; pane: {state[0].decode()!r}; artifacts: {root}')
+                elif expected not in state[0]:
                     raise RuntimeError(f'step {step} missing visible text {expected!r}; artifacts: {root}')
             for unexpected in absent:
                 if unexpected in state[0]:
@@ -424,7 +518,7 @@ for run in (1, 2):
                          ('vendor', 1, '143803.339', range(23, 31), (23, 24, 25, 26, 27, 30)),
                          ('key', 5, '144644.039', range(24, 29), range(24, 29)),
                          ('required', 6, '143938.509', range(23, 30), range(23, 30)),
-                         ('help', 9, '144951.240', range(20, 34), ())]
+                         ('help', 9, '144951.240', range(20, 34), range(20, 34))]
                 for name, step, stamp, rows, strict in cases:
                     if not cap(stamp).exists():
                         report.append(f'{name}: capture {stamp} missing'); continue
@@ -433,6 +527,45 @@ for run in (1, 2):
                     report.extend(lines)
                     if failed:
                         raise RuntimeError(f'{name} popup differs from capture {stamp} in rows {failed}; artifacts: {root}')
+            else:
+                report.append(f'captures not found at {args.captures}; comparison skipped')
+            (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+        if args.thread_list:
+            row = next(line for line in (result / f'step{len(steps) - 1}.txt').read_text().split('\n')
+                       if line.rstrip().endswith('│ testi'))
+            cells = row.split('│')
+            if cells[3] == cells[5] or cells[3].strip() != 'Today 03:04pm':
+                raise RuntimeError(f'Last Accessed did not move after open and return: {row!r}; artifacts: {root}')
+            report = []
+            if args.captures.is_dir():
+                cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
+                hints = {0: 68, 4: 78, 10: 70}  # footer hint cells per step (without the version text)
+                # (name, step, capture, rows, strict rows, columns)
+                cases = [('empty list header', 0, '145318.288', (0,), (0,), None),
+                         ('empty list footer hints', 0, '145318.288', (53,), (53,), range(hints[0])),
+                         ('empty list footer', 0, '145318.288', (53,), (), None),
+                         ('name popup', 1, '145420.887', range(24, 29), range(24, 29), None),
+                         ('name typed', 2, '145436.901', range(24, 29), range(24, 29), None),
+                         ('first-thread tips', 3, '145447.208', range(21, 33), range(21, 33), None),
+                         ('one thread header', 4, '145524.576', (0,), (0,), None),
+                         ('one thread row', 4, '145524.576', (1,), (1,), None),
+                         ('one thread footer hints', 4, '145524.576', (53,), (53,), range(hints[4])),
+                         ('one thread footer', 4, '145524.576', (53,), (), None),
+                         ('search popup', 8, '150917.890', range(24, 29), range(24, 29), None),
+                         ('search typed', 9, '150920.473', range(24, 29), range(24, 29), None),
+                         ('filtered row', 10, '150948.171', (1,), (), None),
+                         ('filtered row layout', 10, '150948.171', (1,), (1,), range(0, 23)),
+                         ('search footer hints', 10, '150948.171', (53,), (53,), range(hints[10])),
+                         ('search footer', 10, '150948.171', (53,), (), None),
+                         ('configuration popup', 18, '150456.958', range(23, 31), range(23, 31), None)]
+                for name, step, stamp, rows, strict, columns in cases:
+                    if not cap(stamp).exists():
+                        report.append(f'{name}: capture {stamp} missing'); continue
+                    lines, failed = compare_with_capture(name, (result / f'step{step}.ansi').read_bytes(),
+                                                         cap(stamp), rows, strict, columns, carry=True)
+                    report.extend(lines)
+                    if failed:
+                        raise RuntimeError(f'{name} differs from capture {stamp} in rows {failed}; artifacts: {root}')
             else:
                 report.append(f'captures not found at {args.captures}; comparison skipped')
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
@@ -446,7 +579,8 @@ for run in (1, 2):
             second = next((text for text in captures if 'Session 2 answer' in text), '')
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
-        tmux(sock, 'send-keys', '-t', 'probe', 'F10')
+        # The thread list quits with ESC, as in noctium (F10 is an alias).
+        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
