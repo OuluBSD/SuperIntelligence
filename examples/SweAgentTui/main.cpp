@@ -7,20 +7,10 @@
 #include <TerminalCore/Cell.h>
 #include "Markdown.h"
 #include "Theme.h"
+#include "Popup.h"
+#include "StartFlow.h"
 
 using namespace Upp;
-
-// One character cell: the TUI backend's logical cell, or in a GUI build the
-// monospace font's advance and height, so the same layout code serves both.
-static Size CellSize()
-{
-#ifdef PLATFORM_TUI
-	return TuiCellSize();
-#else
-	Font f = Monospace();
-	return Size(max(1, f.GetAveWidth()), max(1, f.GetCy()));
-#endif
-}
 
 class ScriptedProvider : public LlmProvider {
 public:
@@ -507,28 +497,8 @@ public:
 	}
 	void Paint(Draw& w) override
 	{
-#ifdef PLATFORM_TUI
-		if(default_paper_) {
-			// DrawRect(Null) is transparent in CtrlCore; clear only visible cells
-			// through the TUI cell buffer so the terminal's default paper survives.
-			if(TuiDraw *tw = dynamic_cast<TuiDraw *>(&w)) {
-				Size cell = CellSize(), screen = TheTuiScreen().GetSize();
-				Point origin = tw->GetOffset();
-				for(int y = 0; y < GetSize().cy; y += cell.cy)
-					for(int x = 0; x < GetSize().cx; x += cell.cx) {
-						int sx = FloorDiv(origin.x + x, cell.cx), sy = FloorDiv(origin.y + y, cell.cy);
-						if(sx >= 0 && sy >= 0 && sx < screen.cx && sy < screen.cy &&
-						   w.IsPainting(x, y, cell.cx, cell.cy)) {
-							VTCell blank; blank.chr = ' ';
-							TheTuiScreen().Fill(RectC(sx, sy, 1, 1), blank);
-						}
-					}
-			}
-		}
-#else
 		if(default_paper_)
-			w.DrawRect(GetSize(), SColorPaper());
-#endif
+			PaintDefaultPaper(w, GetSize());
 		DocEdit::Paint(w);
 		int y = 1 - int(sb);
 		int pos = 0;
@@ -1582,12 +1552,23 @@ GUI_APP_MAIN
 		SetExitCode(RunFakeAgentTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-start-flow") >= 0) {
+		SetExitCode(RunStartFlowTests() ? 0 : 1);
+		return;
+	}
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
-	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay;
+	// --start-flow-replay: the normal start flow (in whatever HOME the caller
+	// gives), then the fake-provider session list instead of live sessions.
+	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0;
+	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
+	                       start_flow_replay;
+	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
 	if(!smoke) {
+		if(start_flow && !RunStartFlowUi())
+			return;
 		String work = sessions_replay ? NewTestWorkspace() : GetEnv("SWEAGENT_WORKSPACE");
 		if(sessions_replay) RealizeDirectory(work);
 		{ SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay); window.Run(); }

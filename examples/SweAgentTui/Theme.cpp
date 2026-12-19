@@ -48,6 +48,12 @@ static const Array<NamedTheme>& Themes()
 			m.nav_bg          = R(P(6));
 			m.nav_text        = R(P(0));
 			m.nav_key         = R(P(1));
+			m.popup_bg        = R(Null);
+			m.popup_border    = R(Null);
+			m.popup_text      = R(Null);
+			m.focus_bg        = R(P(6));
+			m.focus_text      = R(P(0));
+			m.input_text      = R(Null);
 		}
 		{
 			// Kilo: truecolor values from the kilo 7.9.0 captures.
@@ -69,6 +75,12 @@ static const Array<NamedTheme>& Themes()
 			m.nav_bg          = R(screen);
 			m.nav_text        = R(muted);
 			m.nav_key         = R(text);
+			m.popup_bg        = R(panel);
+			m.popup_border    = R(Color(68, 64, 59));
+			m.popup_text      = R(text);
+			m.focus_bg        = R(amber);
+			m.focus_text      = R(screen, true);
+			m.input_text      = R(text);
 		}
 		return t;
 	}();

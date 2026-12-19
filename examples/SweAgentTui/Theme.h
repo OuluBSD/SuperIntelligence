@@ -36,6 +36,12 @@ struct Theme {
 	ThemeRole nav_bg;          // bottom navigation bar paper
 	ThemeRole nav_text;        // navigation labels
 	ThemeRole nav_key;         // navigation shortcut keys
+	ThemeRole popup_bg;        // popup box paper (Null = terminal default paper)
+	ThemeRole popup_border;    // popup box border lines
+	ThemeRole popup_text;      // popup message text and unfocused rows
+	ThemeRole focus_bg;        // focused popup row, paper
+	ThemeRole focus_text;      // focused popup row, text
+	ThemeRole input_text;      // popup input field text (masked key)
 };
 
 const Theme&   ActiveTheme();

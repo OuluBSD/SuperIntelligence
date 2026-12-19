@@ -10,7 +10,11 @@ file
 	Markdown.cpp,
 	Markdown.h,
 	Theme.cpp,
-	Theme.h;
+	Theme.h,
+	Popup.cpp,
+	Popup.h,
+	StartFlow.cpp,
+	StartFlow.h;
 
 mainconfig
 	"TUI" = "GUI TUI";
