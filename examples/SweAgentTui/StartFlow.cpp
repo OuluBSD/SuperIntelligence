@@ -13,13 +13,17 @@ namespace Upp {
 // others follow the same ~/<vendor>-apikey.txt convention.
 static const StartVendor s_vendors[] = {
 	{ "Anthropic",  "https://api.anthropic.com/v1/chat/completions", "anthropic.com",
-	  "https://console.anthropic.com/settings/keys", "~/anthropic-apikey.txt" },
+	  "https://console.anthropic.com/settings/keys", "~/anthropic-apikey.txt",
+	  "~/anthropic-models.txt" },
 	{ "Google",     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "googleapis.com",
-	  "https://aistudio.google.com/apikey", "~/google-apikey.txt" },
+	  "https://aistudio.google.com/apikey", "~/google-apikey.txt",
+	  "~/google-models.txt" },
 	{ "OpenAI",     "https://api.openai.com/v1/chat/completions", "api.openai.com",
-	  "https://platform.openai.com/api-keys", "~/openai-apikey.txt" },
+	  "https://platform.openai.com/api-keys", "~/openai-apikey.txt",
+	  "~/openai-models.txt" },
 	{ "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openrouter.ai",
-	  "https://openrouter.ai/keys", "~/openrouter-apikey.txt" },
+	  "https://openrouter.ai/keys", "~/openrouter-apikey.txt",
+	  "~/openrouter-models.txt" },
 };
 
 int StartVendorCount() { return __countof(s_vendors); }
@@ -74,22 +78,60 @@ bool StoreVendorKey(AgentConfig& config, int vendor, const String& key, String& 
 	return AuthStore::SaveSettings(config, error);
 }
 
-struct TuiConfig {
-	Vector<String> dismissed_help;
-	void Jsonize(JsonIO& io) { io("dismissed_help", dismissed_help); }
-};
+bool HasVendorKey(int vendor)
+{
+	if(vendor < 0 || vendor >= StartVendorCount())
+		return false;
+	return !ExpandValueRefs(String("${file:") + s_vendors[vendor].key_file + "}").IsEmpty();
+}
+
+bool UseVendorKey(AgentConfig& config, int vendor, String& error)
+{
+	if(!HasVendorKey(vendor)) {
+		error = "no key stored for this vendor";
+		return false;
+	}
+	config.api_key = String("${file:") + s_vendors[vendor].key_file + "}";
+	config.provider_endpoint = s_vendors[vendor].endpoint;
+	return AuthStore::SaveSettings(config, error);
+}
+
+static bool s_model_network = true;
+
+void SetModelCatalogNetwork(bool allow) { s_model_network = allow; }
+
+Vector<String> LoadVendorModels(int vendor, String& error)
+{
+	error.Clear();
+	const StartVendor& v = GetStartVendor(vendor);
+	OpenAiCompatibleProvider provider;
+	provider.models_path = v.models_file;
+	Vector<String> models = provider.GetAllowedModels();
+	if(models.IsEmpty() && s_model_network) {
+		String json = AuthStore::FetchModelsJson(AuthStore::ModelsUrl(v.endpoint), error);
+		if(error.IsEmpty())
+			models = AuthStore::ParseModelsList(json, error);
+	}
+	return models;
+}
 
 String GetTuiConfigPath()
 {
 	return AppendFileName(GetFileFolder(AuthStore::GetSettingsPath()), "sweagenttui.json");
 }
 
-static TuiConfig LoadTuiConfig()
+TuiConfig LoadTuiConfig()
 {
 	TuiConfig config;
 	if(FileExists(GetTuiConfigPath()))
 		LoadFromJsonFile(config, GetTuiConfigPath());
 	return config;
+}
+
+bool SaveTuiConfig(const TuiConfig& config)
+{
+	RealizeDirectory(GetFileFolder(GetTuiConfigPath()));
+	return StoreAsJsonFile(const_cast<TuiConfig&>(config), GetTuiConfigPath(), true);
 }
 
 bool IsHelpDismissed(const String& id)
@@ -102,8 +144,7 @@ bool DismissHelp(const String& id)
 	TuiConfig config = LoadTuiConfig();
 	if(FindIndex(config.dismissed_help, id) < 0)
 		config.dismissed_help.Add(id);
-	RealizeDirectory(GetFileFolder(GetTuiConfigPath()));
-	return StoreAsJsonFile(config, GetTuiConfigPath(), true);
+	return SaveTuiConfig(config);
 }
 
 static PopupSpec WelcomeSpec()
@@ -116,7 +157,7 @@ static PopupSpec WelcomeSpec()
 	return s;
 }
 
-static PopupSpec VendorSpec(int current)
+PopupSpec VendorSpec(int current)
 {
 	PopupSpec s;
 	s.id = "vendor";
@@ -127,7 +168,7 @@ static PopupSpec VendorSpec(int current)
 	return s;
 }
 
-static PopupSpec KeySpec(int vendor)
+PopupSpec KeySpec(int vendor)
 {
 	const StartVendor& v = GetStartVendor(vendor);
 	PopupSpec s;
@@ -148,13 +189,55 @@ static PopupSpec RequiredSpec()
 	return s;
 }
 
-static PopupSpec ErrorSpec(const String& error)
+PopupSpec ErrorSpec(const String& error)
 {
 	PopupSpec s;
 	s.id = "error";
-	s.message = "Could not save the API key:\n" + error;
+	s.message = "Could not save the settings:\n" + error;
 	s.rows << "OK";
 	return s;
+}
+
+PopupSpec ModelChooserSpec(int vendor, const Vector<String>& models, const String& current)
+{
+	// Noctium's tall chooser (150536.201): "a OpenRouter" as captured, a * on the
+	// current model, the first row focused. Typing filters the list.
+	PopupSpec s;
+	s.id = "model";
+	s.message = String("Choose a ") + GetStartVendor(vendor).name + " model:";
+	for(const String& m : models)
+		s.rows.Add(m == current ? m + "*" : m);
+	s.tall = true;
+	s.search = true;
+	return s;
+}
+
+PopupSpec ModelInputSpec(int vendor, const String& current)
+{
+	PopupSpec s;
+	s.id = "model-input";
+	s.message = String("No ") + GetStartVendor(vendor).name + " model list was found.\n"
+	            "Enter a model id (ESC to cancel):";
+	s.input = true;
+	s.masked = false;
+	s.initial = current;
+	return s;
+}
+
+bool AskModel(PopupRunner ask, int vendor, const String& current, String& model)
+{
+	String error;
+	Vector<String> models = LoadVendorModels(vendor, error);
+	if(models.IsEmpty()) {
+		PopupResult r = ask(ModelInputSpec(vendor, current));
+		model = TrimBoth(r.input);
+		return r.choice >= 0 && !model.IsEmpty();
+	}
+	PopupResult r = ask(ModelChooserSpec(vendor, models, current));
+	if(r.choice < 0 || r.choice >= models.GetCount())
+		return false;
+	model = models[r.choice];
+	return true;
 }
 
 static const char *THREADS_HELP = "threads";
@@ -188,7 +271,7 @@ bool RunStartFlow(PopupRunner run, Vector<String> *trace)
 			trace->Add(spec.id + ":" + (r.choice < 0 ? String("esc") : AsString(r.choice)));
 		return r;
 	};
-	int step = IsApiKeyConfigured(config) ? SF_HELP : SF_WELCOME;
+	int step = IsApiKeyConfigured(config) ? SF_MODEL : SF_WELCOME;
 	int vendor = -1;
 	for(;;) {
 		PopupResult r;
@@ -212,7 +295,7 @@ bool RunStartFlow(PopupRunner run, Vector<String> *trace)
 			if(r.choice < 0 || key.IsEmpty())
 				step = SF_REQUIRED;
 			else if(StoreVendorKey(config, vendor, key, error))
-				step = SF_HELP;
+				step = SF_MODEL;
 			else {
 				ask(ErrorSpec(error));
 				step = SF_REQUIRED;
@@ -223,6 +306,19 @@ bool RunStartFlow(PopupRunner run, Vector<String> *trace)
 			r = ask(RequiredSpec());
 			step = r.choice == 1 ? SF_VENDOR : r.choice == 2 ? SF_QUIT : SF_KEY;
 			break;
+		case SF_MODEL: {
+			step = SF_HELP;
+			if(!config.model_name.IsEmpty())
+				break;
+			int v = FindStartVendor(config.provider_endpoint);
+			String model;
+			if(AskModel(ask, v < 0 ? StartVendorCount() - 1 : v, config.model_name, model)) {
+				config.model_name = model;
+				if(!AuthStore::SaveSettings(config, error))
+					ask(ErrorSpec(error));
+			}
+			break;
+		}
 		case SF_HELP:
 			if(!IsHelpDismissed(THREADS_HELP)) {
 				r = ask(HelpSpec());
@@ -295,6 +391,8 @@ bool RunStartFlowTests()
 	if(!ok)
 		return false;
 	const String fake_key = "sk-test-FAKE-0123456789abcdef";
+	SetModelCatalogNetwork(false); // model lists come only from the fake models file
+	SaveFile(AppendFileName(home, "openai-models.txt"), "gpt-test-a\ngpt-test-b\n");
 
 	// Geometry at the captured 104x54 pane: these boxes match the captures cell for cell.
 	Size pane(104, 54);
@@ -322,13 +420,17 @@ bool RunStartFlowTests()
 	     .Type("   ")        // key: empty after trimming
 	     .Pick(0)            // required: Enter API key
 	     .Type(fake_key)     // key
+	     .Pick(1)            // model: gpt-test-b
 	     .Pick(0);           // help: OK
 	Vector<String> trace;
 	bool started = RunStartFlow(first.Runner(), &trace);
 	ok &= Expect(started && Join(trace, " ") ==
-	             "welcome:0 vendor:3 key:esc required:1 vendor:2 key:0 required:0 key:0 help:0",
-	             "first start walks welcome, vendor, key, key-required and help");
-	if(first.shown.GetCount() >= 8) {
+	             "welcome:0 vendor:3 key:esc required:1 vendor:2 key:0 required:0 key:0 model:1 help:0",
+	             "first start walks welcome, vendor, key, key-required, model and help");
+	if(first.shown.GetCount() >= 9) {
+		ok &= Expect(first.shown[8].message == "Choose a OpenAI model:" && first.shown[8].tall &&
+		             first.shown[8].search && first.shown[8].rows.GetCount() == 2 &&
+		             first.shown[8].rows[0] == "gpt-test-a", "the model step lists the vendor's models file");
 		ok &= Expect(first.shown[1].rows[3] == "OpenRouter*" && first.shown[1].rows[2] == "OpenAI",
 		             "the configured vendor carries the * marker");
 		ok &= Expect(first.shown[2].message.Find("https://openrouter.ai/keys") >= 0 &&
@@ -354,8 +456,9 @@ bool RunStartFlowTests()
 	ok &= Expect(AuthStore::LoadSettings(stored, error) &&
 	             stored.api_key == "${file:~/openai-apikey.txt}" &&
 	             stored.provider_endpoint == GetStartVendor(2).endpoint &&
+	             stored.model_name == "gpt-test-b" &&
 	             IsApiKeyConfigured(stored),
-	             "AuthStore settings carry the key reference and the vendor endpoint");
+	             "AuthStore settings carry the key reference, the vendor endpoint and the model");
 
 	// Second start: a key exists, so only the help popup shows; dismiss it for good.
 	ScriptedPopups second;
@@ -369,6 +472,22 @@ bool RunStartFlowTests()
 	ScriptedPopups third;
 	trace.Clear();
 	ok &= Expect(RunStartFlow(third.Runner(), &trace) && trace.IsEmpty(), "dismissed help is not shown again");
+
+	// A key but no model and no model list: the model step asks for an id; ESC skips it.
+	stored.model_name.Clear();
+	AuthStore::SaveSettings(stored, error);
+	DeleteFile(AppendFileName(home, "openai-models.txt"));
+	ScriptedPopups no_model;
+	no_model.Pick(-1);
+	trace.Clear();
+	ok &= Expect(RunStartFlow(no_model.Runner(), &trace) && Join(trace, " ") == "model-input:esc",
+	             "without a model list the model step is an input box, and ESC skips it");
+	ScriptedPopups typed_model;
+	typed_model.Type("  vendor/typed-model ");
+	trace.Clear();
+	ok &= Expect(RunStartFlow(typed_model.Runner(), &trace) && Join(trace, " ") == "model-input:0" &&
+	             AuthStore::LoadSettings(stored, error) && stored.model_name == "vendor/typed-model",
+	             "a typed model id is trimmed and saved");
 
 	// Without a key: Quit and ESC on the welcome popup both end the flow.
 	DeleteFile(AuthStore::GetSettingsPath());
