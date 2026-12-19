@@ -14,7 +14,9 @@ file
 	Popup.cpp,
 	Popup.h,
 	StartFlow.cpp,
-	StartFlow.h;
+	StartFlow.h,
+	ThreadList.cpp,
+	ThreadList.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

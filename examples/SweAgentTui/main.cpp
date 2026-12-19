@@ -9,6 +9,7 @@
 #include "Theme.h"
 #include "Popup.h"
 #include "StartFlow.h"
+#include "ThreadList.h"
 
 using namespace Upp;
 
@@ -388,6 +389,8 @@ static bool RunFakeSessionTests()
 			Sleep(5);
 		}
 		bool entered = ia.status == "running" && alpha.observed_tools.load() >= 0;
+		ok &= Check(entered && !runtime.Archive(a, error) && runtime.List(false).GetCount() == 2,
+		            "a running session cannot be archived");
 		bool paused = runtime.Pause(a, error);
 		deadline = msecs() + 5000;
 		while(msecs() < deadline) {
@@ -899,7 +902,15 @@ class NoctiumBar : public Label {
 	const ThemeRole *text_ = &ActiveTheme().status_text;
 	const ThemeRole *key_ = nullptr;
 	bool endcap_ = false;
+	Vector<String> segments_; // alternating label and key; empty = plain text
+	String right_;
 public:
+	// Footer hints: segments alternate label and key (keys use the key role), and
+	// `right` is right-aligned, as in noctium's thread list footer.
+	void Segments(const Vector<String>& segments, const String& right) {
+		segments_ = clone(segments); right_ = right; SetText(JoinSegments(segments_) + " " + right_); Refresh();
+	}
+	void Plain() { segments_.Clear(); right_.Clear(); }
 	void Roles(const ThemeRole& background, const ThemeRole& text) { background_ = &background; text_ = &text; Refresh(); }
 	void Endcap() { endcap_ = true; }
 	void ShortcutColors(const ThemeRole& key) { key_ = &key; }
@@ -907,6 +918,25 @@ public:
 		Font text_font = text_->Apply(Monospace());
 		Color text_ink = text_->Ink(SColorLabel());
 		w.DrawRect(GetSize(), background_->Ink(SColorFace()));
+		if(segments_.GetCount()) {
+			int cx = CellSize().cx, x = 0;
+			for(int i = 0; i < segments_.GetCount(); i++) {
+				WString part = ToUnicode(segments_[i], CHARSET_UTF8);
+				bool key = (i & 1) && key_;
+				w.DrawText(x, 0, part, key ? key_->Apply(Monospace()) : text_font, key ? key_->Ink(text_ink) : text_ink);
+				x += part.GetCount() * cx;
+			}
+			WString right = ToUnicode(right_, CHARSET_UTF8);
+			int rx = GetSize().cx - right.GetCount() * cx;
+			if(rx <= x)
+				right.Clear(), rx = GetSize().cx;
+			// The gap is spaces in the text role too (noctium's footer is 30/46 throughout).
+			if(rx > x)
+				w.DrawText(x, 0, WString(' ', (rx - x) / cx), text_font, text_ink);
+			if(right.GetCount())
+				w.DrawText(rx, 0, right, text_font, text_ink);
+			return;
+		}
 		w.DrawText(0, 0, GetText(), text_font, text_ink);
 		if(key_) {
 			String line = GetText();
@@ -935,6 +965,11 @@ static SessionWindow* s_session_window = nullptr;
 static bool SessionKeyHook(Ctrl*, dword key, int count);
 static bool SessionPointerHook(Ctrl*, bool, int, Point, int, dword);
 static std::atomic<int> s_late_callback_runs{0};
+// Fake-provider replays use a fixed clock that advances one minute per key, so
+// the thread list times are deterministic and still change. It starts at
+// 2026-12-19 14:53:00 UTC, so the first `n` creates a thread at 02:54pm, the
+// time of the noctium captures.
+static std::atomic<int64> s_fake_now{1797691980};
 
 static String ReconcileStreamedText(const String& snapshot_answer, const String& streamed)
 {
@@ -996,7 +1031,12 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, SessionReplayProvider*> fake_by_name_;
 	std::unique_ptr<AgentSessionRuntime> runtime_;
 	AgentConfig config_;
-	TuiDocEdit list_, transcript_, composer_;
+	TuiDocEdit transcript_, composer_;
+	ThreadHeader table_header_;
+	ThreadTable table_;
+	TimeCallback tick_;
+	String query_, message_;
+	bool search_ = false, popup_open_ = false;
 	NoctiumScrollOverlay history_scroll_;
 	NoctiumBar status_, header_, navigation_;
 	VectorMap<String, bool> saw_running_, completed_;
@@ -1006,7 +1046,6 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, String> stream_turns_, stream_text_;
 	VectorMap<String, int64> stream_next_sequence_;
 	String selected_id_, rendered_text_;
-	int selected_ = 0;
 	bool details_ = false, fake_ = false, viewport_test_ = false, markdown_test_ = false;
 	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 
@@ -1019,14 +1058,65 @@ class SessionWindow : public TopWindow {
 		if(info.status == "queued") return "waiting";
 		return info.status;
 	}
-	void UpdateList() {
+	int64 Now() const { return fake_ ? s_fake_now.load() : (int64)time(nullptr); }
+	void UpdateListFooter() {
+		if(details_) return;
+		navigation_.Segments(ThreadFooterSegments(search_, table_.IsCursor(), table_.SelectedArchived()),
+		                     message_.IsEmpty() ? String("SweAgent") : message_);
+	}
+	void UpdateList() { UpdateList(table_.SelectedId()); }
+	void UpdateList(const String& keep_id) {
 		if(!runtime_) return;
-		Vector<AgentSessionInfo> items = runtime_->List();
-		selected_ = items.IsEmpty() ? 0 : minmax(selected_, 0, items.GetCount() - 1);
-		String text = "Sessions\n\n";
-		for(int i = 0; i < items.GetCount(); i++)
-			text << (i == selected_ ? "> " : "  ") << items[i].name << " [" << StatusFor(items[i]) << "]\n";
-		list_.Set(text);
+		Vector<ThreadRow> rows = BuildThreadRows(runtime_->List(),
+			[this](const AgentSessionInfo& info) { return StatusFor(info); }, Now(), search_, query_);
+		table_.SetRows(rows, keep_id);
+		UpdateListFooter();
+	}
+	PopupResult ShowPopup(const PopupSpec& spec) {
+		popup_open_ = true;
+		PopupResult r;
+		{
+			PopupBox box(spec);
+			r = box.Run();
+		}
+		popup_open_ = false;
+		return r;
+	}
+	void MoveCursor(int delta) {
+		if(table_.GetCount())
+			table_.SetCursor(minmax(table_.GetCursor() + delta, 0, table_.GetCount() - 1));
+		UpdateListFooter();
+	}
+	void NewThread() {
+		bool first = runtime_->List().IsEmpty();
+		PopupResult r = ShowPopup(NewThreadSpec());
+		String name = TrimBoth(r.input), id, error;
+		if(r.choice < 0 || name.IsEmpty()) return;
+		if(!runtime_->Create(name, config_, id, error)) { message_ = "Create failed: " + error; UpdateList(); return; }
+		UpdateList(id);
+		if(first && !IsHelpDismissed("first-thread") && ShowPopup(FirstThreadSpec()).choice == 1)
+			DismissHelp("first-thread");
+	}
+	void SearchThreads() {
+		PopupResult r = ShowPopup(SearchThreadsSpec());
+		if(r.choice < 0) return;
+		search_ = true;
+		query_ = r.input; // case-sensitive substring, as typed
+		UpdateList();
+	}
+	void SetArchived(bool archive) {
+		String id = table_.SelectedId(), error;
+		if(id.IsEmpty() || table_.SelectedArchived() == archive) return;
+		if(!(archive ? runtime_->Archive(id, error) : runtime_->Restore(id, error)))
+			message_ = (archive ? "Archive failed: " : "Unarchive failed: ") + error;
+		UpdateList(id);
+	}
+	void Configure() {
+		// Placeholder until the configuration screens exist (SI Task 44).
+		PopupSpec spec = ConfigurationSpec();
+		PopupResult r = ShowPopup(spec);
+		if(r.choice >= 0 && r.choice < spec.rows.GetCount() - 1)
+			ShowPopup(NotAvailableSpec(spec.rows[r.choice]));
 	}
 	static TranscriptPresentation FormatTranscript(const Conversation& conversation, int width = 70,
                                    int override_id = -1, const String& override_text = String()) {
@@ -1087,6 +1177,7 @@ class SessionWindow : public TopWindow {
 		return text + " | What can I help with?";
 	}
 	void UpdateNavigation(bool history) {
+		navigation_.Plain();
 		navigation_.SetText(history ? "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusInput:i Back:ESC"
 		                            : "Nav:↑/↓/→/←/PgUp/PgDn/Home/End Send:Ctrl-d FocusHistory:ESC");
 	}
@@ -1096,46 +1187,49 @@ class SessionWindow : public TopWindow {
 		       (info.status == "running" || info.status == "queued");
 	}
 	void ShowList() {
+		String keep = table_.SelectedId();
 		if(details_ && !selected_id_.IsEmpty()) {
 			drafts_.GetAdd(selected_id_) = CaptureSessionDraft(composer_);
 			view_positions_.GetAdd(selected_id_) = transcript_.GetEditPos();
 			view_follow_.GetAdd(selected_id_, false) = transcript_.AtBottom();
+			String error;
+			runtime_->MarkAccessed(selected_id_, error); // leaving counts as an access, as in noctium
+			keep = selected_id_;
 		}
 		details_ = false;
-		header_.SetText("Sessions");
-		transcript_.Hide(); composer_.Hide(); history_scroll_.Hide(); list_.Show();
-		UpdateList();
-		status_.SetText("LIST F2 new F3 open F7/F8 select F9 import F10 exit");
-		list_.SetFocus();
+		header_.Hide(); status_.Hide(); transcript_.Hide(); composer_.Hide(); history_scroll_.Hide();
+		table_header_.Show(); table_.Show();
+		navigation_.Plain();
+		UpdateList(keep);
+		table_.SetFocus();
 	}
 	void CreateSession() {
+		// F2: quick create with a default name (the n key asks for a name).
 		String id, error;
 		String name = Format("Session %d", runtime_->List().GetCount() + 1);
-		if(!runtime_->Create(name, config_, id, error)) { status_.SetText("Create failed: " + error); return; }
-		selected_ = runtime_->List().GetCount() - 1;
-		UpdateList();
-		status_.SetText("LIST created " + name);
+		if(!runtime_->Create(name, config_, id, error)) { message_ = "Create failed: " + error; UpdateList(); return; }
+		UpdateList(id);
 	}
 	void ImportSession() {
 		String id, error, existing = GetEnv("SWEAGENT_SESSION");
-		if(existing.IsEmpty()) { status_.SetText("Import: set SWEAGENT_SESSION to an existing session ID"); return; }
-		if(!runtime_->Import("Imported session", existing, config_, id, error)) { status_.SetText("Import failed: " + error); return; }
-		selected_ = runtime_->List().GetCount() - 1;
-		UpdateList(); status_.SetText("LIST imported session");
+		if(existing.IsEmpty()) { message_ = "Import: set SWEAGENT_SESSION to an existing session ID"; UpdateList(); return; }
+		if(!runtime_->Import("Imported session", existing, config_, id, error)) { message_ = "Import failed: " + error; UpdateList(); return; }
+		UpdateList(id);
 	}
 	void OpenSession() {
-		Vector<AgentSessionInfo> items = runtime_->List();
-		if(items.IsEmpty() || selected_ >= items.GetCount()) { status_.SetText("LIST no sessions"); return; }
-		AgentSessionInfo info = items[selected_];
+		AgentSessionInfo info;
+		if(!runtime_->GetInfo(table_.SelectedId(), info)) return;
+		String error;
 		if(info.status == "paused" || info.status == "needs review") {
-			String error;
-			if(!runtime_->Resume(info.id, false, error)) { status_.SetText("Resume failed: " + error); return; }
-			runtime_->GetInfo(info.id, info);
+			if(!runtime_->Resume(info.id, false, error)) { message_ = "Resume failed: " + error; UpdateList(); return; }
 		}
+		runtime_->MarkAccessed(info.id, error);
+		runtime_->GetInfo(info.id, info);
 		selected_id_ = info.id; details_ = true;
 		UpdateNavigation(false);
 		header_.SetText("Thread: " + info.name + " | workspace: " + (fake_ ? String("(test workspace)") : config_.workspace_dir));
-		list_.Hide(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
+		table_.Hide(); table_header_.Hide();
+		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
 		int draft = drafts_.Find(info.id);
 		SessionDraft initial_draft;
 		if(draft >= 0)
@@ -1238,7 +1332,8 @@ public:
 		Size cs = CellSize(), sz = GetSize();
 		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
 		header_.SetRect(0, 0, sz.cx, row);
-		list_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
+		table_header_.SetRect(0, 0, sz.cx, row);
+		table_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
 		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
 		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
 		history_scroll_.Refresh();
@@ -1250,8 +1345,8 @@ public:
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false)
 		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test) {
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
-		list_.SetReadOnly(); transcript_.SetReadOnly();
-		list_.SetFont(Monospace()); transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
+		transcript_.SetReadOnly();
+		transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
 		const Theme& theme = ActiveTheme();
 		header_.Roles(theme.header_bg, theme.header_text);
 		status_.Roles(theme.status_bg, theme.status_text);
@@ -1261,8 +1356,10 @@ public:
 		transcript_.TerminalDefaultPaper();
 		composer_.TerminalDefaultPaper();
 		transcript_.TranscriptStyle();
-		list_.SetFrame(NullFrame()); transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
-		Add(list_.HSizePosZ(8, 8).VSizePosZ(8, 45));
+		transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
+		Add(table_header_); Add(table_);
+		table_.WhenSel = [this] { UpdateListFooter(); };
+		table_.WhenLeftDouble = [this] { if(!details_) OpenSession(); };
 		Add(transcript_.HSizePosZ(8, 8).VSizePosZ(8, 132));
 		Add(composer_.HSizePosZ(8, 8).BottomPosZ(8, 72));
 		Add(status_.HSizePosZ(8, 8).BottomPosZ(108, 24));
@@ -1291,15 +1388,35 @@ public:
 		};
 		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), AgentSessionToolPolicy::NO_TOOLS,
 		                                                AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		if(fake_) runtime_->SetClock([] { return s_fake_now.load(); });
 		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
 		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
 		s_session_window = this; Ctrl::InstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::InstallMouseHook(SessionPointerHook);
+		if(!runtime_->IsBrokerReady()) message_ = "Session broker unavailable; close the other owner";
+		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
 		ShowList();
-		if(!runtime_->IsBrokerReady()) status_.SetText("Session broker unavailable; close the other owner");
-		else if(!error.IsEmpty()) status_.SetText("Settings warning: " + error);
+		// Live times: "Today 02:54pm" turns into "Yesterday ..." without a key press.
+		tick_.Set(-1000, [this] { if(!details_ && !popup_open_) UpdateList(); });
 	}
 	bool HandleKey(dword key) {
+		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
+		if(fake_) s_fake_now += 60;
+		if(!details_) {
+			if(key != K_F10) message_.Clear();
+			switch(key) {
+			case 'n': if(!search_) NewThread(); return true;
+			case '/': if(!search_) SearchThreads(); return true;
+			case 'a': SetArchived(true); return true;
+			case 'u': SetArchived(false); return true;
+			case 'c': Configure(); return true;
+			case K_ENTER: OpenSession(); return true;
+			case K_ESCAPE:
+				if(search_) { search_ = false; query_.Clear(); UpdateList(); }
+				else Break();
+				return true;
+			}
+		}
 		if(details_ && key == K_TAB && composer_.HasFocus()) {
 			composer_.RemoveSelection();
 			int pos = composer_.GetCursor();
@@ -1350,16 +1467,17 @@ public:
 		if(key == K_F10) { Break(); return true; }
 		if(!details_ && key == K_F2) { CreateSession(); return true; }
 		if(!details_ && key == K_F3) { OpenSession(); return true; }
-		if(!details_ && key == K_F7) { selected_--; UpdateList(); return true; }
-		if(!details_ && key == K_F8) { selected_++; UpdateList(); return true; }
+		if(!details_ && key == K_F7) { MoveCursor(-1); return true; }
+		if(!details_ && key == K_F8) { MoveCursor(1); return true; }
 		if(!details_ && key == K_F9) { ImportSession(); return true; }
 		if(!details_ && fake_ && key == K_F11) {
-			Vector<AgentSessionInfo> items = runtime_->List();
-			if(!items.IsEmpty() && selected_ < items.GetCount()) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(table_.SelectedId(), info)) {
 				String error;
-				if(!runtime_->Pause(items[selected_].id, error) ||
-				   !runtime_->Send(items[selected_].id, "Prompt " + items[selected_].name, error))
-					status_.SetText("Queue failed: " + error);
+				if(!runtime_->Pause(info.id, error) || !runtime_->Send(info.id, "Prompt " + info.name, error)) {
+					message_ = "Queue failed: " + error;
+					UpdateList();
+				}
 			}
 			return true;
 		}
@@ -1411,6 +1529,7 @@ public:
 			OnChanged(selected_id_);
 			PostCallback([] { s_late_callback_runs.fetch_add(1); });
 		}
+		tick_.Kill();
 		alive_->store(false); Ctrl::DeinstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::DeinstallMouseHook(SessionPointerHook);
 		s_session_window = nullptr;
@@ -1543,7 +1662,8 @@ GUI_APP_MAIN
 		return;
 	}
 	if(FindArgument(arguments, "--test-sessions") >= 0) {
-		bool ok = RunFakeSessionTests();
+		bool ok = RunThreadListTests();
+		ok &= RunFakeSessionTests();
 		if(ok) Cout() << "SESSION_TEST_PASS\n";
 		SetExitCode(ok ? 0 : 1);
 		return;

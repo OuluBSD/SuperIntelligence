@@ -161,18 +161,18 @@ static const char *THREADS_HELP = "threads";
 
 static PopupSpec HelpSpec()
 {
-	// The keys are this session list's own (F2/F3/F9/F10).
+	// The thread list's keys, as in the noctium capture (144951.240).
 	PopupSpec s;
 	s.id = "help";
 	s.message = "Threads are saved conversations.\n"
 	            "\n"
 	            "To get started:\n"
-	            "- Press F2 to create your first thread\n"
-	            "- Press F3 to open it\n"
+	            "- Press 'n' to create your first thread\n"
+	            "- Press Enter to open it\n"
 	            "\n"
 	            "Other:\n"
-	            "- Press F9 to import a session\n"
-	            "- Press F10 to quit";
+	            "- Press 'c' for configuration\n"
+	            "- Press ESC to quit";
 	s.rows << "OK" << "Don't show again";
 	return s;
 }
