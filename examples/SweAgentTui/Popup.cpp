@@ -85,7 +85,8 @@ Size PopupBoxCells(const PopupSpec& spec)
 		width = max(width, Cells(line));
 	for(const String& row : spec.rows)
 		width = max(width, Cells(row));
-	int height = lines.GetCount() + (spec.rows.GetCount() ? 1 + spec.rows.GetCount() : 0) + (spec.input ? 1 : 0);
+	int height = lines.GetCount() + (spec.rows.GetCount() ? 1 + spec.rows.GetCount() : 0) +
+	             (spec.input ? 1 + max(0, spec.spare_rows) : 0);
 	return Size(width + 2, max(1, height) + 2);
 }
 

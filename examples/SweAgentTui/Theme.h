@@ -42,6 +42,12 @@ struct Theme {
 	ThemeRole focus_bg;        // focused popup row, paper
 	ThemeRole focus_text;      // focused popup row, text
 	ThemeRole input_text;      // popup input field text (masked key)
+	ThemeRole table_header_bg;   // thread table column header, paper (behind its text)
+	ThemeRole table_header_text; // thread table column header, text
+	ThemeRole table_bg;          // thread table rows, paper (Null = terminal default)
+	ThemeRole table_text;        // thread table rows, text
+	ThemeRole table_cursor_bg;   // selected thread row, paper (behind its text)
+	ThemeRole table_cursor_text; // selected thread row, text
 };
 
 const Theme&   ActiveTheme();

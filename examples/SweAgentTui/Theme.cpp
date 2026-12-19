@@ -54,6 +54,12 @@ static const Array<NamedTheme>& Themes()
 			m.focus_bg        = R(P(6));
 			m.focus_text      = R(P(0));
 			m.input_text      = R(Null);
+			m.table_header_bg   = R(P(2));
+			m.table_header_text = R(P(0));
+			m.table_bg          = R(Null);
+			m.table_text        = R(Null);
+			m.table_cursor_bg   = R(P(6));
+			m.table_cursor_text = R(P(0));
 		}
 		{
 			// Kilo: truecolor values from the kilo 7.9.0 captures.
@@ -81,6 +87,12 @@ static const Array<NamedTheme>& Themes()
 			m.focus_bg        = R(amber);
 			m.focus_text      = R(screen, true);
 			m.input_text      = R(text);
+			m.table_header_bg   = R(raised);
+			m.table_header_text = R(muted, true);
+			m.table_bg          = R(Null);
+			m.table_text        = R(text);
+			m.table_cursor_bg   = R(amber);
+			m.table_cursor_text = R(screen, true);
 		}
 		return t;
 	}();

@@ -29,10 +29,12 @@ struct PopupSpec {
 	bool           input = false; // one input row right below the message
 	bool           masked = true; // the input row shows '*' for each character
 	int            min_width = 0; // minimum content width in cells
+	int            spare_rows = 0; // empty rows below the input row (noctium's name/search boxes have one)
 
 	PopupSpec() = default;
 	PopupSpec(const PopupSpec& o) : id(o.id), message(o.message), rows(clone(o.rows)),
-	                                input(o.input), masked(o.masked), min_width(o.min_width) {}
+	                                input(o.input), masked(o.masked), min_width(o.min_width),
+	                                spare_rows(o.spare_rows) {}
 };
 
 struct PopupResult : Moveable<PopupResult> {
