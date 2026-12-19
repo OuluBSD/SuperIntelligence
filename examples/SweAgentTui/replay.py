@@ -15,9 +15,16 @@ parser.add_argument('--sessions', action='store_true', help='exercise two runtim
 parser.add_argument('--viewport', action='store_true', help='exercise long-history snapshot following')
 parser.add_argument('--markdown', action='store_true', help='exercise partial and completed streamed Markdown')
 parser.add_argument('--negative', action='store_true', help='ensure user text cannot impersonate assistant styles')
+parser.add_argument('--start-flow', action='store_true',
+                    help='walk welcome, vendor, key, help and session list at 104x54, then relaunch twice')
+parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
+                    help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
-if sum((args.sessions, args.viewport, args.markdown, args.negative)) > 1:
-    parser.error('--sessions, --viewport, --markdown and --negative are separate cases')
+if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow)) > 1:
+    parser.error('--sessions, --viewport, --markdown, --negative and --start-flow are separate cases')
+WIDTH, HEIGHT = (104, 54) if args.start_flow else (80, 25)
+# A fake key: it must never appear on screen or in any capture.
+FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
 root = Path(tempfile.mkdtemp(prefix='sweagent-tui-replay-'))
 
@@ -45,6 +52,44 @@ def expected_navigation_prefix(width):
                 ('/', 30), ('PgDn', 31), ('/', 30), ('Home', 31), ('/', 30),
                 ('End', 31), (' Send:', 30), ('Ctrl-d', 31)]
     return [(c, fg, 46) for value, fg in segments for c in value][:width]
+
+
+def sgr_cells(ansi_row):
+    # (char, fg, bg) per cell from one tmux 'capture-pane -e' row; tabs expand to 8.
+    fg, bg, cells = 39, 49, []
+    for part in re.split(r'(\x1b\[[0-9;]*m)', ansi_row):
+        if part.startswith('\x1b['):
+            for value in (int(x or '0') for x in part[2:-1].split(';')):
+                if value == 0: fg, bg = 39, 49
+                elif 30 <= value <= 39 or 90 <= value <= 97: fg = value
+                elif 40 <= value <= 49 or 100 <= value <= 107: bg = value
+        else:
+            for c in part:
+                if c == '\t':
+                    cells.extend((' ', fg, bg) for _ in range(8 - len(cells) % 8))
+                else:
+                    cells.append((c, fg, bg))
+    return cells
+
+
+def compare_with_capture(name, ours, capture, rows, strict_rows):
+    # Per-cell text and SGR colors of the popup rows against a noctium capture.
+    theirs = capture.read_text(encoding='utf-8', errors='replace').split('\n')
+    mine = ours.decode('utf-8').split('\n')
+    report, failed = [], []
+    for y in rows:
+        a = sgr_cells(mine[y] if y < len(mine) else '')
+        b = sgr_cells(theirs[y] if y < len(theirs) else '')
+        a = a + [(' ', 39, 49)] * (WIDTH - len(a)); b = b + [(' ', 39, 49)] * (WIDTH - len(b))
+        text = ''.join(c for c, _, _ in a[:WIDTH]) == ''.join(c for c, _, _ in b[:WIDTH])
+        color = [x[1:] for x in a[:WIDTH]] == [x[1:] for x in b[:WIDTH]]
+        state = 'match' if text and color else ('text-diff' if not text else 'color-diff')
+        report.append(f'{name} row {y}: {state}')
+        if state != 'match':
+            report.append('  ours:    ' + ''.join(c for c, _, _ in a[:WIDTH]).rstrip())
+            report.append('  noctium: ' + ''.join(c for c, _, _ in b[:WIDTH]).rstrip())
+            if y in strict_rows: failed.append(y)
+    return report, failed
 
 
 def tmux(sock, *args):
@@ -91,21 +136,55 @@ for run in (1, 2):
         # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
         # exactly one cell high paints as error graphics; the app's DocEdit and
         # Label fonts are snapped to cell text instead, as before that commit.
-        command = ('cd ' + shlex.quote(str(work)) + ' && env TERM=xterm-256color UPP_TUI_STRICT_FONTS=0 HOME=' +
-                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
-                   shlex.quote(str(dump)) + ' ' + shlex.quote(str(binary)) +
-                   (' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions else ' --replay') +
-                   '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
-        tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', '80', '-y', '25', 'sleep 60')
+        # Each start-flow launch dumps to its own folder, so a step can only
+        # match the screen of the launch it waits for.
+        launch_dump = lambda n: dump / str(n) if args.start_flow else dump
+        launch = lambda n: ('env TERM=xterm-256color UPP_TUI_STRICT_FONTS=0 HOME=' +
+                  shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
+                  (' --start-flow-replay' if args.start_flow else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions else ' --replay'))
+        if args.start_flow:
+            # First start (no key), then a start with the stored key (help only),
+            # then a start after "Don't show again" (session list directly).
+            for n in (1, 2, 3):
+                launch_dump(n).mkdir()
+            command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) + '; a=$?; ' + launch(2) + '; b=$?; ' + launch(3) +
+                       '; printf "%s %s %s\\n" "$a" "$b" "$?" >' + shlex.quote(str(work / 'exit-code')))
+        else:
+            command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) +
+                       '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
+        tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', str(WIDTH), '-y', str(HEIGHT), 'sleep 60')
         tmux(sock, 'set-option', '-g', 'status', 'off')
         tmux(sock, 'set-option', '-g', 'window-size', 'manual')
-        tmux(sock, 'new-session', '-d', '-s', 'probe', '-x', '80', '-y', '25', command)
+        tmux(sock, 'new-session', '-d', '-s', 'probe', '-x', str(WIDTH), '-y', str(HEIGHT), command)
         if args.viewport:
             tmux(sock, 'pipe-pane', '-t', 'probe', 'cat > ' + shlex.quote(str(work / 'terminal.raw')))
         size = tmux(sock, 'display-message', '-p', '-t', 'probe', '#{pane_width}x#{pane_height}').strip()
-        if size != b'80x25':
+        if size != f'{WIDTH}x{HEIGHT}'.encode():
             raise RuntimeError(f'unexpected pane size {size!r}')
-        if args.negative:
+        if args.start_flow:
+            stars = b'*' * len(FAKE_KEY)
+            fake = FAKE_KEY.encode()
+            steps = [
+                (None, b'Welcome to SweAgent.', (b'Continue', b'Quit'), (b'Sessions',)),
+                ('Enter', b'Choose an LLM vendor:', (b'Anthropic', b'Google', b'OpenAI', b'OpenRouter*'), (b'Welcome',)),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Enter', b'Enter your OpenRouter API key (ESC to cancel):', (b'Please visit https://openrouter.ai/keys',), ()),
+                ('Escape', b'An API key is required to continue.', (b'Enter API key', b'Change vendor', b'Quit'), ()),
+                ('Enter', b'Enter your OpenRouter API key (ESC to cancel):', (), (b'required',)),
+                ('TEXT:' + FAKE_KEY, stars, (), (fake,)),
+                ('Enter', b'Threads are saved conversations.', (b'OK', b"Don't show again"), (stars,)),
+                ('Enter', b'LIST F2 new', (b'Sessions',), (b'Threads are saved',)),
+                # Relaunch with the stored key: vendor and key steps are skipped.
+                ('F10', b'Threads are saved conversations.', (), (b'Welcome', b'Choose an LLM vendor')),
+                ('Down', b'Threads are saved conversations.', (), ()),
+                ('Enter', b'LIST F2 new', (b'Sessions',), (b'Threads are saved',)),
+                # Relaunch after "Don't show again": straight to the session list.
+                ('F10', b'LIST F2 new', (b'Sessions',), (b'Threads are saved', b'Welcome')),
+            ]
+        elif args.negative:
             steps = [
                 (None, b'LIST F2 new', (b'Sessions',), ()),
                 ('F2', b'LIST created Session 1', (b'Session 1 [ready]',), ()),
@@ -193,7 +272,10 @@ for run in (1, 2):
                 ('F5', b'Completed.', (b' Thinking:\n', b' Tool result [smoke-call]:\n',
                                        b' fake tool observation\n', b' Assistant:\n', b' Fake run completed.\n'), ()),
             ]
+        current = 1
         for step, (key, marker, required, absent) in enumerate(steps):
+            if args.start_flow and key == 'F10':
+                current += 1 # F10 ends this launch; the next one starts
             if key:
                 if key == 'TAB-SEND':
                     tmux(sock, 'send-keys', '-t', 'probe', 'Tab')
@@ -209,7 +291,7 @@ for run in (1, 2):
                     tmux(sock, 'send-keys', '-t', 'probe', '-l', key[5:])
                 else:
                     tmux(sock, 'send-keys', '-t', 'probe', key)
-            state = wait_state(sock, dump, marker)
+            state = wait_state(sock, launch_dump(current), marker)
             for expected in required:
                 if expected not in state[0]:
                     raise RuntimeError(f'step {step} missing visible text {expected!r}; artifacts: {root}')
@@ -322,6 +404,38 @@ for run in (1, 2):
             unselected_narrow = (result / 'step14.attrs').read_text()
             if 'D3D7CF' not in selected_narrow or selected_narrow == unselected_narrow:
                 raise RuntimeError(f'40x15 selection change missing; artifacts: {root}')
+        if args.start_flow:
+            for path in sorted(result.iterdir()):
+                if FAKE_KEY.encode() in path.read_bytes():
+                    raise RuntimeError(f'fake key visible in {path.name}; artifacts: {root}')
+            if (result / 'step8.txt').read_bytes().count(b'*' * len(FAKE_KEY)) != 1:
+                raise RuntimeError(f'masked key row missing; artifacts: {root}')
+            settings = (home / '.sweagent' / 'settings.yaml').read_text()
+            if ((home / 'openrouter-apikey.txt').read_text() != FAKE_KEY or FAKE_KEY in settings or
+                    '${file:~/openrouter-apikey.txt}' not in settings or 'openrouter.ai/api/v1' not in settings):
+                raise RuntimeError(f'key not stored through the key file and AuthStore reference; artifacts: {root}')
+            if 'threads' not in (home / '.sweagent' / 'sweagenttui.json').read_text():
+                raise RuntimeError(f'"Don\'t show again" not saved; artifacts: {root}')
+            report = []
+            if args.captures.is_dir():
+                cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
+                # (step, capture, popup rows, rows that must match exactly)
+                cases = [('welcome', 0, '143653.173', range(23, 31), ()),
+                         ('vendor', 1, '143803.339', range(23, 31), (23, 24, 25, 26, 27, 30)),
+                         ('key', 5, '144644.039', range(24, 29), range(24, 29)),
+                         ('required', 6, '143938.509', range(23, 30), range(23, 30)),
+                         ('help', 9, '144951.240', range(20, 34), ())]
+                for name, step, stamp, rows, strict in cases:
+                    if not cap(stamp).exists():
+                        report.append(f'{name}: capture {stamp} missing'); continue
+                    lines, failed = compare_with_capture(name, (result / f'step{step}.ansi').read_bytes(),
+                                                         cap(stamp), rows, strict)
+                    report.extend(lines)
+                    if failed:
+                        raise RuntimeError(f'{name} popup differs from capture {stamp} in rows {failed}; artifacts: {root}')
+            else:
+                report.append(f'captures not found at {args.captures}; comparison skipped')
+            (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
         if args.viewport:
             final_view = (result / 'step4.txt').read_text()
             if final_view.count('History line 39') != 1:
@@ -333,10 +447,11 @@ for run in (1, 2):
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         tmux(sock, 'send-keys', '-t', 'probe', 'F10')
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
-        if not (work / 'exit-code').exists() or (work / 'exit-code').read_text().strip() != '0':
+        expected_exit = '0 0 0' if args.start_flow else '0'
+        if not (work / 'exit-code').exists() or (work / 'exit-code').read_text().strip() != expected_exit:
             raise RuntimeError('replay did not exit successfully')
         if args.viewport:
             deadline = time.monotonic() + 2
@@ -357,4 +472,4 @@ a = {p.name: p.read_bytes() for p in left.iterdir()}
 b = {p.name: p.read_bytes() for p in right.iterdir()}
 if a != b:
     raise SystemExit('Replay mismatch: ' + ', '.join(sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))) + f' ({root})')
-print(f'PASS: 80x25, {len(steps)} states, {len(a)} files per replay, byte-identical; {root}')
+print(f'PASS: {WIDTH}x{HEIGHT}, {len(steps)} states, {len(a)} files per replay, byte-identical; {root}')
