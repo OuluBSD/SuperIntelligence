@@ -42,3 +42,7 @@ SI's assessed rename contract is recorded as Manager issue OuluBSD/SuperIntellig
 Run `python3 examples/SweAgentTui/pointer-replay.py /tmp/kilo/SweAgentTui-tui-owned` from the checkout root. The test checks that display `:107` is free, starts its own Xvfb, attaches an xterm with a 9×15 font to a private tmux server, and stops only the processes it started. It waits for the application to report each mouse-down, motion and mouse-up event before sending the next one. An initial run without event acknowledgements missed a drag, so it is not considered deterministic evidence.
 
 In `/tmp/sweagent-pointer-qhyor305`, the 80×25 drag sent down at `(79,16)`, motion and up at `(79,2)`; the displayed thumb moved from row 16 to row 2. At 40×15, down was `(39,6)`, motion and up were `(39,2)`, and the thumb moved from row 6 to row 2. Each pair of runs produced 18 byte-identical text, ANSI, cell-attribute and event-summary files; a second independent pair also matched. The comparison verifies the SweAgentTui drag path, not Noctium mouse-drag behavior. No screenshot pixels or active terminal-palette RGB values are inferred from the indexed ANSI comparison.
+
+## Task43
+
+Rename (`n`) and workspace (`w`) in History focus, the title bar with the linked workspace, the busy input bar, the token counter and the first-time popups now exist; see the Thread view section of README.md. The footer hints are clipped at the right edge as in noctium, which at 80 columns cuts `Back:ESC` after `Back:`.
