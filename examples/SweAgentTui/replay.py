@@ -19,16 +19,28 @@ parser.add_argument('--start-flow', action='store_true',
                     help='walk welcome, vendor, key, help and session list at 104x54, then relaunch twice')
 parser.add_argument('--thread-list', action='store_true',
                     help='walk the noctium thread list at 104x54: new, search, archive, unarchive, configuration')
+parser.add_argument('--thread-view', action='store_true',
+                    help='walk the noctium thread view at 104x54: tips, send, popups, tokens, rename, workspace')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
-if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list)) > 1:
-    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow and --thread-list are separate cases')
-WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list else (80, 25)
+if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
+        args.thread_view)) > 1:
+    parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list and --thread-view '
+                 'are separate cases')
+WIDTH, HEIGHT = (104, 54) if args.start_flow or args.thread_list or args.thread_view else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
 root = Path(tempfile.mkdtemp(prefix='sweagent-tui-replay-'))
+# The thread view replay starts in a git repository that both runs share, so the
+# detected path (and the linked workspace in the title) is the same in both trees.
+repo = root / 'repo'
+if args.thread_view:
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+# First-time popups of the thread view, dismissed for the replays that predate them.
+THREAD_VIEW_HELP = ['thread-view', 'thread-started', 'running-commands', 'workspace-intro']
 
 
 def navigation_cells(ansi_line):
@@ -56,15 +68,31 @@ def expected_navigation_prefix(width):
     return [(c, fg, 46) for value, fg in segments for c in value][:width]
 
 
+def apply_sgr(seq, fg, bg):
+    # One SGR sequence; 38/48;2;r;g;b and 38/48;5;n are one color each ('#rrggbb', 'c<n>').
+    values = [int(x or '0') for x in seq[2:-1].split(';')]
+    i = 0
+    while i < len(values):
+        value = values[i]; i += 1
+        if value in (38, 48) and i < len(values):
+            if values[i] == 2:
+                color = '#%02x%02x%02x' % tuple(values[i + 1:i + 4]); i += 4
+            else:
+                color = 'c%d' % values[i + 1]; i += 2
+            if value == 38: fg = color
+            else: bg = color
+        elif value == 0: fg, bg = 39, 49
+        elif 30 <= value <= 39 or 90 <= value <= 97: fg = value
+        elif 40 <= value <= 49 or 100 <= value <= 107: bg = value
+    return fg, bg
+
+
 def sgr_cells(ansi_row):
     # (char, fg, bg) per cell from one tmux 'capture-pane -e' row; tabs expand to 8.
     fg, bg, cells = 39, 49, []
     for part in re.split(r'(\x1b\[[0-9;]*m)', ansi_row):
         if part.startswith('\x1b['):
-            for value in (int(x or '0') for x in part[2:-1].split(';')):
-                if value == 0: fg, bg = 39, 49
-                elif 30 <= value <= 39 or 90 <= value <= 97: fg = value
-                elif 40 <= value <= 49 or 100 <= value <= 107: bg = value
+            fg, bg = apply_sgr(part, fg, bg)
         else:
             for c in part:
                 if c == '\t':
@@ -79,13 +107,13 @@ def screen_cells(ansi):
     # repeat the SGR state at the start of a row, so it carries across rows.
     fg, bg, rows = 39, 49, []
     for row in ansi.split('\n'):
+        # A trailing tab (tmux artifact in some noctium captures, see 150241.036) is
+        # trimmed blank cells, like the trailing spaces tmux drops.
+        row = re.sub(r'[ \t]*\t$', '', row)
         cells = []
         for part in re.split(r'(\x1b\[[0-9;]*m)', row):
             if part.startswith('\x1b['):
-                for value in (int(x or '0') for x in part[2:-1].split(';')):
-                    if value == 0: fg, bg = 39, 49
-                    elif 30 <= value <= 39 or 90 <= value <= 97: fg = value
-                    elif 40 <= value <= 49 or 100 <= value <= 107: bg = value
+                fg, bg = apply_sgr(part, fg, bg)
             else:
                 for c in part:
                     if c == '\t':
@@ -191,6 +219,9 @@ for run in (1, 2):
     home = work / 'home'
     dump.mkdir(parents=True)
     home.mkdir()
+    if not (args.start_flow or args.thread_view):
+        (home / '.sweagent').mkdir()
+        (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(THREAD_VIEW_HELP).replace("'", '"'))
     sock = f'sweagent-replay-{os.getpid()}-{run}'
     try:
         # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
@@ -203,7 +234,7 @@ for run in (1, 2):
         launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
-                  (' --start-flow-replay' if args.start_flow else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list else ' --replay'))
+                  (' --start-flow-replay' if args.start_flow else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -212,7 +243,7 @@ for run in (1, 2):
             command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) + '; a=$?; ' + launch(2) + '; b=$?; ' + launch(3) +
                        '; printf "%s %s %s\\n" "$a" "$b" "$?" >' + shlex.quote(str(work / 'exit-code')))
         else:
-            command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) +
+            command = ('cd ' + shlex.quote(str(repo if args.thread_view else work)) + ' && ' + launch(1) +
                        '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
         tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', str(WIDTH), '-y', str(HEIGHT), 'sleep 60')
         tmux(sock, 'set-option', '-g', 'status', 'off')
@@ -357,6 +388,46 @@ for run in (1, 2):
                 ('Enter', b'SESSION testi ready', (b'Thread: testi',), (b'Thread#',)),
                 ('F4', b'Quit:ESC', (('idle', 'testi'),), (), 'testi'),
             ]
+        elif args.thread_view:
+            name_box = b'Enter new thread name (ESC to cancel):'
+            tips = b'This is the thread view:'
+            title = b'Thread: testi | workspace: (not configured)'
+            tokens1 = b'[tokens:{in:2.23K out:12}]'
+            tokens2 = b'[tokens:{in:6.70K out:36}]'
+            answer2 = b"I couldn't run `ls`: tools are not enabled in this build yet."
+            steps = [
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('n', name_box, (), ()),
+                ('TEXT:testi', name_box, (b'testi',), ()),
+                ('Enter', b"You've made your first thread.", (), (), 'testi'),
+                ('Enter', b'Archive:a', (('idle', 'testi'),), (b"You've made",), 'testi'),
+                # 5: open the thread: title bar and the tips popup.
+                ('Enter', tips, (title, b'What can I help with?', b'FocusHistory:ESC'), (b'Thread#',)),
+                # 6: OK: the empty thread view.
+                ('Enter', b'FocusHistory:ESC', (title, b'What can I help with?'), (tips, b'tokens')),
+                ('TEXT:hello world!', b'hello world!', (b'What can I help with?',), ()),
+                # 8: Ctrl-D sends; the text stays in the input pane while the popup shows.
+                ('C-d', b'Thread started.', (b'hello world!',), ()),
+                # 9: OK: the held fake provider is thinking.
+                ('Enter', b'Thinking(0s)...', (b'You:', b'hello world!', b'[time:0s req:1 tools:0]'), (b'Thread started.',)),
+                # 10: F6 releases the fake provider: the answer and the token counter.
+                ('F6', tokens1, (b'Octium:', b'Hello world! How can I help?', b'What can I help with?'), (b'Thinking',)),
+                ('TEXT:Please run ls in shell', b'Please run ls in shell', (), ()),
+                # 12: the fake tool call shows the first-time "Running commands:" popup.
+                ('C-d', b'Running commands:', (b'without a sandbox',), (b'Thread started.',)),
+                ('Enter', answer2, (tokens2, b'Tool call shell'), (b'Running commands:',)),
+                # 14: Esc: History focus and its footer.
+                # The counter is clipped at the right edge, as in noctium (150238.459).
+            ('Escape', b'Rename:n', (b'FocusInput:i Workspace:w Rename:n Back:ESC [tokens:{in:6.70K',), (b'FocusHistory',)),
+                ('n', name_box, (b'testi',), ()),
+                ('TEXT:renamed', name_box, (b'renamed',), ()),
+                ('Enter', b'Thread: renamed | workspace: (not configured)', (), (name_box,)),
+                # 18: w: the workspace intro, then the repository chooser.
+                ('w', b'Workspace intro:', (b'no clone, no sandbox',), ()),
+                ('Enter', b'A git repository was detected', (str(repo).encode(), b'Yes, use it', b'No, choose another'), ()),
+                ('Enter', b'Thread: renamed | workspace: ' + str(repo).encode(), (), (b'A git repository',)),
+                ('Escape', b'Quit:ESC', (('done', 'renamed'),), (b'Thread: renamed',), 'renamed'),
+            ]
         else:
             steps = [
                 (None, b'Replay ready:', (b' Run the fake tool\n', b' and return its result.\n'), ()),
@@ -456,12 +527,14 @@ for run in (1, 2):
                 if actual != expected:
                     raise RuntimeError(f'Noctium per-cell navigation colors differ at {width} columns; artifacts: {root}')
                 nav_report.extend(f'{width}x{len(rows) if width == 80 else 15} ({x},{row}) {c} fg={fg} bg={bg} match' for x,(c,fg,bg) in enumerate(actual))
-            for step, keys in ((6, ('i', 'ESC')), (7, ('ESC',))):
+            # At 80 columns the History hints end in "Back:" (Back:ESC is clipped, as in noctium).
+            for step, keys in ((6, ('i', 'w', 'n')), (7, ('ESC',))):
                 cells = navigation_cells((result / f'step{step}.ansi').read_bytes().splitlines()[24])
                 text = ''.join(c for c, _, _ in cells)
                 for key in keys:
-                    base = text.find('FocusInput:i') if key == 'i' else text.rfind('ESC')
-                    pos = base + len('FocusInput:') if key == 'i' and base >= 0 else base
+                    label = {'i': 'FocusInput:', 'w': 'Workspace:', 'n': 'Rename:'}.get(key)
+                    base = text.find(label + key) if label else text.rfind('ESC')
+                    pos = base + len(label) if label and base >= 0 else base
                     if pos < 0 or any(cells[pos+j][1:] != (31, 46) for j in range(len(key))):
                         raise RuntimeError(f'focus shortcut {key} color mismatch at step {step}; artifacts: {root}')
             (result / 'navigation-cells.txt').write_text('\n'.join(nav_report) + '\n')
@@ -479,7 +552,7 @@ for run in (1, 2):
                 raise RuntimeError(f'selection did not clear; artifacts: {root}')
             history = (result / 'step6.txt').read_text().splitlines()
             composer = (result / 'step7.txt').read_text().splitlines()
-            if not ('Focus: transcript' in history[18] and 'FocusInput:i Back:ESC' in history[24] and
+            if not ('Focus: transcript' in history[18] and 'FocusInput:i Workspace:w Rename:n' in history[24] and
                     'Focus: composer' in composer[18] and 'FocusHistory:ESC' in composer[24]):
                 raise RuntimeError(f'focus transition wording mismatch; artifacts: {root}')
             for step, height in ((11, 15), (12, 15), (13, 15), (14, 15), (15, 30), (16, 30)):
@@ -569,6 +642,50 @@ for run in (1, 2):
             else:
                 report.append(f'captures not found at {args.captures}; comparison skipped')
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+        if args.thread_view:
+            for path in sorted(result.iterdir()):
+                if b'sk-' in path.read_bytes():
+                    raise RuntimeError(f'key-like text in {path.name}; artifacts: {root}')
+            report = []
+            if args.captures.is_dir():
+                cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
+                # (name, step, capture, rows, strict rows, columns)
+                cases = [('title', 6, '145627.197', (0,), (0,), None),
+                         ('empty history', 6, '145627.197', range(1, 47), range(1, 47), None),
+                         ('input bar', 6, '145627.197', (47,), (47,), None),
+                         ('empty input', 6, '145627.197', range(48, 53), range(48, 53), None),
+                         ('input focus footer hints', 6, '145627.197', (53,), (53,), range(59)),
+                         ('input focus footer', 6, '145627.197', (53,), (), None),
+                         ('tips popup', 5, '145557.806', range(16, 38), range(16, 38), None),
+                         ('typed input', 7, '145636.530', range(47, 53), range(47, 53), None),
+                         ('thread started popup', 8, '145706.421', range(21, 33), range(21, 33), None),
+                         ('answer title', 10, '145725.685', (0,), (0,), None),
+                         ('answer history', 10, '145725.685', range(1, 7), range(1, 7), None),
+                         ('answer input bar', 10, '145725.685', (47,), (47,), None),
+                         ('answer footer hints and tokens', 10, '145725.685', (53,), (53,), range(86)),
+                         ('answer footer', 10, '145725.685', (53,), (), None),
+                         ('busy input bar', 9, '145801.195', (47,), (), None),
+                         ('busy input bar layout', 9, '145801.195', (47,), (47,), range(15)),
+                         ('busy input bar right', 9, '145801.195', (47,), (47,), range(78, 104)),
+                         ('running commands popup', 12, '145803.858', range(21, 33), (21, 22, 23, 25, 29, 30, 31, 32), None),
+                         ('history focus footer hints', 14, '150238.459', (53,), (53,), range(86)),
+                         ('history focus footer', 14, '150238.459', (53,), (), None),
+                         ('workspace intro popup', 18, '150241.036', range(21, 33), (22, 23, 25, 29, 30, 31, 32), None),
+                         ('workspace chooser popup', 19, '150329.890', range(22, 32), (22, 23, 25, 26, 27, 28, 29, 30, 31), None)]
+                failures = []
+                for name, step, stamp, rows, strict, columns in cases:
+                    if not cap(stamp).exists():
+                        report.append(f'{name}: capture {stamp} missing'); continue
+                    lines, failed = compare_with_capture(name, (result / f'step{step}.ansi').read_bytes(),
+                                                         cap(stamp), rows, strict, columns, carry=True)
+                    report.extend(lines)
+                    if failed:
+                        failures.append(f'{name} ({stamp}) rows {failed}')
+            else:
+                report.append(f'captures not found at {args.captures}; comparison skipped')
+            (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+            if args.captures.is_dir() and failures:
+                raise RuntimeError('differs from the captures: ' + '; '.join(failures) + f'; artifacts: {root}')
         if args.viewport:
             final_view = (result / 'step4.txt').read_text()
             if final_view.count('History line 39') != 1:
@@ -580,7 +697,7 @@ for run in (1, 2):
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
-        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list else 'F10')
+        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
