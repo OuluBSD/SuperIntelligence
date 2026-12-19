@@ -19,6 +19,7 @@ void PaintRoleBackground(Draw& w, Size sz, const ThemeRole& role);
 // the cells of the area get the terminal's own default ink (Draw::DrawText
 // cannot draw with a Null ink); in GUI the skin's SColorText() stays.
 void ApplyRoleInk(Draw& w, Size sz, const ThemeRole& role);
+void ApplyRoleInk(Draw& w, const Rect& r, const ThemeRole& role);
 
 // What one popup shows: message lines, then either a list of rows (a blank
 // line separates them from the message) or one input row.
@@ -30,11 +31,12 @@ struct PopupSpec {
 	bool           masked = true; // the input row shows '*' for each character
 	int            min_width = 0; // minimum content width in cells
 	int            spare_rows = 0; // empty rows below the input row (noctium's name/search boxes have one)
+	String         initial;        // starting text of the input row, selected so typing replaces it
 
 	PopupSpec() = default;
 	PopupSpec(const PopupSpec& o) : id(o.id), message(o.message), rows(clone(o.rows)),
 	                                input(o.input), masked(o.masked), min_width(o.min_width),
-	                                spare_rows(o.spare_rows) {}
+	                                spare_rows(o.spare_rows), initial(o.initial) {}
 };
 
 struct PopupResult : Moveable<PopupResult> {

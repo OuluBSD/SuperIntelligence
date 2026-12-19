@@ -48,6 +48,7 @@ struct Theme {
 	ThemeRole table_text;        // thread table rows, text
 	ThemeRole table_cursor_bg;   // selected thread row, paper (behind its text)
 	ThemeRole table_cursor_text; // selected thread row, text
+	ThemeRole composer_text;     // text typed in the thread view's Input pane (Null = terminal default ink)
 };
 
 const Theme&   ActiveTheme();

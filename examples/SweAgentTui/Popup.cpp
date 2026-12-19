@@ -50,14 +50,19 @@ void PaintRoleBackground(Draw& w, Size sz, const ThemeRole& role)
 
 void ApplyRoleInk(Draw& w, Size sz, const ThemeRole& role)
 {
+	ApplyRoleInk(w, Rect(sz), role);
+}
+
+void ApplyRoleInk(Draw& w, const Rect& r, const ThemeRole& role)
+{
 	if(!IsNull(role.color))
 		return;
 #ifdef PLATFORM_TUI
 	if(TuiDraw *tw = dynamic_cast<TuiDraw *>(&w)) {
 		Size cell = CellSize(), screen = TheTuiScreen().GetSize();
 		Point origin = tw->GetOffset();
-		for(int y = 0; y < sz.cy; y += cell.cy)
-			for(int x = 0; x < sz.cx; x += cell.cx) {
+		for(int y = r.top; y < r.bottom; y += cell.cy)
+			for(int x = r.left; x < r.right; x += cell.cx) {
 				int sx = FloorDiv(origin.x + x, cell.cx), sy = FloorDiv(origin.y + y, cell.cy);
 				if(sx >= 0 && sy >= 0 && sx < screen.cx && sy < screen.cy &&
 				   w.IsPainting(x, y, cell.cx, cell.cy))
@@ -154,6 +159,10 @@ PopupBox::PopupBox(const PopupSpec& spec) : spec_(spec)
 		input_.SetFont(t.input_text.Apply(Monospace()));
 		input_.SetColor(t.input_text.Ink(SColorText()));
 		input_.Password(spec_.masked);
+		if(!spec_.initial.IsEmpty()) {
+			input_ <<= spec_.initial.ToWString();
+			input_.SelectAll();
+		}
 		Add(input_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, cs.cy));
 		y++;
 	}

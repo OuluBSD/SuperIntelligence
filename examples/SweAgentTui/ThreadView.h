@@ -1,0 +1,65 @@
+#ifndef _SweAgentTui_ThreadView_h_
+#define _SweAgentTui_ThreadView_h_
+#include <SweAgent/SweAgent.h>
+#include "Popup.h"
+
+namespace Upp {
+
+// The noctium thread view: title bar, the input bar above the composer, the
+// footer hints and the first-time popups (104x54 captures 145557 .. 150345).
+
+// "Thread: <name> | workspace: <linked folder or (not configured)>"
+String ThreadTitle(const String& name, const String& linked_workspace);
+
+// Noctium's token numbers: below 1000 as is, then "2.23K", "4.60K", "1.25M".
+String FormatTokenCount(int64 n);
+// "[tokens:{in:2.23K out:12}]"; empty while no usage is known.
+String TokenCounterText(int64 in, int64 out);
+// Sums the usage of the assistant messages on the selected branch.
+void   ConversationTokens(const Conversation& conversation, int64& in, int64& out);
+
+// What the current turn has done since its user message: provider requests
+// (assistant messages, plus the one in progress) and tool results.
+struct TurnProgress {
+	int  requests = 0;
+	int  tools = 0;
+	int  tool_calls = 0;     // tool calls on the whole branch (for the first-time popup)
+	bool answering = false;  // text or a tool call has arrived in this turn
+};
+TurnProgress ConversationProgress(const Conversation& conversation, bool running);
+
+// The input bar text: idle "What can I help with?"; while a turn runs
+// "Thinking(0s)..." or "Processing(2s)..." with "[time:2s req:1 tools:0]" on
+// the right, before the O₂ end cap.
+String InputBarText(bool running, bool answering, int64 phase_secs);
+String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress);
+
+// Footer hints as alternating label and key segments. History focus adds
+// Workspace:w and Rename:n. A non-empty token counter follows the hints.
+Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens);
+
+// The folder that holds .git, starting at `dir` and going up; empty if none.
+String FindGitRoot(const String& dir);
+
+// Help ids for "Don't show again" (sweagenttui.json, as the start-flow help).
+extern const char *THREAD_VIEW_HELP;      // tips on the first open
+extern const char *THREAD_STARTED_HELP;   // first send
+extern const char *RUNNING_COMMANDS_HELP; // first tool call
+extern const char *WORKSPACE_INTRO_HELP;  // first 'w'
+
+PopupSpec ThreadViewTipsSpec();
+PopupSpec ThreadStartedSpec();
+PopupSpec RunningCommandsSpec();
+PopupSpec WorkspaceIntroSpec();
+// The git repository of the current directory, or (repo empty) none found.
+PopupSpec WorkspaceChooserSpec(const String& repo, const String& cwd);
+PopupSpec WorkspacePathSpec();
+PopupSpec WorkspaceLinkedSpec(const String& linked);
+PopupSpec RenameThreadSpec(const String& current);
+PopupSpec ThreadErrorSpec(const String& text);
+
+bool RunThreadViewTests();
+
+}
+
+#endif

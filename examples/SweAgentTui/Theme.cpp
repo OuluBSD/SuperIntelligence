@@ -60,6 +60,7 @@ static const Array<NamedTheme>& Themes()
 			m.table_text        = R(Null);
 			m.table_cursor_bg   = R(P(6));
 			m.table_cursor_text = R(P(0));
+			m.composer_text     = R(Null);
 		}
 		{
 			// Kilo: truecolor values from the kilo 7.9.0 captures.
@@ -93,6 +94,7 @@ static const Array<NamedTheme>& Themes()
 			m.table_text        = R(text);
 			m.table_cursor_bg   = R(amber);
 			m.table_cursor_text = R(screen, true);
+			m.composer_text     = R(text);
 		}
 		return t;
 	}();

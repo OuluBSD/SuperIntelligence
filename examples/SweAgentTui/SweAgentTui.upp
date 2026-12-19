@@ -16,7 +16,9 @@ file
 	StartFlow.cpp,
 	StartFlow.h,
 	ThreadList.cpp,
-	ThreadList.h;
+	ThreadList.h,
+	ThreadView.cpp,
+	ThreadView.h;
 
 mainconfig
 	"TUI" = "GUI TUI";
