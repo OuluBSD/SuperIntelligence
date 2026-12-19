@@ -199,7 +199,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		String id = raw->info.id;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = raw->info.modified = Now();
 			raw->info.usage_report = raw->agent.UsageReport();
 			SaveCatalogLocked();
 		}
@@ -220,7 +220,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 				if(message.needs_review || message.rate_limited)
 					raw->info.needs_review = true;
 			raw->needs_review.store(raw->info.needs_review);
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
@@ -235,7 +235,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			raw->info.last_error = error;
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
@@ -311,7 +311,7 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
-	info.created = info.updated = (int64)time(nullptr);
+	info.created = info.updated = info.modified = info.accessed = Now();
 	std::unique_ptr<RuntimeSession> session = MakeSession(info, false);
 	if(!session) {
 		error = "failed to initialize agent session";
@@ -372,7 +372,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
-	info.created = info.updated = (int64)time(nullptr);
+	info.created = info.updated = info.modified = info.accessed = Now();
 	std::unique_ptr<RuntimeSession> session = MakeSession(info, false);
 	if(!session) {
 		error = "failed to read the existing SweAgentCli conversation";
@@ -441,7 +441,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 		*message_id = pending.id;
 	pending.sender = sender;
 	pending.text = text;
-	pending.created = (int64)time(nullptr);
+	pending.created = Now();
 	pending.rate_limited = rate_limited;
 	pending.needs_review = recipient.recovered;
 	recipient.info.pending_messages.Add(pending);
@@ -450,7 +450,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 	                        rate_limited ? "rate limited" :
 	                        recipient.paused.load() ? "paused" :
 	                        recipient.agent.running.load() ? "running" : "queued";
-	recipient.info.updated = pending.created;
+	recipient.info.updated = recipient.info.modified = pending.created;
 	if(!SaveCatalogLocked()) {
 		recipient.info.pending_messages.Pop();
 		error = "failed to persist queued message";
@@ -497,7 +497,7 @@ bool AgentSessionRuntime::SendFrom(const String& sender_id, const String& recipi
 			error = "agent session runtime is shutting down";
 			return false;
 		}
-		int64 now = (int64)time(nullptr);
+		int64 now = Now();
 		String stable_request_id = TrimBoth(request_id);
 		if(stable_request_id.IsEmpty())
 			stable_request_id = SessionStore::GenerateId();
@@ -582,7 +582,7 @@ bool AgentSessionRuntime::ApprovePending(const String& recipient_id, const Strin
 			return false;
 		}
 		AgentPendingMessage& message = recipient->info.pending_messages[index];
-		int64 now = (int64)time(nullptr);
+		int64 now = Now();
 		if(message.rate_limited && !override_limit &&
 		   rate_limiter_.IsLimited(message.sender, recipient_id, now)) {
 			error = "pair rate limit is still active; approve with one-shot override to deliver now";
@@ -658,7 +658,7 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 		}
 		session->info.status = session->agent.running.load() ? "stopping" : "paused";
 		session->paused.store(true);
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			error = "failed to persist pause state";
 			return false;
@@ -705,7 +705,7 @@ bool AgentSessionRuntime::Resume(const String& id, bool approve_pending, String&
 		}
 		session->paused.store(false);
 		session->info.status = session->agent.HasQueuedInput() ? "queued" : "ready";
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			error = "failed to persist resume state";
 			return false;
@@ -740,7 +740,7 @@ bool AgentSessionRuntime::SetModel(const String& id, const String& model, String
 		String old_model = session->info.model_name;
 		session->info.model_name = selected;
 		session->agent.config.model_name = selected;
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			session->info.model_name = old_model;
 			session->agent.config.model_name = old_model;
@@ -768,7 +768,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			if(session->paused.load())
 				continue;
 			session->info.status = "running";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
@@ -807,7 +807,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				session->info.last_error.Clear();
 			else if(!session->agent.cancel_requested.load() && session->info.last_error.IsEmpty())
 				session->info.last_error = "agent turn failed";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
@@ -851,13 +851,92 @@ bool AgentSessionRuntime::GetConversation(const String& id, Conversation& conver
 	return true;
 }
 
-Vector<AgentSessionInfo> AgentSessionRuntime::List() const
+Vector<AgentSessionInfo> AgentSessionRuntime::List(bool include_archived) const
 {
 	Vector<AgentSessionInfo> list;
 	std::lock_guard<std::mutex> lock(mutex_);
 	for(const auto& session : sessions_)
-		list.Add(session->info);
+		if(include_archived || !session->info.archived)
+			list.Add(session->info);
 	return list;
+}
+
+bool AgentSessionRuntime::SetArchivedLocked(const String& id, bool archived, String& error)
+{
+	RuntimeSession* session = FindLocked(id);
+	if(!session) {
+		error = "unknown agent session";
+		return false;
+	}
+	if(archived && (session->info.status == "running" || session->info.status == "queued")) {
+		error = "stop the session before archiving it";
+		return false;
+	}
+	if(session->info.archived == archived)
+		return true;
+	session->info.archived = archived;
+	session->info.updated = Now();
+	if(!SaveCatalogLocked()) {
+		session->info.archived = !archived;
+		error = "failed to persist agent catalog";
+		return false;
+	}
+	return true;
+}
+
+bool AgentSessionRuntime::Archive(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(!SetArchivedLocked(id, true, error))
+			return false;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Restore(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(!SetArchivedLocked(id, false, error))
+			return false;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::MarkAccessed(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		int64 old = session->info.accessed;
+		session->info.accessed = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.accessed = old;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
+void AgentSessionRuntime::SetClock(Function<int64()> clock)
+{
+	std::lock_guard<std::mutex> lock(clock_mutex_);
+	clock_ = pick(clock);
+}
+
+int64 AgentSessionRuntime::Now() const
+{
+	std::lock_guard<std::mutex> lock(clock_mutex_);
+	return clock_ ? clock_() : (int64)time(nullptr);
 }
 
 void AgentSessionRuntime::Shutdown()
@@ -873,7 +952,7 @@ void AgentSessionRuntime::Shutdown()
 			session->shutdown.store(true);
 			session->paused.store(true);
 			session->info.status = "paused";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
 			session->agent.Cancel();
 			sessions.push_back(session.get());
 		}

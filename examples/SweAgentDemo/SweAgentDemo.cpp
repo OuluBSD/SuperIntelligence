@@ -4513,6 +4513,117 @@ static bool RunTest45()
 	return success;
 }
 
+// Archive flag, accessed/modified timestamps, injected clock and catalog backward
+// compatibility of AgentSessionRuntime (SI issue 2, SweAgentTui thread list).
+static bool RunTest46()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 46: Session Archive and Timestamps          ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_archive_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/archive";
+	config.max_steps = 2;
+	ToolPolicyMockProvider provider;
+	provider.script.Add(MakeContentResponse("archive test reply"));
+	std::atomic<int64> now{1000};
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Now() == 1000, "the injected clock is used");
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Beta", config, b, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.created == 1000 && info.modified == 1000 &&
+		      info.accessed == 1000 && !info.archived,
+		      "a new session has created = modified = accessed from the clock and is not archived");
+		now = 2000;
+		check(runtime.MarkAccessed(a, error) && runtime.GetInfo(a, info) &&
+		      info.accessed == 2000 && info.modified == 1000 && info.created == 1000,
+		      "MarkAccessed sets only accessed");
+		check(!runtime.MarkAccessed("no-such-session", error), "MarkAccessed rejects an unknown id");
+		now = 3000;
+		check(runtime.Send(b, "hello", error) && WaitForRuntimeReady(runtime, b, provider, 1),
+		      "a fake turn completes");
+		check(runtime.GetInfo(b, info) && info.modified == 3000 && info.created == 1000 &&
+		      info.accessed == 1000,
+		      "a new message sets modified, not accessed");
+		now = 4000;
+		check(runtime.Archive(a, error) && runtime.GetInfo(a, info) && info.archived,
+		      "Archive sets the flag");
+		check(runtime.Archive(a, error), "archiving an archived session is a no-op");
+		check(!runtime.Archive("no-such-session", error) && !runtime.Restore("no-such-session", error),
+		      "Archive and Restore reject an unknown id");
+		Vector<AgentSessionInfo> all = runtime.List(), visible = runtime.List(false);
+		check(all.GetCount() == 2 && visible.GetCount() == 1 && visible[0].id == b,
+		      "List() keeps archived sessions and List(false) hides them");
+		check(info.modified == 1000 && info.accessed == 2000, "archiving keeps modified and accessed");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.archived && info.accessed == 2000 &&
+		      info.modified == 1000 && info.created == 1000,
+		      "archived flag and timestamps survive a catalog reload");
+		check(runtime.List(false).GetCount() == 1, "a reloaded archived session stays hidden");
+		check(runtime.Restore(a, error) && runtime.GetInfo(a, info) && !info.archived &&
+		      runtime.List(false).GetCount() == 2,
+		      "Restore brings an archived session back");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before the archived/accessed/modified fields existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		session.Add("created", 500);
+		session.Add("updated", 600);
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && !info.archived && info.modified == 0 &&
+		      info.accessed == 0 && info.created == 500 && info.updated == 600 &&
+		      runtime.List(false).GetCount() == 1,
+		      "an old catalog loads with archived = false and zero accessed/modified");
+		check(runtime.Archive("old-session", error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["archived"] == true,
+		      "the archived flag is written to the catalog");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 46 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -4684,6 +4795,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 46) {
+			bool success = RunTest46();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 15) {
 			bool success = RunTest15();
 			SetExitCode(success ? 0 : 1);
@@ -4875,6 +4991,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest42()) all_ok = false;
 		if(!RunTest44()) all_ok = false;
 		if(!RunTest45()) all_ok = false;
+		if(!RunTest46()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

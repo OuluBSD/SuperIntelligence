@@ -96,8 +96,11 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	int max_steps = 20;
 	int shell_timeout_secs = 45;
 	int64 created = 0;
-	int64 updated = 0;
+	int64 updated = 0;  // any catalog change, including status changes
+	int64 modified = 0; // the conversation or its queue changed; 0 in catalogs written before it
+	int64 accessed = 0; // last MarkAccessed() (a UI opened or left it); 0 in older catalogs
 	bool needs_review = false;
+	bool archived = false; // hidden by List(false); missing in older catalogs = false
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -106,7 +109,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  last_error(o.last_error),
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
-	  needs_review(o.needs_review) {}
+	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -123,7 +126,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		shell_timeout_secs = o.shell_timeout_secs;
 		created = o.created;
 		updated = o.updated;
+		modified = o.modified;
+		accessed = o.accessed;
 		needs_review = o.needs_review;
+		archived = o.archived;
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -143,7 +149,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("shell_timeout_secs", shell_timeout_secs)
 		    ("created", created)
 		    ("updated", updated)
-		    ("needs_review", needs_review);
+		    ("modified", modified)
+		    ("accessed", accessed)
+		    ("needs_review", needs_review)
+		    ("archived", archived);
 	}
 };
 
@@ -227,7 +236,18 @@ public:
 	bool SetModel(const String& id, const String& model, String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
-	Vector<AgentSessionInfo> List() const;
+	// Catalog order. include_archived = false hides archived sessions.
+	Vector<AgentSessionInfo> List(bool include_archived = true) const;
+	// Archive hides a session from List(false); Restore brings it back. A running or
+	// queued session cannot be archived. Neither changes the conversation.
+	bool Archive(const String& id, String& error);
+	bool Restore(const String& id, String& error);
+	// Records that a user opened or left the session (AgentSessionInfo::accessed).
+	bool MarkAccessed(const String& id, String& error);
+	// Seconds since the epoch for every timestamp the runtime writes; the default is
+	// time(nullptr). Deterministic tests and replays install a fake clock.
+	void SetClock(Function<int64()> clock);
+	int64 Now() const;
 	String GetBrokerPath() const { return broker_path_; }
 	bool IsBrokerReady() const { return broker_ready_; }
 	AgentMessageRateLimits GetRateLimits() const;
@@ -243,6 +263,8 @@ private:
 	AgentSessionToolPolicy tool_policy_ = AgentSessionToolPolicy::STANDARD_TOOLS;
 	AgentSessionTextStreamPolicy stream_policy_ = AgentSessionTextStreamPolicy::NON_STREAMING;
 	mutable std::mutex mutex_;
+	mutable std::mutex clock_mutex_;
+	Function<int64()> clock_;
 	std::vector<std::unique_ptr<RuntimeSession>> sessions_;
 	AgentMessageRateLimiter rate_limiter_;
 	Vector<AgentMessageReceipt> receipts_;
@@ -262,6 +284,7 @@ private:
 	void RunBroker();
 	void HandleBrokerClient(int fd);
 	void PruneReceiptsLocked(int64 now);
+	bool SetArchivedLocked(const String& id, bool archived, String& error);
 	bool QueueMessageLocked(RuntimeSession& recipient, const String& sender, const String& text,
 	                        bool rate_limited, String& error, String* message_id = nullptr);
 };
