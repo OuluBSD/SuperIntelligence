@@ -11,7 +11,7 @@ namespace Upp {
 enum TranscriptStyle {
 	TS_TEXT, TS_USER_LABEL, TS_ASSISTANT_LABEL, TS_ASSISTANT_TEXT, TS_CODE,
 	TS_PANEL_BG, TS_USER_BAR, TS_TOOL_BAR, TS_MUTED, TS_THOUGHT_LABEL, TS_THOUGHT_OPEN, TS_THOUGHT_TEXT,
-	TS_FOOTER_MODE, TS_FOOTER_TEXT, TS_FOOTER_MUTED, TS_TRANSCRIPT_BG,
+	TS_FOOTER_MODE, TS_FOOTER_TEXT, TS_FOOTER_MUTED, TS_TRANSCRIPT_BG, TS_DIVIDER,
 	TS_MD = 100,
 };
 const ThemeRole& TranscriptRole(int style);
@@ -74,6 +74,8 @@ struct TranscriptBuilder {
 	// "▣  Mode · model · 1.9s" or "· interrupted"; no third part while the turn runs.
 	void Footer(const String& mode, const String& model, const String& tail);
 	void Error(const String& text);
+	// "──── Compaction ────": a rule from cell 2 to the right edge with the title centered.
+	void Divider(const String& title);
 
 	String Text() const;  // the rows joined with '\n'
 	// The rows as plain text with markers for tests: "<" toggle ">" at the end of toggle rows.

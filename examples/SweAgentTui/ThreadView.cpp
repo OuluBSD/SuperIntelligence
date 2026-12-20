@@ -42,7 +42,17 @@ void ConversationTokens(const Conversation& conversation, int64& in, int64& out,
 	if(running) // noctium counts a turn when it ends (145803.858: the tool call's usage is not in yet)
 		while(end > 0 && conversation.Get(path[end - 1]).role != "user")
 			end--;
-	for(int i = 0; i < end; i++) {
+	// After a compaction (Conversation::context_start) the context starts with the summary:
+	// its text is the next request's input; the requests before it no longer count.
+	int from = 0;
+	if(conversation.context_start >= 0) {
+		int at = FindIndex(path, conversation.context_start);
+		if(at >= 0) {
+			in += conversation.Get(path[at]).usage.completion_tokens;
+			from = at + 1;
+		}
+	}
+	for(int i = from; i < end; i++) {
 		const ConversationMessage& m = conversation.Get(path[i]);
 		if(m.role == "assistant") {
 			in += m.usage.prompt_tokens;
@@ -346,6 +356,31 @@ bool RunThreadViewTests()
 	             "turn progress counts requests and tools since the last user message");
 	ConversationTokens(c, in, out, true);
 	ok &= ViewExpect(in == 2234 && out == 12, "a running turn's usage counts when the turn ends");
+	{
+		// /compact: the summary (21.4K in, 2.0K out) starts the context; it counts as input.
+		Conversation k;
+		int ku = k.Add(-1, "user", "hello").id;
+		int ka = k.Add(ku, "assistant", "hi").id;
+		k.Get(ka).usage.prompt_tokens = 21400;
+		k.Get(ka).usage.completion_tokens = 120;
+		int ks = k.Add(ka, "assistant", "## Summary").id;
+		k.Get(ks).usage.prompt_tokens = 21500;
+		k.Get(ks).usage.completion_tokens = 2000;
+		k.Get(ks).finish = "compaction";
+		int64 kin, kout;
+		ConversationTokens(k, kin, kout);
+		bool before = kin == 42900 && kout == 2120;
+		k.context_start = ks;
+		ConversationTokens(k, kin, kout);
+		bool after = kin == 2000 && kout == 0 && TokenCounterText(kin, kout) == "[tokens:{in:2.00K out:0}]";
+		int kv = k.Add(ks, "user", "next").id;
+		int kw = k.Add(kv, "assistant", "ok").id;
+		k.Get(kw).usage.prompt_tokens = 2100;
+		k.Get(kw).usage.completion_tokens = 30;
+		ConversationTokens(k, kin, kout);
+		ok &= ViewExpect(before && after && kin == 4100 && kout == 30,
+		                 "after a compaction the counter starts from the summary");
+	}
 	{
 		Conversation w;
 		int wu = w.Add(-1, "user", "run ls").id;

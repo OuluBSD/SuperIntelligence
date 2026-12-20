@@ -43,6 +43,7 @@ const ThemeRole& TranscriptRole(int style)
 	case TS_FOOTER_TEXT:     return t.footer_text;
 	case TS_FOOTER_MUTED:    return t.footer_muted;
 	case TS_TRANSCRIPT_BG:   return t.transcript_bg;
+	case TS_DIVIDER:         return t.divider;
 	default:                 return t.text;
 	}
 }
@@ -249,6 +250,16 @@ void TranscriptBuilder::Error(const String& text)
 		}
 }
 
+void TranscriptBuilder::Divider(const String& title)
+{
+	StyledLine& l = lines.Add();
+	WString t = SafeLine(" " + title + " ");
+	int total = max(0, Right() - 2), cells = CellsOf(t);
+	int left = max(0, (total - cells) / 2), right = max(0, total - cells - left);
+	l.text = WString(' ', 2) + WString(0x2500, left) + t + WString(0x2500, right);
+	l.style = TS_DIVIDER;
+}
+
 String TranscriptBuilder::Text() const
 {
 	String out;
@@ -352,6 +363,15 @@ static int CountRows(const String& dump, const char *text)
 bool RunBlockTests()
 {
 	bool ok = true;
+	{
+		// The compaction divider (153914.387): 44 + " Compaction " + 44 cells from cell 2 at 104 columns.
+		TranscriptBuilder d;
+		d.width = 104;
+		d.Divider("Compaction");
+		ok &= BlockExpect(d.lines.GetCount() == 1 && d.lines[0].style == TS_DIVIDER &&
+		                  d.lines[0].text == WString(' ', 2) + WString(0x2500, 44) + WString(" Compaction ") + WString(0x2500, 44),
+		                  "the compaction divider spans cells 2..101 with the title centered");
+	}
 	BlockStates states;
 	ok &= BlockExpect(!states.IsOpen("tool:a"), "a block starts closed");
 	states.Toggle("tool:a");
