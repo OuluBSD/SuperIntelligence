@@ -15,6 +15,7 @@
 #include "ToolApproval.h"
 #include "Transcript.h"
 #include "ExitSummary.h"
+#include "Picker.h"
 
 using namespace Upp;
 
@@ -300,7 +301,27 @@ public:
 	// 14 output lines.
 	bool kilo = false;
 	std::atomic<bool> hold_reasoning{false};
+	// Kilo composer replay: a short answer with kilo-sized usage (21.4K in), and for the
+	// compaction request (Agent::CompactionPrompt) a Markdown summary of 2.0K tokens, held
+	// until F6 so the running compaction can be captured.
+	bool composer = false;
+	std::atomic<bool> hold_compact{false};
+	std::atomic<int> composer_requests{0};
+	std::atomic<int64> usage_in{0}, usage_out{0};
 	explicit SessionReplayProvider(const String& text) : reply(text) {}
+	bool ComposerReply(const Vector<ChatMessage>& messages, ChatMessage& response) {
+		bool compact = messages.GetCount() && messages.Top().role == MessageRole::USER &&
+		               messages.Top().content == Agent::CompactionPrompt();
+		while(compact && hold_compact.load() && (!cancel || !cancel->load())) Sleep(5);
+		if(cancel && cancel->load()) return false;
+		composer_requests++;
+		response = MakeAssistantText(compact ? String("## Summary\n\n- The user greeted the agent; it offered help.\n"
+		                                              "- Nothing is in progress.\n\n**Next:** wait for the user's request.")
+		                                     : String("Hello! How can I help?"));
+		usage_in.store(compact ? 21500 : 21400);
+		usage_out.store(compact ? 2000 : 120);
+		return true;
+	}
 	ChatMessage Respond(const Vector<ChatMessage>& messages) {
 		if(kilo && messages.GetCount()) {
 			const ChatMessage& last = messages.Top();
@@ -355,11 +376,14 @@ public:
 	}
 	GenerationUsage GetLastUsage() const override {
 		GenerationUsage u;
+		if(composer) { u.prompt_tokens = (int)usage_in.load(); u.completion_tokens = (int)usage_out.load();
+		               u.total_tokens = u.prompt_tokens + u.completion_tokens; return u; }
 		if(thread_view || tools) { u.prompt_tokens = 2234; u.completion_tokens = 12; u.total_tokens = 2246; }
 		return u;
 	}
 	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools, const String&, ChatMessage& response) override {
 		observed_tools.store(tools.GetCount());
+		if(composer) return ComposerReply(messages, response);
 		while(hold.load() && (!cancel || !cancel->load())) Sleep(5);
 		if(cancel && cancel->load()) return false;
 		if(fail.load()) return false;
@@ -371,6 +395,11 @@ public:
 	                          const String& model, ChatMessage& response,
 	                          Function<void(const String&)> on_delta) override {
 		observed_tools.store(tools.GetCount());
+		if(composer) {
+			if(!ComposerReply(messages, response)) return false;
+			on_delta(response.content);
+			return true;
+		}
 		while(hold.load() && (!cancel || !cancel->load())) Sleep(5);
 		if(cancel && cancel->load()) return false;
 		if(fail.load()) return false;
@@ -580,8 +609,19 @@ class TuiDocEdit : public DocEdit {
  const ThemeRole *paper_role_ = nullptr;
  Vector<int> paragraph_styles_;
  Vector<StyledLine> styled_; // the styled transcript: one entry per paragraph (themes with message_panels)
+ bool copy_on_select_ = false; // the theme's copy_on_select: selected cells in the selection roles
  void PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int y, int p, int sell, int selh);
 public:
+	// A mouse selection ended (themes with copy_on_select): the caller copies it.
+	Event<> WhenSelected;
+	// The selected cells get the theme's selection roles in PaintStyledLine; DocEdit's own
+	// selection paper (whose rectangles need not match the cells) is left out.
+	void CopyOnSelect() { copy_on_select_ = true; SetColor(PAPER_SELECTED, Null); }
+	void LeftUp(Point p, dword flags) override {
+		bool drag = HasCapture() || IsSelection();
+		DocEdit::LeftUp(p, flags);
+		if(copy_on_select_ && drag && IsSelection()) WhenSelected();
+	}
 	Event<> WhenViewportChanged;
 	// A click on a block's toggle row (tool "…" / "Click to expand", "+ Thought").
 	Event<const String&> WhenToggle;
@@ -718,7 +758,8 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 		int start = p + first;
 		if(y + h <= 0 || y - 1 >= GetSize().cy)
 			continue;
-		if(start < selh && start + count > sell)
+		bool selected = start < selh && start + count > sell;
+		if(selected && !copy_on_select_)
 			continue;
 		Rect row(0, y - 1, GetSize().cx, y - 1 + h);
 		if(line.fill >= 0) {
@@ -745,6 +786,17 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 			const ThemeRole& role = TranscriptRole(s.style);
 			w.DrawText(xa, y, ~fmt.text + a, role.Apply(font), role.Ink(base.Ink(SColorText())), b - a, fmt.width + a);
 			ApplyRoleInk(w, Rect(xa - 1, y - 1, xb - 1, y - 1 + h), role);
+		}
+		if(selected) {
+			// Only the selected characters, inverted as kilo shows them (155503.338).
+			const Theme& t = ActiveTheme();
+			int a = max(sell - p, first), b = min(selh - p, first + count);
+			if(a < b) {
+				int xa = xs[a - first], xb = xs[b - first];
+				w.DrawRect(xa - 1, y - 1, xb - xa, h, t.selection_bg.Ink(SColorHighlight()));
+				w.DrawText(xa, y, ~fmt.text + a, t.selection_text.Apply(font), t.selection_text.Ink(SColorHighlightText()),
+				           b - a, fmt.width + a);
+			}
 		}
 		(void)row;
 	}
@@ -1115,7 +1167,13 @@ class NoctiumBar : public Label {
 	Vector<String> segments_; // alternating label and key; empty = plain text
 	String right_;
 	int scanner_ = -1; // the working scanner's animation step; -1 = none
+	String hint_key_, hint_label_; // right-aligned "esc exit shell mode" (themes with composer_panel)
 public:
+	// A key hint that ends two cells before the right edge, as kilo's hint row: the key in the
+	// picker text role, the label muted.
+	void Hint(const String& key, const String& label) {
+		if(key != hint_key_ || label != hint_label_) { hint_key_ = key; hint_label_ = label; Refresh(); }
+	}
 	// The scanner over cells 3..10 of a plain bar (themes with the scanner flag).
 	void Scanner(int tick) { if(tick != scanner_) { scanner_ = tick; Refresh(); } }
 	// Footer hints: segments alternate label and key (keys use the key role), and
@@ -1184,12 +1242,238 @@ public:
 		}
 		if(endcap_ && GetSize().cx >= 2 * CellSize().cx)
 			w.DrawText(GetSize().cx - 2 * CellSize().cx, 0, ToUnicode("O₂", CHARSET_UTF8), text_font, text_ink);
+		if(hint_key_.GetCount()) {
+			const Theme& t = ActiveTheme();
+			WString key = ToUnicode(hint_key_ + " ", CHARSET_UTF8), label = ToUnicode(hint_label_, CHARSET_UTF8);
+			int cx = CellSize().cx;
+			int x = GetSize().cx - (key.GetCount() + label.GetCount() + 2) * cx;
+			w.DrawText(x, 0, key, t.picker_text.Apply(Monospace()), t.picker_text.Ink(text_ink));
+			w.DrawText(x + key.GetCount() * cx, 0, label, t.picker_muted.Apply(Monospace()), t.picker_muted.Ink(text_ink));
+			return;
+		}
 		if(endcap_ && right_.GetCount()) {
 			WString right = ToUnicode(right_, CHARSET_UTF8);
 			int rx = GetSize().cx - (right.GetCount() + 3) * CellSize().cx;
 			if(rx > ToUnicode(GetText(), CHARSET_UTF8).GetCount() * CellSize().cx)
 				w.DrawText(rx, 0, right, text_font, text_ink);
 		}
+	}
+};
+
+// ---- Kilo composer (themes with composer_panel): modes, the panel, the slash commands ----
+
+static const char *AGENT_MODES[] = { "code", "ask", "debug", "orchestrator", "plan" };
+
+static String ModeWord(const String& mode)
+{
+	String m = mode.IsEmpty() ? String("code") : mode;
+	return ToUpper(m.Left(1)) + m.Mid(1);
+}
+
+static String NextAgentMode(const String& mode)
+{
+	int n = __countof(AGENT_MODES);
+	for(int i = 0; i < n; i++)
+		if(mode == AGENT_MODES[i]) return AGENT_MODES[(i + 1) % n];
+	return AGENT_MODES[0];
+}
+
+static const ThemeRole& ModeRole(const String& mode, bool shell)
+{
+	const Theme& t = ActiveTheme();
+	if(shell) return t.mode_shell;
+	if(mode == "ask") return t.mode_ask;
+	if(mode == "debug") return t.mode_debug;
+	if(mode == "orchestrator") return t.mode_orchestrator;
+	if(mode == "plan") return t.mode_plan;
+	return t.mode_code;
+}
+
+struct SlashCommand {
+	const char *name;
+	const char *description;
+	bool        args; // Enter pre-fills "/name " for the argument
+};
+
+static const SlashCommand SLASH_COMMANDS[] = {
+	{ "/compact",   "Summarize the conversation; the summary starts a new context", false },
+	{ "/copy",      "Copy the last answer to the clipboard", false },
+	{ "/config",    "Vendor, model, preferences and security", false },
+	{ "/exit",      "Back to the thread list", false },
+	{ "/help",      "Commands and keys", false },
+	{ "/rename",    "Rename this thread", true },
+	{ "/workspace", "Link this thread to a git repository", false },
+};
+
+static PickerSpec SlashSpec()
+{
+	PickerSpec s;
+	s.id = "slash";
+	s.dropdown = true;
+	s.search = false;
+	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
+		s.items.Add(PickerItem(SLASH_COMMANDS[i].name, SLASH_COMMANDS[i].description)).value = i;
+	return s;
+}
+
+static int FindSlashCommand(const String& name)
+{
+	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
+		if(name == SLASH_COMMANDS[i].name) return i;
+	return -1;
+}
+
+static PickerSpec HelpPickerSpec()
+{
+	PickerSpec s;
+	s.id = "help";
+	s.title = "Help";
+	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
+		s.items.Add(PickerItem(SLASH_COMMANDS[i].name, SLASH_COMMANDS[i].description, "Commands")).value = i;
+	struct { const char *label, *key; } keys[] = {
+		{ "Cycle the agent mode (Code, Ask, Debug, Orchestrator, Plan)", "tab" }, { "Shell mode", "!" },
+		{ "Send", "ctrl+d" }, { "Interrupt", "f6" }, { "History focus, back", "esc" },
+		{ "Open or close a block", "e" }, { "Rename", "n" }, { "Workspace", "w" },
+	};
+	for(auto& k : keys) {
+		PickerItem& it = s.items.Add(PickerItem(k.label, String(), "Keys"));
+		it.shortcut = k.key;
+		it.value = -1;
+	}
+	s.hints << "Run" << "enter" << "Close" << "esc";
+	return s;
+}
+
+// Copied transcript text without the panel bars and the indentation of the styled rows.
+static String CopiedText(const WString& selection)
+{
+	String out;
+	Vector<String> lines = Split(FromUnicode(selection, CHARSET_UTF8), '\n', false);
+	for(int i = 0; i < lines.GetCount(); i++) {
+		WString l = ToUnicode(lines[i], CHARSET_UTF8);
+		int k = 0;
+		while(k < l.GetCount() && k < 2 && l[k] == ' ') k++;
+		if(k < l.GetCount() && l[k] == 0x2503) { // "  ┃  text"
+			k++;
+			int pad = 0;
+			while(k < l.GetCount() && pad < 2 && l[k] == ' ') { k++; pad++; }
+		}
+		else
+			while(k < l.GetCount() && k < 5 && l[k] == ' ') k++;
+		if(i) out << "\n";
+		out << TrimRight(FromUnicode(l.Mid(k), CHARSET_UTF8));
+	}
+	return out;
+}
+
+// The clipboard: in the TUI an OSC 52 write when the terminal takes it (TuiCapabilities::
+// osc52_write), else only the application clipboard; in the GUI the platform clipboard.
+static String CopyToClipboard(const String& text)
+{
+#ifdef PLATFORM_TUI
+	bool osc52 = TheTuiTerminal().GetCapabilities().osc52_write;
+	if(!osc52) TuiSuppressOsc52(true);
+	WriteClipboardText(text);
+	if(!osc52) TuiSuppressOsc52(false);
+	return osc52 ? "osc52" : "app";
+#else
+	WriteClipboardText(text);
+	return "platform";
+#endif
+}
+
+// The composer panel behind the Input pane: the mode bar, the panel paper, the mode line
+// ("Code  · model provider" or "Shell") and the bottom edge (152025.649, 154533.375).
+class ComposerFrame : public Ctrl {
+public:
+	String mode = "code", model, provider;
+	bool   shell = false;
+	// Above the Input pane, which shows through on the text rows (1 and 2): DocEdit draws its
+	// first line one pixel down and scrolls to fit two more pixels than its lines, so the pane
+	// is two rows and two pixels high and this frame covers those pixels on the mode line.
+	ComposerFrame() { IgnoreMouse(); NoWantFocus(); Transparent(); }
+	// The margins and the edge: kilo paints them in the screen color (154603.313).
+	void Margin(Draw& w, Size sz) {
+		const ThemeRole& m = ActiveTheme().composer_screen;
+		if(IsNull(m.color)) PaintDefaultPaper(w, sz);
+		else w.DrawRect(sz, m.color);
+	}
+	void Set(const String& m, bool sh, const String& mo, const String& pr) {
+		if(m != mode || sh != shell || mo != model || pr != provider) { mode = m; shell = sh; model = mo; provider = pr; Refresh(); }
+	}
+	void Paint(Draw& w) override {
+		const Theme& t = ActiveTheme();
+		Size cs = CellSize(), sz = GetSize();
+		int cols = sz.cx / max(1, cs.cx), rows = sz.cy / max(1, cs.cy);
+		if(rows < 2 || cols < 8) return;
+		const ThemeRole& bar = ModeRole(mode, shell);
+		Font f = Monospace();
+		Color paper = t.composer_bg.Ink(SColorFace());
+		for(int y = 0; y < rows; y++) {
+			bool text = y >= 1 && y < rows - 2; // the Input pane's rows: only the margins
+			Rect left(0, y * cs.cy, 2 * cs.cx, (y + 1) * cs.cy);
+			w.Clipoff(left);
+			Margin(w, left.GetSize());
+			w.End();
+			Rect right((cols - 2) * cs.cx, y * cs.cy, sz.cx, (y + 1) * cs.cy);
+			w.Clipoff(right);
+			Margin(w, right.GetSize());
+			w.End();
+			if(y == rows - 1) break; // the edge
+			Rect cell(2 * cs.cx, y * cs.cy, 3 * cs.cx, (y + 1) * cs.cy);
+			w.Clipoff(cell);
+			Margin(w, cell.GetSize());
+			w.End();
+			w.DrawText(2 * cs.cx, y * cs.cy, WString(0x2503, 1), f, bar.Ink(SColorText()));
+			if(text) {
+				w.DrawRect(3 * cs.cx, y * cs.cy, 2 * cs.cx, cs.cy, paper);
+				w.DrawRect((cols - 3) * cs.cx, y * cs.cy, cs.cx, cs.cy, paper);
+			}
+			else
+				w.DrawRect(3 * cs.cx, y * cs.cy, (cols - 5) * cs.cx, cs.cy, paper);
+		}
+		int y = (rows - 2) * cs.cy, x = 5 * cs.cx;
+		auto put = [&](const String& text, const ThemeRole& role) {
+			WString wt = ToUnicode(text, CHARSET_UTF8);
+			w.DrawText(x, y, wt, role.Apply(f), role.Ink(SColorText()));
+			x += wt.GetCount() * cs.cx;
+		};
+		if(shell)
+			put("Shell", t.mode_shell);
+		else {
+			put(ModeWord(mode) + " ", bar);
+			put(" ", t.picker_text);
+			put("\xc2\xb7", t.picker_muted);
+			put(" " + model, t.picker_text);
+			if(provider.GetCount()) put(" " + provider, t.picker_muted);
+		}
+		int edge = (rows - 1) * cs.cy;
+		Rect er(2 * cs.cx, edge, (cols - 2) * cs.cx, edge + cs.cy);
+		w.Clipoff(er);
+		Margin(w, er.GetSize());
+		w.End();
+		w.DrawText(2 * cs.cx, edge, WString(0x2579, 1), f, bar.Ink(SColorText()));
+		w.DrawText(3 * cs.cx, edge, WString(0x2580, cols - 5), f, t.composer_bg.Ink(SColorFace()));
+	}
+};
+
+// A notice in the top-right corner (themes with toasts): side bars, the text with two cells
+// of padding, a padding row above and below (155503.338).
+class ToastCtrl : public Ctrl {
+public:
+	String text;
+	ToastCtrl() { IgnoreMouse(); NoWantFocus(); }
+	void Paint(Draw& w) override {
+		const Theme& t = ActiveTheme();
+		Size cs = CellSize(), sz = GetSize();
+		int cols = sz.cx / max(1, cs.cx), rows = sz.cy / max(1, cs.cy);
+		Font f = Monospace();
+		w.DrawRect(sz, t.toast_bg.Ink(SColorFace()));
+		for(int y = 0; y < rows; y++) {
+			w.DrawText(0, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
+			w.DrawText((cols - 1) * cs.cx, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
+		}
+		w.DrawText(3 * cs.cx, cs.cy, ToUnicode(text, CHARSET_UTF8), t.toast_text.Apply(f), t.toast_text.Ink(SColorText()));
 	}
 };
 
@@ -1309,6 +1593,17 @@ class SessionWindow : public TopWindow {
 	TimeCallback anim_;                           // the working scanner (live; the fake clock drives replays)
 	int scanner_ticks_ = 0;
 	String last_opened_;                          // the last thread opened (for the exit summary)
+	// Kilo composer (themes with composer_panel): the panel, '/' commands, '!' shell mode,
+	// /compact; toasts; copy on select. --kilo-composer-replay: its fake provider.
+	bool composer_test_ = false;
+	ComposerFrame composer_frame_;
+	PickerPanel slash_;                           // the slash popup above the composer
+	ToastCtrl toast_;
+	int64 toast_until_ = 0;                       // ClockMs() when the toast goes
+	bool shell_mode_ = false;
+	VectorMap<String, String> job_kind_;          // by session: "compact" or "shell" while that job runs
+	VectorMap<String, String> turn_mode_;         // by group key: the agent mode its footer shows
+	enum { TOAST_TIMER = 4801 };
 
 	String StatusFor(const AgentSessionInfo& info) const {
 		int i = completed_.Find(info.id);
@@ -1337,10 +1632,9 @@ class SessionWindow : public TopWindow {
 		popup_open_ = true;
 		PopupResult r;
 		Ptr<Ctrl> focus = GetFocusCtrl(); // a popup opened from a callback must give the focus back
-		{
-			PopupBox box(spec);
-			r = box.Run();
-		}
+		// Themes with picker_panels: the vendor and model choosers are pickers.
+		r = RunPopupOrPicker(spec, [](const PopupSpec& s) { PopupBox box(s); return box.Run(); },
+		                     spec.id == "vendor" ? VendorKeys() : Vector<bool>());
 		popup_open_ = false;
 		if(focus && focus->IsVisible() && focus->GetTopCtrl() == this) focus->SetFocus();
 		if(running_pending_) {
@@ -1480,6 +1774,16 @@ class SessionWindow : public TopWindow {
 		String m = info.approval_mode.IsEmpty() ? String("confirm") : info.approval_mode;
 		return ToUpper(m.Left(1)) + m.Mid(1);
 	}
+	// The footer's mode word: the approval mode (noctium-era footer), or with a composer
+	// panel the agent mode the group ran in (remembered from its first showing).
+	String FooterMode(const AgentSessionInfo& info, const String& key) {
+		if(!ActiveTheme().composer_panel) return SessionMode(info);
+		return ModeWord(key.IsEmpty() ? info.agent_mode : turn_mode_.GetAdd(key, info.agent_mode));
+	}
+	bool JobRunning(const String& sid, const char *kind) const {
+		int i = job_kind_.Find(sid);
+		return i >= 0 && job_kind_[i] == kind;
+	}
 	static Time LocalTimeOf(int64 t) {
 		time_t tt = (time_t)t;
 		struct tm a;
@@ -1568,13 +1872,37 @@ class SessionWindow : public TopWindow {
 		for(int id : c.GetPath())
 			if(c.Get(id).role != "system") path.Add(id);
 		int thoughts = 0;
+		// A compaction job or a shell command runs after the last turn, which is complete.
+		bool compacting = running && JobRunning(sid, "compact");
+		bool shell_running = running && JobRunning(sid, "shell");
+		if(compacting || shell_running) running = false;
+		// Groups: a user message and what follows it; the user's shell commands (local
+		// messages) and a compaction summary form groups of their own.
+		auto kind = [&](int k) { const ConversationMessage& m = c.Get(path[k]);
+		                         return m.local ? 1 : m.finish == Agent::COMPACTION_FINISH ? 2 : 0; };
 		for(int i = 0; i < path.GetCount();) {
 			int start = i;
 			const ConversationMessage *user = nullptr;
 			if(c.Get(path[i]).role == "user") user = &c.Get(path[i++]);
+			int group = i < path.GetCount() && c.Get(path[i]).role != "user" ? kind(i) : 0;
 			int end = i;
-			while(end < path.GetCount() && c.Get(path[end]).role != "user") end++;
+			if(group == 2) end = i + 1;
+			else
+				while(end < path.GetCount() && c.Get(path[end]).role != "user" && kind(end) == group) end++;
 			bool last_turn = end >= path.GetCount();
+			String group_key = TurnKey(sid, user ? user->id : path[start]);
+			if(group == 2) {
+				// The compaction (153933.786): the divider, the summary, "▣  Compaction · model · 8.6s".
+				const ConversationMessage& m = c.Get(path[i]);
+				b.Divider("Compaction");
+				b.Blank();
+				if(!TrimBoth(m.content).IsEmpty()) { b.Answer(m.content); b.Blank(); }
+				int d = turn_ms_.Find(sid + ":c" + AsString(m.id));
+				b.Footer("Compaction", m.model.GetCount() ? m.model : model, d >= 0 ? FormatDuration(turn_ms_[d]) : String());
+				b.Blank();
+				i = end;
+				continue;
+			}
 			if(user) {
 				b.UserPanel(user->content, theme.message_panels && prefs_.show_message_times ? UserTime(sid, *user) : String());
 				b.Blank();
@@ -1618,17 +1946,30 @@ class SessionWindow : public TopWindow {
 					b.Blank();
 				}
 				if(!TrimBoth(remainder).IsEmpty()) { b.Answer(remainder); b.Blank(); }
-				b.Footer(SessionMode(info), model, String());
+				b.Footer(FooterMode(info, group_key), model, String());
+				b.Blank();
+			}
+			else if(group == 1) {
+				// The user's shell command: no model answer, so no duration (154603.313).
+				b.Footer(FooterMode(info, group_key), model, String());
 				b.Blank();
 			}
 			else if(!(last_turn && info.status == "error")) {
 				String key = user ? TurnKey(sid, user->id) : String();
 				String tail = !final_answer || interrupted_.Find(key) >= 0 ? String("interrupted")
 				              : TurnDuration(sid, c, path, end, user);
-				b.Footer(SessionMode(info), model, tail);
+				b.Footer(FooterMode(info, group_key), model, tail);
 				b.Blank();
 			}
 			i = end;
+		}
+		if(compacting) {
+			// The running compaction (153914.387): the divider and a footer without a duration.
+			b.Divider("Compaction");
+			b.Blank();
+			if(!TrimBoth(remainder).IsEmpty()) { b.Answer(remainder); b.Blank(); }
+			b.Footer("Compaction", model, String());
+			b.Blank();
 		}
 		while(b.lines.GetCount() && b.lines.Top().text.IsEmpty() && b.lines.Top().fill < 0) b.lines.Drop();
 		return b;
@@ -1691,7 +2032,8 @@ class SessionWindow : public TopWindow {
 			int64 in, out;
 			AgentSessionInfo now;
 			bool running = runtime_->GetInfo(selected_id_, now) && (now.status == "running" || now.status == "queued");
-			ConversationTokens(snapshot, in, out, running);
+			// A compaction or shell job is no turn: the counter keeps the last complete context.
+			ConversationTokens(snapshot, in, out, running && job_kind_.Find(selected_id_) < 0);
 			String tokens = TokenCounterText(in, out);
 			if(tokens != tokens_) { tokens_ = tokens; UpdateNavigation(transcript_.HasFocus()); }
 		}
@@ -1699,6 +2041,7 @@ class SessionWindow : public TopWindow {
 	String tokens_;
 	// The input bar: noctium's idle and busy texts, or the replay diagnostics.
 	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String()) {
+		UpdateComposerFrame(info);
 		if(diagnostics_) { status_.SetText(SessionStatus(info) + suffix); return; }
 		bool running = info.status == "running" || info.status == "queued";
 		TurnProgress progress;
@@ -1718,6 +2061,164 @@ class SessionWindow : public TopWindow {
 		status_.Scanner(scanner ? ScannerTick() : -1);
 		status_.SetText(bar);
 		status_.Right(InputBarRight(running, now - start, progress));
+		status_.Hint(shell_mode_ ? "esc" : "", shell_mode_ ? "exit shell mode" : "");
+	}
+	// ---- the kilo composer (themes with composer_panel) ----
+	void UpdateComposerFrame(const AgentSessionInfo& info) {
+		if(!ActiveTheme().composer_panel) return;
+		int v = FindStartVendor(info.provider_endpoint);
+		composer_frame_.Set(info.agent_mode, shell_mode_, info.model_name, v >= 0 ? String(GetStartVendor(v).name) : String());
+	}
+	void SetShellMode(bool on) {
+		if(shell_mode_ == on) return;
+		shell_mode_ = on;
+		HideSlash();
+		UpdateSelectedStatus();
+	}
+	// Tab: Code -> Ask -> Debug -> Orchestrator -> Plan -> Code (152025.649). The runtime keeps
+	// the mode with the thread; it applies from the next request.
+	void CycleMode() {
+		AgentSessionInfo info;
+		if(!runtime_->GetInfo(selected_id_, info)) return;
+		String error;
+		if(!runtime_->SetAgentMode(info.id, NextAgentMode(info.agent_mode), error))
+			status_.SetText("Mode change failed: " + error);
+		else
+			UpdateSelectedStatus();
+	}
+	Rect SlashAnchor() const {
+		Size cs = CellSize(), sz = GetSize();
+		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
+		return Rect(0, label_y / row, sz.cx / max(1, cs.cx), sz.cy / row);
+	}
+	void HideSlash() { if(slash_.IsVisible()) { slash_.Hide(); Refresh(); } }
+	// The slash popup follows the composer: "/" and a name without spaces.
+	void UpdateSlash() {
+		String text = ~composer_;
+		bool show = ActiveTheme().composer_panel && details_ && !shell_mode_ && composer_.HasFocus() &&
+		            text.StartsWith("/") && text.FindFirstOf(" \t\n") < 0;
+		if(!show) { HideSlash(); return; }
+		Size cs = CellSize(), sz = GetSize();
+		Size screen(sz.cx / max(1, cs.cx), sz.cy / max(1, cs.cy));
+		if(!slash_.IsVisible()) {
+			slash_.SetScreen(screen);
+			slash_.Anchor(SlashAnchor());
+			slash_.Set(SlashSpec());
+		}
+		slash_.SetQuery(text.Mid(1));
+		if(slash_.GetMatchCount() == 0) { HideSlash(); return; }
+		Rect box = slash_.Box();
+		slash_.SetScreen(screen, box.TopLeft());
+		slash_.SetRect(box.left * cs.cx, box.top * cs.cy, box.Width() * cs.cx, box.Height() * cs.cy);
+		if(!slash_.IsVisible()) { slash_.Show(); }
+		Refresh();
+	}
+	void ClearComposer() {
+		composer_.Set(String());
+		TextCtrl::EditPos empty;
+		composer_.SetEditPos(empty);
+	}
+	// Enter on a command: a command with an argument is pre-filled ("/rename "), others run.
+	void PickSlash(int item) {
+		if(item < 0 || item >= __countof(SLASH_COMMANDS)) return;
+		HideSlash();
+		const SlashCommand& cmd = SLASH_COMMANDS[item];
+		if(cmd.args) {
+			String text = String(cmd.name) + " ";
+			composer_.Set(text);
+			composer_.SetCursor(composer_.GetLength());
+			return;
+		}
+		ClearComposer();
+		RunSlash(item, String());
+	}
+	// "/name args" typed out: run it (Enter, Ctrl-D).
+	bool RunCommandLine() {
+		String text = TrimBoth(~composer_);
+		if(!ActiveTheme().composer_panel || !text.StartsWith("/")) return false;
+		int sp = text.FindFirstOf(" \t\n");
+		int item = FindSlashCommand(sp < 0 ? text : text.Left(sp));
+		if(item < 0) return false;
+		HideSlash();
+		ClearComposer();
+		RunSlash(item, sp < 0 ? String() : TrimBoth(text.Mid(sp)));
+		return true;
+	}
+	void RunSlash(int item, const String& args) {
+		String name = SLASH_COMMANDS[item].name, error;
+		if(name == "/compact") CompactThread();
+		else if(name == "/copy") CopyLastAnswer();
+		else if(name == "/config") { String id = selected_id_; Configure(); OpenSession(id); }
+		else if(name == "/exit") ShowList();
+		else if(name == "/help") ShowHelp();
+		else if(name == "/rename") {
+			AgentSessionInfo info;
+			if(args.IsEmpty()) RenameThread();
+			else if(!runtime_->Rename(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
+			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+		}
+		else if(name == "/workspace") Workspace();
+	}
+	void ShowHelp() {
+		popup_open_ = true;
+		PickerResult r = RunPicker(HelpPickerSpec());
+		popup_open_ = false;
+		composer_.SetFocus();
+		if(r.item >= 0 && r.value >= 0 && !SLASH_COMMANDS[r.value].args) RunSlash(r.value, String());
+	}
+	// /compact: one summarization request; its answer starts the next context.
+	void CompactThread() {
+		String error;
+		if(IsSessionBusy()) { status_.SetText("Busy: wait or stop with F6 before /compact."); return; }
+		if(!runtime_->Compact(selected_id_, error)) { ShowToast("Compact failed: " + error); return; }
+		job_kind_.GetAdd(selected_id_) = "compact";
+		RefreshConversation();
+	}
+	// '!' shell mode, Enter: the command runs in the thread's workspace under the approval
+	// setting (Security); its result is shown, never sent to the model.
+	void RunShellCommand() {
+		String command = TrimBoth(~composer_), error;
+		if(command.IsEmpty()) return;
+		if(IsSessionBusy()) { status_.SetText("Busy: draft preserved; wait or stop with F6 before running."); return; }
+		if(!runtime_->RunShell(selected_id_, command, error)) { ShowToast("Shell failed: " + error); return; }
+		job_kind_.GetAdd(selected_id_) = "shell";
+		ClearComposer();
+		SetShellMode(false);
+	}
+	// A notice in the top-right corner for 5 s (themes with toasts); else in the input bar.
+	void ShowToast(const String& text) {
+		if(!ActiveTheme().toasts) { status_.SetText(text); return; }
+		Size cs = CellSize(), sz = GetSize();
+		int cols = sz.cx / max(1, cs.cx);
+		int width = ToUnicode(text, CHARSET_UTF8).GetCount() + 6;
+		toast_.text = text;
+		toast_.SetRect((cols - 2 - width) * cs.cx, 2 * cs.cy, width * cs.cx, 3 * cs.cy);
+		toast_.Show();
+		toast_.Refresh();
+		toast_until_ = ClockMs() + 5000;
+		if(!fake_) { // replays: the fake clock ends it at the next key
+			auto guard = alive_;
+			KillSetTimeCallback(5000, [this, guard] { if(guard->load()) HideToast(); }, TOAST_TIMER);
+		}
+	}
+	void HideToast() { if(toast_.IsVisible()) { toast_.Hide(); Refresh(); } }
+	void CopySelection() {
+		String text = CopiedText(transcript_.GetSelectionW());
+		if(text.IsEmpty()) return;
+		CopyToClipboard(text);
+		ShowToast("Copied to clipboard");
+	}
+	void CopyLastAnswer() {
+		Conversation c;
+		if(!runtime_->GetConversation(selected_id_, c)) return;
+		String last;
+		for(int id : c.GetPath()) {
+			const ConversationMessage& m = c.Get(id);
+			if(m.role == "assistant" && !m.local && !TrimBoth(m.content).IsEmpty()) last = m.content;
+		}
+		if(last.IsEmpty()) { ShowToast("Nothing to copy"); return; }
+		CopyToClipboard(last);
+		ShowToast("Copied to clipboard");
 	}
 	void UpdateSelectedStatus(const String& suffix = String()) {
 		AgentSessionInfo info;
@@ -1756,6 +2257,8 @@ class SessionWindow : public TopWindow {
 		}
 		details_ = false;
 		header_.Hide(); status_.Hide(); transcript_.Hide(); composer_.Hide(); history_scroll_.Hide();
+		composer_frame_.Hide(); HideSlash(); HideToast();
+		shell_mode_ = false;
 		table_header_.Show(); table_.Show();
 		navigation_.Plain();
 		UpdateList(keep);
@@ -1796,6 +2299,8 @@ class SessionWindow : public TopWindow {
 		}
 		table_.Hide(); table_header_.Hide();
 		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
+		if(ActiveTheme().composer_panel) composer_frame_.Show();
+		shell_mode_ = false;
 		int draft = drafts_.Find(info.id);
 		SessionDraft initial_draft;
 		if(draft >= 0)
@@ -1926,6 +2431,8 @@ class SessionWindow : public TopWindow {
 				if(saw_running_.Get(info.id, false)) RecordTurnEnd(info.id, info.status == "paused");
 				saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false;
 			}
+			if(info.status == "ready" || info.status == "error" || info.status == "paused")
+				EndJob(info.id);
 			UpdateList();
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
@@ -1935,9 +2442,28 @@ class SessionWindow : public TopWindow {
 		});
 	}
 	// The duration of the turn that just ended (by its user message), or that it was stopped.
+	void EndJob(const String& sid) {
+		int i = job_kind_.Find(sid);
+		if(i < 0) return;
+		bool compact = job_kind_[i] == "compact";
+		job_kind_.Remove(i);
+		if(compact && details_ && selected_id_ == sid) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(sid, info) && info.status == "error")
+				ShowToast("Compaction failed: " + ReadableTurnError(info.last_error));
+		}
+	}
 	void RecordTurnEnd(const String& sid, bool interrupted) {
 		Conversation c;
 		if(!runtime_->GetConversation(sid, c)) return;
+		int job = job_kind_.Find(sid);
+		if(job >= 0) {
+			// A compaction's duration goes with its summary; a shell command has none.
+			int clock = turn_clock_.Find(sid);
+			if(job_kind_[job] == "compact" && clock >= 0 && c.context_start >= 0)
+				turn_ms_.GetAdd(sid + ":c" + AsString(c.context_start)) = ClockMs() - turn_clock_[clock];
+			return;
+		}
 		int user = -1;
 		for(int id : c.GetPath())
 			if(c.Get(id).role == "user") user = id;
@@ -2020,16 +2546,24 @@ public:
 		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
 		history_scroll_.Refresh();
 		status_.SetRect(0, label_y, sz.cx, row);
-		composer_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
+		if(ActiveTheme().composer_panel) {
+			// The panel (rows below the input bar): a padding row, two text rows from cell 5,
+			// the mode line, the bottom edge.
+			composer_frame_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
+			composer_.SetRect(5 * cs.cx, label_y + 2 * row, max(cs.cx, sz.cx - 8 * cs.cx), 2 * row + 2);
+			if(slash_.IsVisible()) UpdateSlash();
+		}
+		else
+			composer_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
 		navigation_.SetRect(0, max(0, sz.cy - row), sz.cx, row);
 		if(runtime_ && details_) RefreshConversation();
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
 	              bool thread_view_test = false, bool tools_test = false, bool kilo_test = false,
-	              const String& open_id = String())
+	              const String& open_id = String(), bool composer_test = false)
 		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test),
-		  tools_test_(tools_test), kilo_test_(kilo_test) {
-		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_ && !kilo_test_;
+		  tools_test_(tools_test), kilo_test_(kilo_test), composer_test_(composer_test) {
+		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_ && !kilo_test_ && !composer_test_;
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		transcript_.SetReadOnly();
 		transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
@@ -2045,17 +2579,30 @@ public:
 		transcript_.TranscriptStyle();
 		transcript_.PaperRole(theme.transcript_bg);
 		transcript_.WhenToggle = [this](const String& key) { ToggleBlock(key); };
+		if(theme.copy_on_select) {
+			transcript_.CopyOnSelect();
+			transcript_.WhenSelected = [this] { CopySelection(); };
+		}
+		if(theme.composer_panel) {
+			composer_.PaperRole(theme.composer_bg);
+			slash_.WhenPick = [this](int item) { PickSlash(item); };
+			slash_.WhenCancel = [this] { HideSlash(); };
+			slash_.NoWantFocus();
+		}
 		transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
 		Add(table_header_); Add(table_);
 		table_.WhenSel = [this] { UpdateListFooter(); };
 		table_.WhenLeftDouble = [this] { if(!details_) OpenSession(); };
 		Add(transcript_.HSizePosZ(8, 8).VSizePosZ(8, 132));
 		Add(composer_.HSizePosZ(8, 8).BottomPosZ(8, 72));
+		if(theme.composer_panel) { Add(composer_frame_); composer_frame_.Hide(); }
 		Add(status_.HSizePosZ(8, 8).BottomPosZ(108, 24));
 		header_.SetText("Thread: SweAgent");
 		UpdateNavigation(false);
 		Add(header_); Add(navigation_);
 		history_scroll_.Attach(transcript_); Add(history_scroll_);
+		Add(slash_); slash_.Hide();
+		Add(toast_); toast_.Hide();
 		String error;
 		prefs_ = LoadTuiConfig();
 		if(fake_) SetModelCatalogNetwork(false); // replays read only the fake models file
@@ -2075,18 +2622,20 @@ public:
 			if(thread_view_test_) reply = "Hello world! How can I help?";
 			if(kilo_test_) reply = KILO_MARKDOWN;
 			auto p = std::make_unique<SessionReplayProvider>(reply);
+			p->composer = composer_test_;
+			p->hold_compact.store(composer_test_);
 			p->thread_view = thread_view_test_;
 			p->tools = tools_test_;
 			p->kilo = kilo_test_;
 			p->hold_reasoning.store(kilo_test_);
 			if(markdown_test_) { p->markdown_chunks = true; p->hold_second.store(true); }
 			// Held until F6 (the thread view's "Thinking" state); the tools replay never holds.
-			p->hold.store(!tools_test_ || thread_view_test_ || kilo_test_); SessionReplayProvider* raw = p.get();
+			p->hold.store((!tools_test_ || thread_view_test_ || kilo_test_) && !composer_test_); SessionReplayProvider* raw = p.get();
 			providers_.push_back(std::move(p)); fake_by_name_.GetAdd(info.id) = raw; return raw;
 		};
 		// The live UI runs the configured provider with SweAgent's tools under the approval
 		// mode (Security); the older fake replays keep their tool-less sessions.
-		AgentSessionToolPolicy tools = !fake_ || tools_test_ || kilo_test_ ? AgentSessionToolPolicy::APPROVED_TOOLS
+		AgentSessionToolPolicy tools = !fake_ || tools_test_ || kilo_test_ || composer_test_ ? AgentSessionToolPolicy::APPROVED_TOOLS
 		                                                                   : AgentSessionToolPolicy::NO_TOOLS;
 		// The kilo replay's shell call runs without asking (approvals off).
 		if(kilo_test_) config_.mode = "yolo";
@@ -2125,6 +2674,28 @@ public:
 	bool HandleKey(dword key) {
 		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
 		if(fake_) s_fake_now += 60;
+		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
+		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode,
+		// "/name args" on Enter, Tab through the agent modes.
+		if(details_ && ActiveTheme().composer_panel) {
+			if(composer_.HasFocus()) {
+				if(slash_.IsVisible()) {
+					if(key == K_UP || key == K_DOWN || key == K_ENTER || key == K_ESCAPE || key == K_PAGEUP || key == K_PAGEDOWN)
+						return slash_.Key(key, 1);
+					if(key == K_TAB) return slash_.Key(K_ENTER, 1);
+				}
+				if(shell_mode_) {
+					if(key == K_ESCAPE) { SetShellMode(false); return true; }
+					if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
+					if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
+				}
+				else if(key == '!' && String(~composer_).IsEmpty()) { SetShellMode(true); return true; }
+				if((key == K_ENTER || key == K_CTRL_D) && RunCommandLine()) return true;
+				auto guard = alive_; // after the composer has the key
+				PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
+			}
+			if(key == K_TAB) { CycleMode(); return true; }
+		}
 		if(!details_) {
 			if(key != K_F10) message_.Clear();
 			switch(key) {
@@ -2186,7 +2757,7 @@ public:
 				AgentSessionInfo info;
 				if(runtime_->GetInfo(selected_id_, info)) {
 					int i = fake_by_name_.Find(info.id);
-					if(i >= 0) fake_by_name_[i]->hold.store(false);
+					if(i >= 0) { fake_by_name_[i]->hold.store(false); fake_by_name_[i]->hold_compact.store(false); }
 				}
 			}
 			else {
@@ -2411,6 +2982,98 @@ static bool RunMarkdownGoldenTests()
 	return ok;
 }
 
+// --test-composer-modes: the kilo composer's pieces without a terminal: modes and their
+// roles, the slash popup's commands, copy cleanup, and through the runtime with the composer
+// replay's fake provider: '!' shell commands (not sent, approval gate) and /compact.
+static bool RunComposerModeTests()
+{
+	bool ok = true;
+	String theme = ActiveThemeName();
+	SelectTheme("kilo");
+	const Theme& t = ActiveTheme();
+	ok &= Check(t.composer_panel && t.picker_panels && t.toasts && t.copy_on_select && t.backdrop_alpha == 150,
+	            "kilo: the composer flags of the role table");
+	String m = "code", cycle;
+	for(int i = 0; i < 5; i++) { m = NextAgentMode(m); cycle << ModeWord(m) << " "; }
+	ok &= Check(cycle == "Ask Debug Orchestrator Plan Code ", "Tab cycles Code, Ask, Debug, Orchestrator, Plan");
+	ok &= Check(ModeRole("ask", false).color == Color(255, 221, 0) && ModeRole("debug", false).color == Color(204, 167, 0) &&
+	            ModeRole("orchestrator", false).color == Color(55, 148, 255) &&
+	            ModeRole("code", false).color == Color(166, 160, 155) && ModeRole("plan", false).color == Color(166, 160, 155) &&
+	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
+	PickerSpec slash = SlashSpec();
+	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
+	ok &= Check(names("") == "/compact /copy /config /exit /help /rename /workspace ", "the slash popup lists every command");
+	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
+	            names("zz").IsEmpty(), "typing after / filters the commands by name");
+	ok &= Check(FindSlashCommand("/compact") >= 0 && FindSlashCommand("/help") >= 0 && FindSlashCommand("/nope") < 0 &&
+	            SLASH_COMMANDS[FindSlashCommand("/rename")].args && !SLASH_COMMANDS[FindSlashCommand("/compact")].args,
+	            "/rename is pre-filled for its argument; the others run");
+	Size screen(104, 54);
+	PickerState st;
+	st.cursor = 0;
+	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
+	ok &= Check(rows.GetCount() == 7 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace"),
+	            "the slash popup: seven rows right above the input bar");
+	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
+	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
+	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&
+	            CopiedText(ToUnicode("lo! How", CHARSET_UTF8)) == "lo! How", "copied text loses the panel bars and indentation");
+	ok &= Check(HelpPickerSpec().items.GetCount() == 15 && HelpPickerSpec().items[7].section == "Keys" &&
+	            HelpPickerSpec().items[7].shortcut == "tab", "/help: the commands and the keys in two sections");
+	// The runtime with the composer replay's provider.
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	SessionReplayProvider fake("unused");
+	fake.composer = true;
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.model_name = "fake/model";
+	config.provider_endpoint = "http://127.0.0.1/fake";
+	config.mode = "yolo";
+	String id, error;
+	{
+		AgentSessionRuntime runtime(AppendFileName(workspace, "catalog.json"), [&](const AgentSessionInfo&) -> LlmProvider* { return &fake; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		auto idle = [&] {
+			AgentSessionInfo info;
+			for(int64 end = msecs() + 5000; msecs() < end; Sleep(5))
+				if(runtime.GetInfo(id, info) && info.status != "running" && info.status != "queued") return info.status == "ready";
+			return false;
+		};
+		auto tokens = [&] { Conversation c; int64 in = 0, out = 0; runtime.GetConversation(id, c); ConversationTokens(c, in, out); return TokenCounterText(in, out); };
+		ok &= Check(runtime.Create("composer", config, id, error) && runtime.Send(id, "hello", error) && idle(), "a first turn");
+		String before = tokens();
+		int requests = fake.composer_requests.load();
+		ok &= Check(before == "[tokens:{in:21.40K out:120}]", ~("the turn's counter: " + before));
+		ok &= Check(runtime.SetAgentMode(id, "plan", error) && runtime.RunShell(id, "seq 1 12", error) && idle(),
+		            "a shell command in Plan mode (approvals off)");
+		Conversation c;
+		runtime.GetConversation(id, c);
+		const ConversationMessage& result = c.Get(c.GetPath().Top());
+		ok &= Check(result.role == "tool" && result.local && result.content.StartsWith("1\n2\n") && fake.composer_requests.load() == requests &&
+		            tokens() == before, "the shell result is local: not sent, the counter unchanged");
+		ok &= Check(runtime.SetApprovalMode(id, "confirm", error) && runtime.RunShell(id, "echo gated", error), "a gated shell command");
+		AgentToolApproval approval;
+		bool asked = false;
+		for(int64 end = msecs() + 5000; msecs() < end && !asked; Sleep(5)) asked = runtime.GetToolApproval(id, approval);
+		ok &= Check(asked && approval.tool == "shell" && approval.summary == "echo gated",
+		            "with approvals on, the command waits for the approval gate");
+		if(asked) runtime.DecideToolApproval(id, approval.request_id, AgentToolDecision::DENY, error);
+		ok &= Check(idle(), "a denied command ends the job");
+		runtime.GetConversation(id, c);
+		ok &= Check(c.Get(c.GetPath().Top()).content.Find("denied") >= 0, "the denial is the shown result");
+		ok &= Check(runtime.Compact(id, error) && idle(), "/compact");
+		runtime.GetConversation(id, c);
+		ok &= Check(c.context_start >= 0 && c.Get(c.context_start).finish == Agent::COMPACTION_FINISH &&
+		            c.Get(c.context_start).content.StartsWith("## Summary") && tokens() == "[tokens:{in:2.00K out:0}]",
+		            ~("the summary starts the context; the counter drops: " + tokens()));
+	}
+	DeleteFolderDeep(workspace);
+	SelectTheme(theme);
+	if(ok) Cout() << "COMPOSER_MODES_TEST_PASS\n";
+	return ok;
+}
+
 static int FindArgument(const Vector<String>& arguments, const String& wanted)
 {
 	for(int i = 0; i < arguments.GetCount(); i++)
@@ -2444,6 +3107,14 @@ GUI_APP_MAIN
 			return;
 		}
 		Cout() << json << "\n";
+		return;
+	}
+	if(FindArgument(arguments, "--test-composer-modes") >= 0) {
+		SetExitCode(RunComposerModeTests() ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test-picker") >= 0) {
+		SetExitCode(RunPickerTests() ? 0 : 1);
 		return;
 	}
 	if(FindArgument(arguments, "--test-markdown") >= 0) {
@@ -2509,12 +3180,16 @@ GUI_APP_MAIN
 	// a Markdown answer, a 14-line shell result; the workspace (SWEAGENT_WORKSPACE) is kept,
 	// so the exit summary's --session command reopens the thread.
 	bool kilo_replay = FindArgument(arguments, "--kilo-transcript-replay") >= 0;
+	// --kilo-composer-replay: the kilo composer with a fake provider (a short answer of 21.4K
+	// tokens; /compact's summary held until F6), approvals on for '!' shell commands.
+	bool composer_replay = FindArgument(arguments, "--kilo-composer-replay") >= 0;
 	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0 || noctium_flow_replay;
 	// --start-flow-replay: the normal start flow (in whatever HOME the caller
 	// gives), then the fake-provider session list instead of live sessions.
 	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0 || noctium_flow_replay;
 	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
-	                       start_flow_replay || thread_view_replay || tools_replay || kilo_replay;
+	                       start_flow_replay || thread_view_replay || tools_replay || kilo_replay ||
+	                       composer_replay;
 	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
@@ -2525,14 +3200,14 @@ GUI_APP_MAIN
 			return;
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
-		String work = sessions_replay ? ((tools_replay || kilo_replay) && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
+		String work = sessions_replay ? ((tools_replay || kilo_replay || composer_replay) && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
 		                                                                                                    : NewTestWorkspace())
 		                              : GetEnv("SWEAGENT_WORKSPACE");
 		if(sessions_replay) RealizeDirectory(work);
 		String last_id, last_name;
 		{
 			SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay,
-			                     kilo_replay, open_id);
+			                     kilo_replay, open_id, composer_replay);
 			window.Run();
 			window.LastThread(last_id, last_name);
 		}
