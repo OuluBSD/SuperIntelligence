@@ -64,3 +64,7 @@ The `--noctium-flow` replay (README, Noctium flow) walks the user's whole path t
 | List after the thread, configuration, model chooser, search (26) | 51–53/54 | footer name, fake clock times, SweAgent's defaults before the walk changes them (`[default]` effort, approvals `[on]`) |
 
 Fixed for this replay: `Thread started.` shows before the message is sent (145706.421); the input bar counts no request in progress while a tool call waits (`req:1`, 145803.858); the token counter adds a turn's usage when the turn ends (145803.858); the thread State after a completed turn is `idle` (150412.713), not `done`. Not compared, because noctium has no such screen: SweAgent's model step in the start flow and the approval popup (noctium runs commands in its sandbox unasked). With `--theme kilo` the same walk runs to completion; its colors are checked against the kilo roles of `--dump-theme kilo`, and no screen uses a color outside the role table.
+
+## Task47 note
+
+The literal Markdown decision of Task28 applies only to themes whose role table sets `markdown_literal` (the noctium theme, the default). The kilo theme uses the styled transcript (see README, Task47). The noctium replays stay byte-identical to the build before Task47.
