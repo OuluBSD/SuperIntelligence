@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture two deterministic fake-agent terminal interactions in private tmux servers."""
 import argparse
+import shutil
 import json
 import os
 from pathlib import Path
@@ -28,26 +29,58 @@ parser.add_argument('--tools', action='store_true',
                     help='walk tool approvals at 104x54: approve, deny, then Security approvals off')
 parser.add_argument('--noctium-flow', action='store_true',
                     help='walk the whole noctium flow in one run at 104x54, from the welcome popup to ESC quit')
+parser.add_argument('--kilo-transcript', action='store_true',
+                    help='the styled transcript (kilo look): Markdown, Thought and tool blocks, scanner, exit summary')
 parser.add_argument('--theme', choices=('noctium', 'kilo'),
                     help='run the app with this theme (truecolor); color checks read its roles from --dump-theme')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view, args.config, args.tools, args.noctium_flow)) > 1:
+        args.thread_view, args.config, args.tools, args.noctium_flow, args.kilo_transcript)) > 1:
     parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view, '
-                 '--config, --tools and --noctium-flow are separate cases')
-WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow
-# The noctium flow always names its theme (noctium by default).
-THEME = args.theme or ('noctium' if args.noctium_flow else None)
+                 '--config, --tools, --noctium-flow and --kilo-transcript are separate cases')
+KILO = args.kilo_transcript
+WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO
+# The noctium flow always names its theme (noctium by default); the kilo transcript kilo.
+THEME = args.theme or ('noctium' if args.noctium_flow else 'kilo' if KILO else None)
 WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
 # The one role table: the expected colors and attributes of the theme in use, as the
 # binary exports them. No colors are written here per theme.
-ROLES = json.loads(subprocess.check_output([str(binary), '--dump-theme', THEME or 'noctium'],
-                                           stdin=subprocess.DEVNULL))['roles']
+_THEME_JSON = json.loads(subprocess.check_output([str(binary), '--dump-theme', THEME or 'noctium'],
+                                                 stdin=subprocess.DEVNULL))
+ROLES = _THEME_JSON['roles']
+# The presentation flags of the same table: markdown_literal (noctium's literal Markdown with
+# "You:"/"Octium:" labels), collapsible_blocks, message_panels, scanner.
+FLAGS = _THEME_JSON.get('flags', {})
+PANELS = FLAGS.get('message_panels', False)
+
+
+def presented(marker):
+    # A marker of the literal transcript (noctium: "You:"/"Octium:" labels, tool lines, visible
+    # Markdown) as the styled transcript of a message_panels theme shows the same thing.
+    if not PANELS or not isinstance(marker, bytes):
+        return marker
+    bar = '\u2503  '.encode()
+    fixed = {b'You:': bar, b'Octium:': '\u25a3'.encode(), b'```sh': b'echo hello', b'Tool result': bar + b'hello from shell 1',
+             b'A **bold** and [link](https://x.test).': b'A bold and link (https://x.test).', b'shared\ntmp': bar + b'shared'}
+    if marker in fixed:
+        return fixed[marker]
+    if marker.startswith(b'Tool call shell'):
+        return bar + b'$ '
+    m = re.fullmatch(rb'Tool result \[[^\]]+\]: (.*)', marker, re.S)
+    if m:
+        return bar + m.group(1)
+    if marker.count(b'`') == 2:  # inline code: the backticks are markup
+        return marker.replace(b'`', b'')
+    return marker
+
+
+if KILO and not PANELS:
+    parser.error('--kilo-transcript needs a theme with message panels (--theme kilo)')
 # The noctium captures are references only for the noctium theme.
 COMPARE = args.captures.is_dir() and (THEME or 'noctium') == 'noctium'
 NO_COMPARE = (f'captures not found at {args.captures}; comparison skipped' if not args.captures.is_dir() else
@@ -127,8 +160,11 @@ FLOW_ROLE_CHECKS = [
     (14, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
     (16, _VIEW),
     (17, _VIEW + [(48, 'hello world!', 'composer_text', None)]),
-    (20, _VIEW + [(1, 'You:', 'user_label', None), (2, 'hello world!', 'text', None),
-                  (4, 'Octium:', 'assistant_label', None), (5, 'Hello world! How can I help?', 'assistant_text', None)]),
+    (20, _VIEW + ([(2, '\u2503', 'user_bar', 'transcript_bg'), (2, 'hello world!', 'text', 'panel_bg'),
+                   (5, 'Hello world! How can I help?', 'text', 'transcript_bg'), (7, '\u25a3', 'footer_mode', 'transcript_bg')]
+                  if PANELS else
+                  [(1, 'You:', 'user_label', None), (2, 'hello world!', 'text', None),
+                   (4, 'Octium:', 'assistant_label', None), (5, 'Hello world! How can I help?', 'assistant_text', None)])),
     (29, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
     (61, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
 ]
@@ -552,6 +588,299 @@ def wait_state(sock, dump, marker, selected=None):
     raise RuntimeError(f'timed out waiting for {marker!r} (selected {selected!r}); last pane: {visible!r}')
 
 
+
+# ---- --kilo-transcript: role checks, capture comparison, exit summary ----
+
+KILO_CAPTURE = lambda stamp: args.captures / f'kilo-20261219-{stamp}.ansi'
+
+
+def scanner_frame(tick, n=8):
+    # The scanner as Transcript.cpp ScannerFrame draws it: (glyph, style) per cell;
+    # style 0 idle, 1 head, 2..5 the tail.
+    period = 2 * (n - 1)
+    p = tick % period
+    head = p if p < n else period - p
+    direction = 1 if p < n else -1
+    cells = [('\u2b1d', 0)] * n
+    cells[head] = ('\u25a0', 1)
+    for k in range(1, 5):
+        at = head - direction * k
+        if 0 <= at < n:
+            cells[at] = ('\u25a0', 1 + k)
+    return cells
+
+
+SCANNER_ROLES = ['scanner_idle', 'scanner_head', 'scanner_tail1', 'scanner_tail2', 'scanner_tail3', 'scanner_tail4']
+
+
+def find_text(rows, text, nth=0, start=None):
+    # (y, x) of the nth row that contains text (rows: styled_cells); start: the row text begins so.
+    seen = 0
+    for y, row in enumerate(rows):
+        line = ''.join(c[0] for c in row)
+        x = line.find(text)
+        if x >= 0 and (start is None or line.startswith(start)):
+            if seen == nth:
+                return y, x
+            seen += 1
+    return None
+
+
+def cell_style(cell):
+    return cell[1:]
+
+
+def kilo_checks(result, steps, root, click_at):
+    failures, report = [], []
+    status_row = HEIGHT - 7
+    # 1. The scanner: three consecutive frames in the hint row (cells 3..10), colors from roles.
+    ticks = []
+    for step in (6, 7, 8):
+        rows = styled_cells((result / f'step{step}.ansi').read_text(encoding='utf-8'))
+        cells = rows[status_row][3:11]
+        line = ''.join(c[0] for c in rows[status_row])
+        if line[13:25] != 'F6 interrupt':
+            failures.append(f'step{step}: "F6 interrupt" is not at col 13 of the hint row: {line!r}')
+        match = None
+        for tick in range(14):
+            frame = scanner_frame(tick)
+            if all(c[0] == g for c, (g, _) in zip(cells, frame)) and all(
+                    c[1] == role_color(SCANNER_ROLES[st], 'fg') for c, (_, st) in zip(cells, frame)):
+                match = tick
+                break
+        if match is None:
+            failures.append(f'step{step}: scanner cells {"".join(c[0] for c in cells)!r} are no frame with role colors')
+        ticks.append(match)
+        report.append(f'scanner step{step}: {"".join(c[0] for c in cells)} frame {match} '
+                      f'(fg {", ".join(str(c[1]) for c in cells)})')
+    if None not in ticks and [(t - ticks[0]) % 14 for t in ticks] != [0, 1, 2]:
+        failures.append(f'scanner frames do not advance one step per key: {ticks}')
+    final = styled_cells((result / 'step12.ansi').read_text(encoding='utf-8'))
+    if any(c[0] in '\u25a0\u2b1d' for c in final[status_row]):
+        failures.append('the scanner is still drawn after the turn ended')
+    # 2. The styled transcript: every element in its role (ink, paper) as --dump-theme gives them.
+    rows = final
+    paper = 'transcript_bg'
+    checks = [('Hello, world!', 'md_heading', paper, 0, None), ('bold', 'md_bold', paper, 0, None),
+              ('italic', 'md_italic', paper, 0, None), ('inline code', 'md_code', paper, 0, None),
+              ('- ', 'md_list_marker', paper, 0, '     - First'), ('First item', 'text', paper, 0, None),
+              ('\u2502', 'md_quote_bar', paper, 0, '     \u2502 A'), ('A quoted line for emphasis.', 'md_quote_text', paper, 0, None),
+              ('ls -l', 'code_text', paper, 0, None), ('Avaa demo', 'md_link_text', paper, 0, '     See'),
+              ('(https://example.com/demo)', 'md_link_url', paper, 0, '     See'),
+              ('\u250c', 'md_table_border', paper, 0, None), ('Nimi', 'md_table_header', paper, 0, None),
+              ('Valmis', 'text', paper, 0, None),
+              ('---', 'diff_marker', 'diff_del_bg', 0, '     --- demo'), ('+++', 'diff_marker', 'diff_add_bg', 0, '     +++'),
+              ('-', 'diff_marker', 'diff_del_bg', 0, '     -status'), ('status: draft', 'diff_del_text', 'diff_del_bg', 0, None),
+              ('+', 'diff_marker', 'diff_add_bg', 0, '     +status'), ('status: ready', 'diff_add_text', 'diff_add_bg', 0, None),
+              ('- Thought: 6m 0s', 'thought_open', paper, 0, None),
+              ('Planning a short Markdown sample', 'thought_text', paper, 0, None),
+              ('\u2503', 'user_bar', 'transcript_bg', 0, None), ('please show some markdown styling', 'text', 'panel_bg', 0, None),
+              ('\u25a3', 'footer_mode', paper, 0, None)]
+    for text, ink, pap, nth, start in checks:
+        at = find_text(rows, text, nth, start)
+        if at is None:
+            failures.append(f'step12 has no {text!r}'); continue
+        y, x = at
+        want = role_cell(ink, pap)
+        bad = [c for c in rows[y][x:x + len(text)] if c[0] != ' ' and cell_style(c) != want]
+        report.append(f'role step12 row {y} col {x} {text!r}: {ink}/{pap} ' + ('match' if not bad else f'differs (want {want}, got {cell_style(bad[0])})'))
+        if bad: failures.append(report[-1])
+    # The markup characters never reach the screen.
+    text12 = (result / 'step12.txt').read_text()
+    for markup in ('**', '```', '# Hello', '|---', '](https'):
+        if markup in text12:
+            failures.append(f'markup {markup!r} visible in step12')
+    # 3. Tool block: 10 of 14 lines, then … and Click to expand; open: all 14 and Click to collapse.
+    closed = (result / 'step15.txt').read_text().splitlines()
+    opened = (result / 'step16.txt').read_text().splitlines()
+    # (the scrollbar column is cut off first)
+    numbers = lambda lines: [l[:WIDTH - 2].strip()[1:].strip() for l in lines if re.fullmatch(r'\s*\u2503\s+\d+\s*', l[:WIDTH - 2])]
+    if numbers(closed) != [str(i) for i in range(1, 11)] or numbers(opened) != [str(i) for i in range(1, 15)]:
+        failures.append(f'tool block lines: closed {numbers(closed)}, open {numbers(opened)}')
+    if numbers((result / 'step17.txt').read_text().splitlines()) != [str(i) for i in range(1, 11)]:
+        failures.append('e did not close the tool block')
+    report.append(f'tool block: click at cell {click_at}; closed 10 lines + \u2026 + Click to expand; open 14 lines + Click to collapse')
+    (result / 'kilo-checks.txt').write_text('\n'.join(report) + '\n')
+    compare = kilo_capture_compare(result)
+    (result / 'capture-compare.txt').write_text(compare)
+    if failures:
+        raise RuntimeError('kilo transcript: ' + '; '.join(failures[:12]) + f'; artifacts: {root}')
+
+
+def compare_rows(name, ours, theirs, oy, ty, count, reasons, columns=None):
+    # Rows oy.. of ours against ty.. of the capture, cell by cell (text, fg, bg, bold, italic,
+    # underline). reasons(text_equal, row_index) explains a difference.
+    lines, same = [], 0
+    span = columns or range(WIDTH - 2)
+    blank = (' ', 39, 49, False, False, False)
+    for k in range(count):
+        a = ours[oy + k] if 0 <= oy + k < len(ours) else []
+        b = theirs[ty + k] if 0 <= ty + k < len(theirs) else []
+        # tmux drops a row's trailing blank cells; a padded cell's paper is unknown, so where
+        # one screen's row ended, only the text is compared (the app's .attrs dump has the paper).
+        ends = min(len(a), len(b))
+        a = a + [blank] * (WIDTH - len(a)); b = b + [blank] * (WIDTH - len(b))
+        a = [a[x] for x in span]; b = [b[x] for x in span]
+        ta, tb = ''.join(c[0] for c in a), ''.join(c[0] for c in b)
+        # A blank cell's ink is invisible: compare only its paper.
+        style = lambda c: (c[2],) if c[0] == ' ' else c[1:]
+        # Styles are compared where both screens show the same character.
+        sdiff = [span[x] for x in range(len(a)) if a[x][0] == b[x][0] and style(a[x]) != style(b[x])
+                 and (span[x] < ends or a[x][0] != ' ')]
+        if ta == tb and not sdiff:
+            same += 1
+            lines.append(f'  row {oy + k} ~ kilo {ty + k}: match')
+            continue
+        kind = 'style-diff' if ta == tb else 'text-diff'
+        why = reasons(ta == tb, k)
+        lines.append(f'  row {oy + k} ~ kilo {ty + k}: {kind}: {why}')
+        lines.append('    ours: ' + ta.rstrip())
+        lines.append('    kilo: ' + tb.rstrip())
+        if sdiff:
+            x = sdiff[0]
+            ca, cb = a[span.index(x)], b[span.index(x)]
+            lines.append(f'    styles differ in {len(sdiff)} cells, first col {x}: ours {ca[1:]} kilo {cb[1:]}')
+    return [f'{name}: {same}/{count} rows match cell by cell'] + lines, same, count
+
+
+def kilo_capture_compare(result):
+    out = [f'# --kilo-transcript --theme {THEME}: our screens against the kilo captures ({WIDTH}x{HEIGHT})', '',
+           'Cell by cell: text, fg, bg, bold, italic, underline (blank cells: paper only), columns 0-101',
+           '(kilo leaves its two rightmost columns to the scrollbar). Each block is anchored at a text',
+           'row in both screens, as kilo anchors the conversation at the bottom and we at the top.', '']
+    if not args.captures.is_dir():
+        return '\n'.join(out + [f'captures not found at {args.captures}; comparison skipped']) + '\n'
+    total = [0, 0]
+    ours = lambda step: styled_cells((result / f'step{step}.ansi').read_text(encoding='utf-8'))
+    cap = lambda stamp: styled_cells(KILO_CAPTURE(stamp).read_text(encoding='utf-8', errors='replace'))
+    def block(name, step, stamp, our_anchor, cap_anchor, count, reasons, our_start=None, cap_start=None,
+              our_off=0, cap_off=0, columns=None):
+        if not KILO_CAPTURE(stamp).exists():
+            out.append(f'{name}: capture {stamp} missing'); return
+        a, b = ours(step), cap(stamp)
+        pa, pb = find_text(a, our_anchor, 0, our_start), find_text(b, cap_anchor, 0, cap_start)
+        if pa is None or pb is None:
+            out.append(f'{name}: anchor not found (ours {pa}, kilo {pb})'); return
+        lines, same, n = compare_rows(f'{name} (step{step} vs {stamp})', a, b, pa[0] + our_off, pb[0] + cap_off,
+                                      count, reasons, columns)
+        out.extend(lines); total[0] += same; total[1] += n
+    fake = lambda text: lambda eq, k: ('fake data: ' + text) if not eq else 'UNEXPLAINED style difference'
+    block('user panel', 12, '152353.762', 'please show some markdown styling', 'please show some markdown styling', 2,
+          lambda eq, k: 'UNEXPLAINED', our_off=-1, cap_off=-1)
+    block('message time', 12, '155405.648', '\u2503  ', '3:53 PM', 1,
+          lambda eq, k: 'fake clock: our message time is the fake clock\'s' if not eq else 'UNEXPLAINED',
+          our_start='  \u2503  ', cap_start='  \u2503  3:53', our_off=2)
+    block('heading', 12, '152353.762', 'Hello, world!', 'Hello, world!', 1, lambda eq, k: 'UNEXPLAINED')
+    block('inline styles', 12, '152353.762', 'some', 'some', 1, our_start='     Here', cap_start='     Here',
+          reasons=
+          lambda eq, k: "the capture's model wrote a typographic apostrophe (\u2019); the fake answer has an ASCII one (')"
+          if not eq else 'UNEXPLAINED')
+    block('list', 12, '152353.762', '- First item', '- First item', 2, lambda eq, k: 'UNEXPLAINED')
+    block('quote', 12, '152353.762', 'A quoted line', 'A quoted line', 1, lambda eq, k: 'UNEXPLAINED')
+    block('footer', 12, '152353.762', '\u25a3', '\u25a3', 1,
+          lambda eq, k: "fake session: SweAgent's approval mode (Yolo) and model id where kilo shows its agent mode (Code) and model name; the duration is the fake clock's",
+          cap_start='     \u25a3  Code \u00b7 GPT-6 Luna \u00b7 1.9s')
+    block('table', 12, '155405.648', '\u250c', '\u250c', 5, lambda eq, k: 'UNEXPLAINED')
+    block('diff', 12, '155243.000', '--- demo-before', '--- demo-before', 6, lambda eq, k: 'UNEXPLAINED',
+          our_start='     ---', cap_start='     ---')
+    block('thought (open)', 12, '153628.748', '- Thought:', '- Thought:', 3,
+          lambda eq, k: 'fake data: the duration and reasoning text differ' if not eq else 'UNEXPLAINED')
+    block('tool block (closed) top', 15, '152441.081', '$ seq 1 14', '$ ls', 4,
+          lambda eq, k: 'fake data: our command seq 1 14 prints 1..14 where kilo ran ls' if not eq else
+          'kilo paints the command in #ffffff, ours in the text role',
+          our_off=-1, cap_off=-1)
+    block('tool block (closed) cut', 15, '152441.081', '\u2026', '\u2026', 4, lambda eq, k: 'UNEXPLAINED',
+          our_start='  \u2503  \u2026', cap_start='  \u2503  \u2026')
+    block('tool block (open) end', 16, '152543.989', 'Click to collapse', 'Click to collapse', 3, lambda eq, k: 'UNEXPLAINED',
+          our_off=-1, cap_off=-1)
+    # The scanner: our frames against kilo's hint row frames (155450-155459), glyphs and colors.
+    stamps = sorted(p.name[len('kilo-20261219-'):-5] for p in args.captures.glob('kilo-20261219-15545*.ansi'))
+    frames = {}
+    for stamp in stamps:
+        row = cap(stamp)[HEIGHT - 2]
+        frames[stamp] = row[3:11]
+    for step in (6, 7, 8):
+        mine = ours(step)[HEIGHT - 7][3:11]
+        glyphs = ''.join(c[0] for c in mine)
+        same = [st for st, f in frames.items() if ''.join(c[0] for c in f) == glyphs]
+        if same:
+            f = frames[same[0]]
+            diffs = [x + 3 for x in range(8) if mine[x][1:3] != f[x][1:3]]
+            out.append(f'scanner step{step} {glyphs}: same glyphs as kilo {same[0]}; colors ' +
+                       ('match' if not diffs else f'differ at cols {diffs}: ours {[c[1] for c in mine]} kilo {[c[1] for c in f]}; '
+                        'the same cells in the other direction: kilo\'s frame moves left (head at col 3, tail to the right), '
+                        'ours moves right; kilo also blends its idle cells (#64605d) behind the tail, ours keeps scanner_idle'))
+        else:
+            out.append(f'scanner step{step} {glyphs}: no kilo frame with these glyphs among {len(frames)} captures '
+                       f'(kilo: {", ".join(sorted(set("".join(c[0] for c in f) for f in frames.values())))}); '
+                       'kilo also holds and fades out at the ends; ours bounces without the hold (Task 57/K9 builds the fuller spinner)')
+    out += ['', f'Total: {total[0]}/{total[1]} compared rows match cell by cell', '',
+            'Layout differences (not compared cell by cell):',
+            '- kilo anchors the conversation at the bottom of the screen; ours starts at the top, below the title row.',
+            "- kilo's composer is a panel with its own bar and the hint row under it; ours keeps the noctium input bar, Input pane",
+            '  and footer (the scanner and "F6 interrupt" sit in the input bar, at the same columns as kilo\'s hint row).',
+            '- the questions panel ("→ N answered") is not built (no question tool in SweAgent yet).',
+            "- Thought label: kilo shows \"Thought · 2.1s\" closed and \"- Thought: 779ms\" open; ours shows \"+ Thought: …\" closed",
+            '  (the + marks it as openable, as kilo does on hover) and "- Thought: …" open.',
+            "- exit summary: see exit-summary.txt (kilo prints its own logo and \"kilo -s <id>\"; ours a BZR logo and the full command)."]
+    return '\n'.join(out) + '\n'
+
+
+def kilo_exit_summary(sock, work, result, root, launch):
+    # The pane's shell shows what the app printed after it left the alternate screen.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        pane = tmux(sock, 'capture-pane', '-t', 'probe', '-p', '-J').decode()
+        if 'Session ' in pane and '--session' in pane:
+            break
+        time.sleep(.1)
+    ansi = tmux(sock, 'capture-pane', '-t', 'probe', '-p', '-J', '-e').decode()
+    lines = [l.rstrip() for l in pane.split('\n') if l.strip()]
+    if len(lines) != 3:
+        raise RuntimeError(f'exit summary is not three rows: {lines!r}; artifacts: {root}')
+    logo = [l[2:16] for l in lines]
+    m = re.fullmatch(r'Session ([A-Za-z0-9_-]+)', lines[1][19:])
+    command = lines[2][19:]
+    if lines[0][19:] != 'kilo' or not m or not command.endswith(' --session ' + m.group(1)):
+        raise RuntimeError(f'exit summary rows: {lines!r}; artifacts: {root}')
+    sid = m.group(1)
+    catalog = (work.parent / 'tools-work' / 'catalog.json').read_text()
+    if sid not in catalog:
+        raise RuntimeError(f'exit summary session id {sid} is not in the catalog; artifacts: {root}')
+    rows = styled_cells(ansi)
+    nonblank = [r for r in rows if ''.join(c[0] for c in r).strip()]
+    bad = [f'{c[0]!r}' for r in nonblank for c in r[2:16] if c[0] != ' ' and c[1:4] != role_cell('exit_logo', None)[:3]]
+    if bad or nonblank[0][19][1:4] != role_cell('exit_text', None)[:3] or nonblank[2][19][1:4] != role_cell('exit_muted', None)[:3]:
+        raise RuntimeError(f'exit summary colors are not the exit_* roles; artifacts: {root}')
+    # The id is random: the evidence names it <id>, so both runs are byte-identical.
+    (result / 'exit-summary.txt').write_text('\n'.join(lines).replace(sid, '<id>') + '\n' +
+        f'\nlogo cells: exit_logo {role_cell("exit_logo", None)}; name/id: exit_text; command: exit_muted\n'
+        '\nkilo (EXIT-SUMMARY.note): its block logo, then "New session - <time>" and "kilo -s <id>".\n'
+        'Ours: a BZR block logo, the thread name, "Session <id>" and the full reopen command\n'
+        '(environment, executable path, --theme, the replay switch and --session <id>).\n')
+    # Run the printed command (with the replay's dump settings): it opens the thread directly.
+    env = launch(1).split(' ' + shlex.quote(str(binary)))[0]
+    env = env.replace(shlex.quote(str(work / 'dump')), shlex.quote(str(work / 'dump' / 'reopen')))
+    (work / 'reopen.sh').write_text(env + ' ' + command + '\n')
+    (work / 'go2').write_text('')
+    state = wait_state(sock, work / 'dump' / 'reopen', b'Thread: kilo')
+    for name in (b'$ seq 1 14', b'Click to expand', b'The command printed the numbers'):
+        if name not in state[0]:
+            raise RuntimeError(f'--session did not open the thread with its history ({name!r}); artifacts: {root}')
+    for ext, data in zip(('txt', 'ansi', 'dump.txt', 'attrs'), state):
+        (result / f'reopen.{ext}').write_bytes(data)
+    tmux(sock, 'send-keys', '-t', 'probe', 'Escape')
+    wait_state(sock, work / 'dump' / 'reopen', b'Quit:ESC')
+    tmux(sock, 'send-keys', '-t', 'probe', 'Escape')
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (work / 'exit-code2').exists():
+        time.sleep(.1)
+    if not (work / 'exit-code2').exists() or (work / 'exit-code2').read_text().strip() != '0':
+        raise RuntimeError(f'the reopened app did not exit successfully; artifacts: {root}')
+    again = [l.rstrip() for l in tmux(sock, 'capture-pane', '-t', 'probe', '-p', '-J').decode().split('\n') if l.strip()]
+    if again != lines:
+        raise RuntimeError(f'the second exit summary differs: {again!r}; artifacts: {root}')
+
 for run in (1, 2):
     result = root / f'replay-{run}'
     result.mkdir()
@@ -565,7 +894,10 @@ for run in (1, 2):
         dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config or args.tools else [])
         if args.tools:  # the tools replay shows "Running commands:" before the first approval
             dismissed.remove('running-commands')
-        (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(dismissed).replace("'", '"'))
+        if KILO:
+            dismissed = THREAD_VIEW_HELP + ['first-thread', 'threads']
+        (home / '.sweagent' / 'sweagenttui.json').write_text(
+            '{"dismissed_help":%s%s}' % (str(dismissed).replace("'", '"'), ',"show_message_times":true' if KILO else ''))
     if args.start_flow or args.config or args.noctium_flow:
         (home / 'openrouter-models.txt').write_text('\n'.join(MODELS) + '\n')
     if args.config:
@@ -580,7 +912,9 @@ for run in (1, 2):
     # The tools replay's session workspace: the same folder in both runs (the approval
     # popup shows it); the app deletes it when it exits.
     tools_work = root / 'tools-work'
-    if args.tools or args.noctium_flow:
+    if KILO and tools_work.exists():  # the app keeps it (for --session); each run starts empty
+        shutil.rmtree(tools_work)
+    if args.tools or args.noctium_flow or KILO:
         tools_work.mkdir(exist_ok=True)
     if args.noctium_flow:  # what noctium's `ls` listed in its sandbox home (150046.825)
         for name in ('shared', 'tmp'):
@@ -598,10 +932,10 @@ for run in (1, 2):
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') +
                   # A named theme runs in truecolor, so RGB roles reach the capture as given.
                   (' UPP_TUI_COLORS=truecolor' if THEME else '') +
-                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow or KILO else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
                   (' --theme ' + THEME if THEME else '') +
-                  (' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
+                  (' --kilo-transcript-replay' if KILO else ' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -609,6 +943,14 @@ for run in (1, 2):
                 launch_dump(n).mkdir()
             command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) + '; a=$?; ' + launch(2) + '; b=$?; ' + launch(3) +
                        '; printf "%s %s %s\\n" "$a" "$b" "$?" >' + shlex.quote(str(work / 'exit-code')))
+        elif KILO:
+            # After the quit the pane stays: its shell shows the exit summary, then runs the
+            # printed reopen command (reopen.sh, written by this script) and shows it again.
+            (dump / 'reopen').mkdir()
+            command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) + '; printf "%s\\n" "$?" >' +
+                       shlex.quote(str(work / 'exit-code')) + '; while [ ! -e ' + shlex.quote(str(work / 'go2')) +
+                       ' ]; do sleep 0.1; done; clear; sh ' + shlex.quote(str(work / 'reopen.sh')) + '; printf "%s\\n" "$?" >' +
+                       shlex.quote(str(work / 'exit-code2')) + '; sleep 60')
         else:
             command = ('cd ' + shlex.quote(str(repo if args.thread_view or args.noctium_flow else work)) + ' && ' + launch(1) +
                        '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
@@ -815,6 +1157,39 @@ for run in (1, 2):
                 ('Escape', b'Rename:n', (), ()),
                 ('Escape', b'Quit:ESC', (('idle', 'tools'),), (b'Thread: tools',), 'tools'),
             ]
+        elif KILO:
+            prompt1, prompt2 = 'please show some markdown styling', 'Please run seq 1 14'
+            steps = [
+                (None, b'Quit:ESC', (b'Thread#',), ()),
+                ('n', NAME_BOX, (), ()),
+                ('TEXT:kilo', NAME_BOX, (b'kilo',), ()),
+                ('Enter', b'Archive:a', (('idle', 'kilo'),), (NAME_BOX,), 'kilo'),
+                ('Enter', b'FocusHistory:ESC', (b'Thread: kilo',), (b'Thread#',)),
+                ('TEXT:' + prompt1, prompt1.encode(), (), ()),
+                # 6: the first reasoning part streams; the Thinking block is closed; the scanner runs.
+                ('C-d', b'+ Thinking', (b'F6 interrupt', b'\xe2\x94\x83  ' + prompt1.encode()), (b'Planning a short',)),
+                # 7, 8: each key moves the fake clock, and with it the scanner, one step.
+                ('F8', b'+ Thinking', (b'F6 interrupt',), ()),
+                ('F8', b'+ Thinking', (b'F6 interrupt',), ()),
+                # 9, 10: History focus; e opens the Thinking block while it streams.
+                ('Escape', b'Rename:n', (b'+ Thinking',), ()),
+                ('e', b'- Thinking', (b'Planning a short Markdown sample for the user.',), (b'It should show',)),
+                # 11: more reasoning arrives while it is open; it stays open.
+                ('F12', b'It should show a heading', (b'- Thinking', b'Planning a short'), (b'+ Thinking',)),
+                # 12: the answer: the Thought keeps its open state; the footer has the turn's duration.
+                ('F6', b'\xc2\xb7 6m 0s', (b'- Thought: 6m 0s', b'It should show a heading', b'Hello, world!', b'+status: ready'),
+                 (b'F6 interrupt', b'Thinking', b'**', b'```')),
+                ('i', b'FocusHistory:ESC', (), ()),
+                ('TEXT:' + prompt2, prompt2.encode(), (), ()),
+                # 15: the shell call (approvals off) prints 14 lines: the block shows ten, then … and Click to expand.
+                ('C-d', b'\xc2\xb7 0ms', (b'$ seq 1 14', b'\xe2\x80\xa6', b'Click to expand', b'The command printed the numbers'),
+                 (b'Click to collapse', b'F6 interrupt')),
+                # 16: a mouse click on Click to expand opens the block.
+                ('CLICK:Click to expand', b'Click to collapse', (b'\xe2\x94\x83  14',), (b'Click to expand',)),
+                # 17: e (the History focus after the click) closes it again.
+                ('e', b'Click to expand', (b'\xe2\x80\xa6',), (b'Click to collapse',)),
+                ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Thread: kilo',), 'kilo'),
+            ]
         elif args.noctium_flow:
             # The user's order through the noctium captures, in one run of the app.
             stars = b'*' * len(FAKE_KEY)
@@ -869,6 +1244,7 @@ for run in (1, 2):
                                        b' fake tool observation\n', b' Assistant:\n', b' Fake run completed.\n'), ()),
             ]
         current = 1
+        click_at = None
         for step, (key, marker, required, absent, *selected) in enumerate(steps):
             if args.start_flow and key == 'F10':
                 current += 1 # F10 ends this launch; the next one starts
@@ -885,8 +1261,17 @@ for run in (1, 2):
                         raise RuntimeError(f'resize geometry mismatch: {size!r}; artifacts: {root}')
                 elif key.startswith('TEXT:'):
                     tmux(sock, 'send-keys', '-t', 'probe', '-l', key[5:])
+                elif key.startswith('CLICK:'):
+                    # An SGR mouse press and release on the text (1-based cells), as a terminal sends it.
+                    target = key[6:].encode()
+                    lines = state[0].split(b'\n')
+                    y = next(i for i, line in enumerate(lines) if target in line)
+                    x = len(lines[y][:lines[y].index(target)].decode())
+                    click_at = (x, y)
+                    tmux(sock, 'send-keys', '-t', 'probe', '-l', f'\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m')
                 else:
                     tmux(sock, 'send-keys', '-t', 'probe', key)
+            marker, required, absent = presented(marker), [presented(x) for x in required], [presented(x) for x in absent]
             state = wait_state(sock, launch_dump(current), marker, selected[0] if selected else None)
             for expected in required:
                 if isinstance(expected, tuple):
@@ -917,7 +1302,44 @@ for run in (1, 2):
                 m = re.search(r'VIEW bottom (\d+)/(\d+)', text)
                 if m is None or m.group(1) != m.group(2):
                     raise RuntimeError(f'not at bottom in step {n}; artifacts: {root}')
-        if args.negative:
+        if args.negative and PANELS:
+            # The user's fake label and fence stay literal text in the user panel; only the
+            # assistant's answer is styled (its fence hidden, its code in code_text).
+            final = (result / 'step5.txt').read_text().splitlines()
+            whole = (result / 'step5.ansi').read_bytes()
+            row = lambda text: next(i for i, line in enumerate(final) if text in line)
+            if (sum(l.count('Octium:') for l in final) != 1 or sum(l.count('```') for l in final) != 2 or
+                    not row('Octium:') < row('USER_SENTINEL') < row('echo hello')):
+                raise RuntimeError(f'user/assistant rows mismatch; artifacts: {root}')
+            _, failed = check_roles('negative', whole, [
+                (row('Octium:'), 'Octium:', 'text', 'panel_bg'), (row('```sh'), '```sh', 'text', 'panel_bg'),
+                (row('USER_SENTINEL'), 'USER_SENTINEL', 'text', 'panel_bg'),
+                (row('echo hello'), 'echo hello', 'code_text', 'transcript_bg')])
+            if failed:
+                raise RuntimeError(f'user text acquired assistant/code styling or lost its own: {failed}; artifacts: {root}')
+        if args.markdown and PANELS:
+            final = (result / 'step5.txt').read_text()
+            rows = final.splitlines()
+            if (final.count('A bold and link (https://x.test).') != 1 or final.count('echo hello') != 1 or
+                    '**' in final or '```' in final or '[link]' in final):
+                raise RuntimeError(f'styled Markdown duplicated, lost or shown literally; artifacts: {root}')
+            if not (len(rows) == 25 and rows[0].startswith('Thread: ') and rows[18].startswith('What can I help with?') and
+                    rows[24].startswith('Nav:')):
+                raise RuntimeError(f'unexpected 80x25 thread geometry; artifacts: {root}')
+            row = lambda text: next(i for i, r in enumerate(rows) if text in r)
+            whole = (result / 'step5.ansi').read_bytes()
+            _, failed = check_roles('markdown', whole, [
+                (row('Title'), 'Title', 'md_heading', 'transcript_bg'), (row('A bold'), 'bold', 'md_bold', 'transcript_bg'),
+                (row('A bold'), 'link', 'md_link_text', 'transcript_bg'), (row('echo hello'), 'echo hello', 'code_text', 'transcript_bg'),
+                (0, 'Thread: ', 'header_text', 'header_bg'), (18, 'What can I help with?', 'status_text', 'status_bg'),
+                (24, 'Nav:', 'nav_text', 'nav_bg')])
+            if failed:
+                raise RuntimeError(f'styled Markdown SGR mismatch: {failed}; artifacts: {root}')
+            for step, height in ((11, 15), (12, 15), (13, 15), (14, 15), (15, 30), (16, 30)):
+                text = (result / f'step{step}.txt').read_text()
+                if len(text.splitlines()) != height or '**' in text:
+                    raise RuntimeError(f'resize capture mismatch at step {step}; artifacts: {root}')
+        if args.negative and not PANELS:
             final = (result / 'step5.txt').read_text().splitlines()
             whole = (result / 'step5.ansi').read_bytes()
             user_row = next(i for i, line in enumerate(final) if 'USER_SENTINEL' in line)
@@ -934,7 +1356,7 @@ for run in (1, 2):
                 (code_row, 'echo hello', 'code_text', None)])
             if failed:
                 raise RuntimeError(f'user text acquired assistant/code styling or lost its own: {failed}; artifacts: {root}')
-        if args.markdown:
+        if args.markdown and not PANELS:
             final = (result / 'step5.txt').read_text()
             if final.count('Octium:') != 1 or final.count('echo hello') != 1:
                 raise RuntimeError(f'streamed Markdown duplicated or lost; artifacts: {root}')
@@ -1165,6 +1587,8 @@ for run in (1, 2):
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
             if failures:
                 raise RuntimeError('noctium flow: ' + '; '.join(failures[:12]) + f'; artifacts: {root}')
+        if KILO:
+            kilo_checks(result, steps, root, click_at)
         if args.tools:
             # The settings now hold yolo (approvals off), and the thread's commands ran in its workspace.
             if not re.search(r'mode:\s*"?yolo', (home / '.sweagent' / 'settings.yaml').read_text()):
@@ -1242,6 +1666,8 @@ for run in (1, 2):
             else:
                 raise RuntimeError(f'missing post-close callback guard confirmation; artifacts: {root}')
             (result / 'teardown.txt').write_text('queued callback did not run after close\n')
+        if KILO:
+            kilo_exit_summary(sock, work, result, root, launch)
         (result / 'exit.txt').write_text('0\n')
     finally:
         subprocess.run(['tmux', '-L', sock, 'kill-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
