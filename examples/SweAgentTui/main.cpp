@@ -1978,6 +1978,8 @@ class SessionWindow : public TopWindow {
 		blocks_.Toggle(key);
 		RefreshConversation();
 		UpdateNavigation(transcript_.HasFocus());
+		// The input bar's time now, not at the next 1 s tick (the fake clock moved with the key).
+		UpdateSelectedStatus();
 	}
 	void RefreshConversation(bool initial = false) {
 		Conversation snapshot;
