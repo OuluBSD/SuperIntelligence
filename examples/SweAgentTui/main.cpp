@@ -306,7 +306,9 @@ public:
 				ToolCall& tc = call.tool_calls.Add();
 				tc.id = Format("tools-call-%d", ++tool_call_count);
 				tc.name = "shell";
-				tc.arguments = Format("{\"command\":\"printf 'hello from shell %d\\\\n'\"}", (int)tool_call_count);
+				// The noctium flow replay (thread view and tools) asks for noctium's `ls`.
+				tc.arguments = thread_view ? String("{\"command\":\"ls\"}")
+				               : Format("{\"command\":\"printf 'hello from shell %d\\\\n'\"}", (int)tool_call_count);
 				return call;
 			}
 		}
@@ -1666,7 +1668,8 @@ public:
 			p->thread_view = thread_view_test_;
 			p->tools = tools_test_;
 			if(markdown_test_) { p->markdown_chunks = true; p->hold_second.store(true); }
-			p->hold.store(!tools_test_); SessionReplayProvider* raw = p.get();
+			// Held until F6 (the thread view's "Thinking" state); the tools replay never holds.
+			p->hold.store(!tools_test_ || thread_view_test_); SessionReplayProvider* raw = p.get();
 			providers_.push_back(std::move(p)); fake_by_name_.GetAdd(info.id) = raw; return raw;
 		};
 		// The live UI runs the configured provider with SweAgent's tools under the approval
@@ -1999,13 +2002,16 @@ GUI_APP_MAIN
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.
-	bool thread_view_replay = FindArgument(arguments, "--thread-view-replay") >= 0;
+	// --noctium-flow-replay: the whole noctium flow in one run: the start flow, then the
+	// thread view's fake provider (held until F6) with a real `ls` under the approval gate.
+	bool noctium_flow_replay = FindArgument(arguments, "--noctium-flow-replay") >= 0;
+	bool thread_view_replay = FindArgument(arguments, "--thread-view-replay") >= 0 || noctium_flow_replay;
 	// --tools-replay: the thread view with a fake provider whose shell calls run for real
 	// (APPROVED_TOOLS): the approval popup, approve, deny, and Security approvals off.
-	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0;
+	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0 || noctium_flow_replay;
 	// --start-flow-replay: the normal start flow (in whatever HOME the caller
 	// gives), then the fake-provider session list instead of live sessions.
-	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0;
+	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0 || noctium_flow_replay;
 	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
 	                       start_flow_replay || thread_view_replay || tools_replay;
 	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
