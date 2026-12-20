@@ -44,6 +44,7 @@ class BlockStates {
 	VectorMap<String, bool> open_;
 public:
 	bool IsOpen(const String& key) const { int i = open_.Find(key); return i >= 0 && open_[i]; }
+	bool Has(const String& key) const { return open_.Find(key) >= 0; }
 	void Set(const String& key, bool open) { open_.GetAdd(key) = open; }
 	void Toggle(const String& key) { Set(key, !IsOpen(key)); }
 	int  GetCount() const { return open_.GetCount(); }

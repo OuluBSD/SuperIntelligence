@@ -228,6 +228,8 @@ Preferences shows `Show message times` (`show_message_times` in `sweagenttui.jso
 
 On quit, after the terminal has left the alternate screen, the app prints an exit summary for the last thread it opened, with both themes: a BZR block-letter logo (roles `exit_logo`, `exit_text`, `exit_muted`; plain text without a color terminal or with `NO_COLOR`), the thread name, `Session <id>` and the exact command that reopens it. `--session <id>` opens that thread directly after the start flow (an unknown id leaves the list with a message).
 
+The styled transcript's view state is kept with the session, so a thread reopened in a later run shows it as it was: Thought and turn durations, compaction durations, `interrupted`, the footer's mode word, open/closed blocks and (fake clock) message times. `AgentSessionInfo::view` (a string map in the catalog; missing in older catalogs = empty) holds them, written with `AgentSessionRuntime::SetViewState` (it changes neither the conversation nor the session's times). Only themes with `message_panels` show or store them, so noctium screens are unchanged. `--test-sessions` checks that the entries survive a new runtime on the same catalog and that a catalog without `view` loads; the `--kilo-transcript` replay checks the reopened turn's `· 0ms` footer.
+
 ```sh
 TERM=xterm-256color UPP_TUI_DUMP=0 script -q -e -c '/tmp/kilo/SweAgentTui-tui-owned --test-blocks' /tmp/kilo/SweAgentTui-blocks.log
 python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --kilo-transcript --theme kilo

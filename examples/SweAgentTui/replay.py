@@ -915,6 +915,9 @@ def kilo_exit_summary(sock, work, result, root, launch):
     for name in (b'$ seq 1 14', b'Click to expand', b'The command printed the numbers'):
         if name not in state[0]:
             raise RuntimeError(f'--session did not open the thread with its history ({name!r}); artifacts: {root}')
+    # The turn's duration is kept with the session (AgentSessionInfo::view), not only in the first run.
+    if b'fake/model \xc2\xb7 0ms' not in state[0]:
+        raise RuntimeError(f'--session lost the turn duration (\xb7 0ms); artifacts: {root}')
     for ext, data in zip(('txt', 'ansi', 'dump.txt', 'attrs'), state):
         (result / f'reopen.{ext}').write_bytes(data)
     tmux(sock, 'send-keys', '-t', 'probe', 'Escape')

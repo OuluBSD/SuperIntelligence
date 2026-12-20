@@ -862,6 +862,33 @@ bool AgentSessionRuntime::IsAgentMode(const String& mode)
 	return false;
 }
 
+bool AgentSessionRuntime::SetViewState(const String& id, const String& key, const String& value, String& error)
+{
+	if(key.IsEmpty()) {
+		error = "empty view state key";
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session) {
+		error = "unknown agent session";
+		return false;
+	}
+	VectorMap<String, String>& view = session->info.view;
+	int i = view.Find(key);
+	if(value.IsEmpty() ? i < 0 : i >= 0 && view[i] == value)
+		return true;
+	VectorMap<String, String> old = clone(view);
+	if(value.IsEmpty()) view.Remove(i);
+	else view.GetAdd(key) = value;
+	if(!SaveCatalogLocked()) {
+		view = pick(old);
+		error = "failed to persist view state";
+		return false;
+	}
+	return true;
+}
+
 bool AgentSessionRuntime::SetAgentMode(const String& id, const String& mode, String& error)
 {
 	String selected = ToLower(TrimBoth(mode));

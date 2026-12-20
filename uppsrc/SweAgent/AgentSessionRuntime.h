@@ -107,6 +107,11 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
 	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
 	String agent_mode = "code";
+	// View state of a UI, kept with the session so a reopened thread looks as it did: the
+	// SweAgentTui styled transcript stores Thought and turn durations, block open states and
+	// message times here (keys and values are the UI's). Never sent to the model; missing in
+	// older catalogs = empty.
+	VectorMap<String, String> view;
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -117,7 +122,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
-	  agent_mode(o.agent_mode) {}
+	  agent_mode(o.agent_mode), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -142,6 +147,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
 		agent_mode = o.agent_mode;
+		view = clone(o.view);
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -168,7 +174,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
-		    ("agent_mode", agent_mode);
+		    ("agent_mode", agent_mode)
+		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
 	}
 };
 
@@ -281,6 +288,10 @@ public:
 	// session runs; it applies to the next turn.
 	bool SetAgentMode(const String& id, const String& mode, String& error);
 	static bool IsAgentMode(const String& mode);
+	// Stores one entry of the session's view state (AgentSessionInfo::view) in the catalog. An
+	// empty value removes the key. Allowed while the session runs; it changes neither the
+	// conversation nor the session's times and does not notify WhenChanged.
+	bool SetViewState(const String& id, const String& key, const String& value, String& error);
 	// Compaction (Agent::Compact): an idle session summarizes its conversation in one request
 	// without tools; the summary becomes the start of the model's context. It runs on the session's
 	// worker like a turn (status running, text deltas streamed, then ready or error). `instructions`

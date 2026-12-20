@@ -456,6 +456,67 @@ static const char *KILO_MARKDOWN =
 
 static bool RunComposerWorkflowTests();
 
+// B2: a session's view state (AgentSessionInfo::view) is stored in the catalog, survives a
+// new runtime on the same catalog, and a catalog written without it still loads.
+static bool RunViewStateTests()
+{
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	String catalog = AppendFileName(workspace, "catalog.json");
+	SessionReplayProvider fake("View answer");
+	auto factory = [&](const AgentSessionInfo&) -> LlmProvider* { return &fake; };
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.model_name = "fake/model";
+	config.provider_endpoint = "http://127.0.0.1/fake";
+	String id, error;
+	bool ok = true;
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		ok &= Check(runtime.Create("viewstate", config, id, error), "view state: a session");
+		AgentSessionInfo before;
+		runtime.GetInfo(id, before);
+		ok &= Check(runtime.SetViewState(id, "think:0", "360000", error) && runtime.SetViewState(id, "turn:1", "360000", error) &&
+		            runtime.SetViewState(id, "open:think:0", "1", error) && runtime.SetViewState(id, "seen:1", "1797685740", error) &&
+		            runtime.SetViewState(id, "gone", "x", error) && runtime.SetViewState(id, "gone", String(), error),
+		            "view state: entries are stored, an empty value removes one");
+		ok &= Check(!runtime.SetViewState("no-such-session", "think:0", "1", error) && !runtime.SetViewState(id, String(), "1", error),
+		            "view state: an unknown session or an empty key is rejected");
+		AgentSessionInfo after;
+		runtime.GetInfo(id, after);
+		ok &= Check(after.updated == before.updated && after.modified == before.modified,
+		            "view state: the session's times do not change");
+	}
+	{
+		AgentSessionRuntime again(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		ok &= Check(again.GetInfo(id, info) && info.view.GetCount() == 4 && info.view.Get("think:0", String()) == "360000" &&
+		            info.view.Get("turn:1", String()) == "360000" && info.view.Get("open:think:0", String()) == "1" &&
+		            info.view.Get("seen:1", String()) == "1797685740" && info.view.Find("gone") < 0,
+		            "view state: a new runtime on the catalog reads it back");
+	}
+	// A catalog written before the view state (no "view" key) loads with an empty one.
+	String json = LoadFile(catalog);
+	int at = json.Find("\"view\":{");
+	if(at >= 0) {
+		int end = json.Find("}", at);
+		if(end > at) json = json.Left(at) + "\"older\":{}" + json.Mid(end + 1);
+	}
+	SaveFile(catalog, json);
+	ok &= Check(json.Find("\"view\":") < 0, "view state: the test catalog has no view key");
+	{
+		AgentSessionRuntime older(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		if(!Check(older.GetInfo(id, info) && info.view.IsEmpty() && info.name == "viewstate",
+		          "view state: a catalog without it loads with an empty view state")) {
+			ok = false;
+			Cerr() << "catalog: " << json << "\n";
+		}
+	}
+	DeleteFolderDeep(workspace);
+	return ok;
+}
+
 static bool RunFakeSessionTests()
 {
 	String workspace = NewTestWorkspace();
@@ -1770,6 +1831,52 @@ class SessionWindow : public TopWindow {
 	int64 ClockMs() const { return fake_ ? s_fake_now.load() * 1000 : msecs(); }
 	int   ScannerTick() const { return fake_ ? int(s_fake_now.load() / 60) : scanner_ticks_; }
 	static String TurnKey(const String& sid, int user_id) { return sid + ":" + AsString(user_id); }
+	// The styled transcript's view state is kept with the session (AgentSessionInfo::view), so a
+	// thread reopened in a later run (--session) shows the same Thought and turn durations, block
+	// states, footer modes and (fake clock) message times. Keys: "think:N" and "turn:<user id>" /
+	// "turn:c<id>" (ms), "open:<block>" (1/0), "interrupted:<user id>", "mode:<group>" and
+	// "seen:<user id>" (fake clock seconds). Only themes with message_panels show or store them.
+	static String ViewSuffix(const String& sid, const String& key) {
+		return sid.GetCount() && key.StartsWith(sid) && key.GetCount() > sid.GetCount() + 1 ? key.Mid(sid.GetCount() + 1)
+		                                                                                     : String();
+	}
+	void SaveView(const String& sid, const String& key, const String& value) {
+		if(!runtime_ || !ActiveTheme().message_panels || sid.IsEmpty() || key.IsEmpty()) return;
+		String error;
+		runtime_->SetViewState(sid, key, value, error);
+	}
+	void EndThought(const String& sid, int64 ms) {
+		String key = reasoning_key_.Get(sid, String());
+		thought_ms_.GetAdd(key) = ms;
+		String suffix = ViewSuffix(sid, key);
+		if(suffix.GetCount()) SaveView(sid, suffix, AsString(ms));
+	}
+	void LoadView(const AgentSessionInfo& info) {
+		const String& sid = info.id;
+		for(int i = 0; i < info.view.GetCount(); i++) {
+			const String& k = info.view.GetKey(i);
+			const String& v = info.view[i];
+			auto after = [&](const char *prefix) { return k.StartsWith(prefix) ? k.Mid((int)strlen(prefix)) : String(); };
+			String rest;
+			if((rest = after("think:")).GetCount()) {
+				if(thought_ms_.Find(sid + "/" + k) < 0) thought_ms_.Add(sid + "/" + k, ScanInt64(v));
+			}
+			else if((rest = after("turn:")).GetCount()) {
+				if(turn_ms_.Find(sid + ":" + rest) < 0) turn_ms_.Add(sid + ":" + rest, ScanInt64(v));
+			}
+			else if((rest = after("open:")).GetCount()) {
+				if(!blocks_.Has(sid + "/" + rest)) blocks_.Set(sid + "/" + rest, v == "1");
+			}
+			else if((rest = after("interrupted:")).GetCount())
+				interrupted_.FindAdd(sid + ":" + rest);
+			else if((rest = after("mode:")).GetCount()) {
+				if(turn_mode_.Find(sid + ":" + rest) < 0) turn_mode_.Add(sid + ":" + rest, v);
+			}
+			else if((rest = after("seen:")).GetCount()) {
+				if(user_seen_.Find(sid + ":" + rest) < 0) user_seen_.Add(sid + ":" + rest, LocalTimeOf(ScanInt64(v)));
+			}
+		}
+	}
 	static String SessionMode(const AgentSessionInfo& info) {
 		String m = info.approval_mode.IsEmpty() ? String("confirm") : info.approval_mode;
 		return ToUpper(m.Left(1)) + m.Mid(1);
@@ -1778,7 +1885,13 @@ class SessionWindow : public TopWindow {
 	// panel the agent mode the group ran in (remembered from its first showing).
 	String FooterMode(const AgentSessionInfo& info, const String& key) {
 		if(!ActiveTheme().composer_panel) return SessionMode(info);
-		return ModeWord(key.IsEmpty() ? info.agent_mode : turn_mode_.GetAdd(key, info.agent_mode));
+		if(key.IsEmpty()) return ModeWord(info.agent_mode);
+		int i = turn_mode_.Find(key);
+		if(i < 0) {
+			turn_mode_.Add(key, info.agent_mode); i = turn_mode_.GetCount() - 1;
+			SaveView(info.id, "mode:" + ViewSuffix(info.id, key), info.agent_mode);
+		}
+		return ModeWord(turn_mode_[i]);
 	}
 	bool JobRunning(const String& sid, const char *kind) const {
 		int i = job_kind_.Find(sid);
@@ -1795,7 +1908,10 @@ class SessionWindow : public TopWindow {
 		if(!fake_) return FormatMessageTime(m.created);
 		String key = TurnKey(sid, m.id);
 		int i = user_seen_.Find(key);
-		if(i < 0) { user_seen_.Add(key, LocalTimeOf(s_fake_now.load())); i = user_seen_.GetCount() - 1; }
+		if(i < 0) {
+			user_seen_.Add(key, LocalTimeOf(s_fake_now.load())); i = user_seen_.GetCount() - 1;
+			SaveView(sid, "seen:" + AsString(m.id), AsString(s_fake_now.load()));
+		}
 		return FormatMessageTime(user_seen_[i]);
 	}
 	String TurnDuration(const String& sid, const Conversation& c, const Vector<int>& path, int end,
@@ -1838,7 +1954,7 @@ class SessionWindow : public TopWindow {
 			mark = stream.GetCount();
 			int s = reasoning_start_.Find(sid);
 			if(s >= 0) {
-				thought_ms_.GetAdd(reasoning_key_.Get(sid, String())) = ClockMs() - reasoning_start_[s];
+				EndThought(sid, ClockMs() - reasoning_start_[s]);
 				reasoning_start_.Remove(s);
 			}
 		}
@@ -1976,6 +2092,8 @@ class SessionWindow : public TopWindow {
 	}
 	void ToggleBlock(const String& key) {
 		blocks_.Toggle(key);
+		String suffix = ViewSuffix(selected_id_, key);
+		if(suffix.GetCount()) SaveView(selected_id_, "open:" + suffix, blocks_.IsOpen(key) ? "1" : "0");
 		RefreshConversation();
 		UpdateNavigation(transcript_.HasFocus());
 		// The input bar's time now, not at the next 1 s tick (the fake clock moved with the key).
@@ -2289,6 +2407,7 @@ class SessionWindow : public TopWindow {
 		}
 		runtime_->MarkAccessed(info.id, error);
 		runtime_->GetInfo(info.id, info);
+		LoadView(info);
 		selected_id_ = info.id; details_ = true;
 		last_opened_ = info.id;
 		tokens_.Clear();
@@ -2462,8 +2581,11 @@ class SessionWindow : public TopWindow {
 		if(job >= 0) {
 			// A compaction's duration goes with its summary; a shell command has none.
 			int clock = turn_clock_.Find(sid);
-			if(job_kind_[job] == "compact" && clock >= 0 && c.context_start >= 0)
-				turn_ms_.GetAdd(sid + ":c" + AsString(c.context_start)) = ClockMs() - turn_clock_[clock];
+			if(job_kind_[job] == "compact" && clock >= 0 && c.context_start >= 0) {
+				int64 ms = ClockMs() - turn_clock_[clock];
+				turn_ms_.GetAdd(sid + ":c" + AsString(c.context_start)) = ms;
+				SaveView(sid, "turn:c" + AsString(c.context_start), AsString(ms));
+			}
 			return;
 		}
 		int user = -1;
@@ -2472,8 +2594,15 @@ class SessionWindow : public TopWindow {
 		if(user < 0) return;
 		String key = TurnKey(sid, user);
 		int i = turn_clock_.Find(sid);
-		if(i >= 0) turn_ms_.GetAdd(key) = ClockMs() - turn_clock_[i];
-		if(interrupted) interrupted_.FindAdd(key);
+		if(i >= 0) {
+			int64 ms = ClockMs() - turn_clock_[i];
+			turn_ms_.GetAdd(key) = ms;
+			SaveView(sid, "turn:" + AsString(user), AsString(ms));
+		}
+		if(interrupted) {
+			interrupted_.FindAdd(key);
+			SaveView(sid, "interrupted:" + AsString(user), "1");
+		}
 	}
 	void OnStream(const AgentSessionStreamEvent& event) {
 		// Runtime events arrive on worker threads. Capture owned values before posting.
@@ -2511,7 +2640,7 @@ class SessionWindow : public TopWindow {
 					int r = stream_reasoning_.Find(session_id);
 					if(r >= 0) stream_reasoning_.Remove(r);
 					if((r = reasoning_start_.Find(session_id)) >= 0) {
-						thought_ms_.GetAdd(reasoning_key_.Get(session_id, String())) = ClockMs() - reasoning_start_[r];
+						EndThought(session_id, ClockMs() - reasoning_start_[r]);
 						reasoning_start_.Remove(r);
 					}
 					int next = stream_next_sequence_.Find(session_id);
@@ -3130,6 +3259,7 @@ GUI_APP_MAIN
 	if(FindArgument(arguments, "--test-sessions") >= 0) {
 		bool ok = RunThreadListTests();
 		ok &= RunFakeSessionTests();
+		ok &= RunViewStateTests();
 		if(ok) Cout() << "SESSION_TEST_PASS\n";
 		SetExitCode(ok ? 0 : 1);
 		return;
