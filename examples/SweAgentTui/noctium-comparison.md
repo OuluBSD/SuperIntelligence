@@ -46,3 +46,21 @@ In `/tmp/sweagent-pointer-qhyor305`, the 80×25 drag sent down at `(79,16)`, mot
 ## Task43
 
 Rename (`n`) and workspace (`w`) in History focus, the title bar with the linked workspace, the busy input bar, the token counter and the first-time popups now exist; see the Thread view section of README.md. The footer hints are clipped at the right edge as in noctium, which at 80 columns cuts `Back:ESC` after `Back:`.
+
+## Task46: current parity at 104×54
+
+The `--noctium-flow` replay (README, Noctium flow) walks the user's whole path through the 2026-12-19 captures in `~/noctium-captures` in one run and compares the 48 states that have a capture over all 54 rows, text and SGR colors. On 2026-12-20, 2451 of 2592 rows matched. Every remaining difference carries a reason in the replay's `capture-compare.txt`:
+
+| Screens | Rows | Differences |
+| --- | --- | --- |
+| Key prompt, help | 54/54 | none |
+| Lists, popups and thread view screens up to the answer (11) | 53/54 | the footer's program name, `SweAgent` instead of `octium-v0.devbuild` |
+| Welcome | 46/54 | the SweAgent name widens the box by two cells |
+| Vendor | 52/54 | SweAgent's default vendor OpenRouter has the `*` (noctium: OpenAI) |
+| Typed key | 53/54 | the key is masked (noctium echoes it) |
+| Thinking | 49/54 | the only Thinking capture is of the second turn |
+| Running commands | 46/54 | the tool call shows in the history, no sandbox texts, fake clock |
+| Tool answer, History focus, workspace intro and chooser | 38–42/54 | another dialogue (noctium's sandbox runner was missing, then a third exchange), the tool call and result in the history, no clone/sandbox texts, the replay's repository path |
+| List after the thread, configuration, model chooser, search (26) | 51–53/54 | footer name, fake clock times, SweAgent's defaults before the walk changes them (`[default]` effort, approvals `[on]`) |
+
+Fixed for this replay: `Thread started.` shows before the message is sent (145706.421); the input bar counts no request in progress while a tool call waits (`req:1`, 145803.858); the token counter adds a turn's usage when the turn ends (145803.858); the thread State after a completed turn is `idle` (150412.713), not `done`. Not compared, because noctium has no such screen: SweAgent's model step in the start flow and the approval popup (noctium runs commands in its sandbox unasked). With `--theme kilo` the same walk runs to completion; its colors are checked against the kilo roles of `--dump-theme kilo`, and no screen uses a color outside the role table.
