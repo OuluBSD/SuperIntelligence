@@ -236,3 +236,58 @@ python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --kilo-tr
 `--test-blocks` checks the block states, the 10-line cut and its toggle rows, open and short blocks, the non-collapsible form, a Thought block closed, open while streaming, appended while open and still open after the turn, narrow wrapping, the user panel, the footer, durations, the scanner frames and the exit summary (logo, rows, roles, quoting). `--test-markdown` also checks the `kilo-*.txt` goldens of the styled renderer (`{style:text}` spans); the literal goldens are unchanged. `--test-tools` streams reasoning and text from the local fake endpoint and checks their order and the stored reasoning.
 
 The `--kilo-transcript` replay (104×54, kilo theme, `--kilo-transcript-replay`) creates `kilo`, sends `please show some markdown styling` (reasoning streams; the closed `Thinking` block and the scanner, which moves one frame per key with F8), presses Esc and `e` (the block opens while streaming), F12 (more reasoning arrives in the open block), F6 (the Markdown answer: heading, inline styles, list, quote, code, link, table and diff; the Thought keeps its open state), then `Please run seq 1 14` (a shell call with approvals off: 10 lines, `…`, `Click to expand`), clicks `Click to expand` (SGR mouse), closes it with `e` and quits. It then reads the exit summary from the pane, checks its rows and roles, runs the printed command (the thread opens directly), quits again and checks that the same summary is printed. It checks the element roles against `--dump-theme kilo` and writes `capture-compare.txt`, which compares the corresponding blocks with the kilo captures cell by cell. Every block is anchored at a text row, because kilo anchors the conversation at the bottom. Differing rows are listed with their reasons. The other replays read the flags, so they pass with `--theme kilo` too: they check the styled equivalents of the literal markers.
+
+## Kilo composer, pickers, shell mode and /compact (Task48)
+
+Task48 was narrowed to the shared picker panel, the slash popup, composer modes, `!` shell mode, `/compact`, the toast and copy on select. The rest of the kilo TUI work is in phase 6, tasks 49-61: the command palette, session list actions, prompt history, the model and variant switch, the status dialog, notifications, the retry dialog, the sidebar, the fuller spinner, the theme switch, the keymap, the changed-files dialog and the skills and MCP dialogs.
+
+The role table carries five more presentation values: `picker_panels`, `composer_panel`, `toasts` and `copy_on_select` (under `"flags"` in `--dump-theme`) and `backdrop_alpha` (top level, kilo 150). Noctium keeps them off, so its popups, composer and screens are byte-identical to the build before Task48. Kilo turns them on. New roles: `picker_*`, `composer_bg`, `composer_screen`, `composer_variant`, `mode_code`, `mode_ask`, `mode_debug`, `mode_orchestrator`, `mode_plan`, `mode_shell`, `divider`, `toast_*` and `selection_*`. No code tests the theme name.
+
+**Picker** (`Picker.{h,cpp}`) is one panel for every list chooser. A `PickerSpec` gives the title, the search row, items with sections, a detail column, a shortcut, `current` (●) and `ok` (✓) marks, the hint row, the size (60 or 88 cells) and an optional focus. `PickerRows` applies the fuzzy subsequence filter (a match on the name ranks above one on the detail or keywords; sections are ordered by their best item). The panel's height follows the rows, up to half the screen. The selection is the amber bar. In TUI, `RunPicker` opens a full-screen window that repaints the screen it covered, dimmed to black at `backdrop_alpha`. In the GUI, the backdrop is a dimmed paper. `PopupAsPicker` and `RunPopupOrPicker` turn the vendor and model popups into pickers when `picker_panels` is set ("Connect a provider", with ✓ for a vendor that has a key and ● for the current one; "Select model", which starts on the current model). Other popups stay as they are. The `dropdown` form is the slash popup. Later phase 6 dialogs need only a `PickerSpec`.
+
+**Composer** (`composer_panel`). The input is a panel with the mode's bar (`┃` at cell 2), the panel paper, a mode line `<Mode>  · <model> <provider>` and the `╹▀▀` edge. The input bar stays on the row above, so the panel is rows 48-52 at 104×54 (one row lower than kilo's). Tab cycles Code → Ask → Debug → Orchestrator → Plan, coloured gray, yellow (255,221,0), dark yellow (204,167,0), light blue (55,148,255) and gray. The mode is kept per thread (`AgentSessionInfo::agent_mode`, `AgentSessionRuntime::SetAgentMode`) and applies from the next request:
+
+- Ask sends no tools.
+- Plan sends only the read-only tools (`file_read`, `list_dir`).
+- Code, Debug and Orchestrator send every tool; Debug and Orchestrator are labels only.
+
+The footer of a turn names the mode it ran in.
+
+**Slash popup.** `/` at the start of the composer opens the commands above it: `/compact`, `/copy`, `/config`, `/exit`, `/help`, `/rename <name>` and `/workspace`, with name and description columns, filtered by name as you type. Enter or Tab runs a command, or pre-fills one that takes an argument. Esc closes the popup. `/name args` with Enter or Ctrl-D runs the same commands. `/help` is a picker of the commands and keys.
+
+**Shell mode.** `!` on an empty composer enters shell mode: an amber bar, `Shell` and `esc exit shell mode` (Esc, or Backspace on an empty input, leaves it). Enter runs the line through `AgentSessionRuntime::RunShell` in the thread's workspace. The runtime uses the agent's `shell` tool, so the Task45 approval setting and popup apply. The command and its output are stored as local messages (`ConversationMessage::local`). They show as the tool block (`$ cmd`, 10 lines, `Click to expand`) with a footer without a duration. Local messages are never sent to the model, and the counter does not change.
+
+**/compact** runs `AgentSessionRuntime::Compact`. The agent sends the conversation with `Agent::CompactionPrompt()`, without tools. The answer becomes the summary message (finish `compaction`), and `Conversation::context_start` moves to it, so later requests start from the summary. The thread shows a `── Compaction ──` divider, the summary and a footer `▣  Compaction · <model> · <duration>`. The token counter then counts from the summary (`[tokens:{in:2.00K out:0}]` in the replay). A failed compaction shows a toast.
+
+**Toast and copy on select.** With `toasts`, a toast is a panel in the top right corner with blue side bars. It closes after 5 s, and replays end it at the next key. With `copy_on_select`, a mouse drag over the transcript shows the selection inverted, and on release the text is copied and "Copied to clipboard" is shown. Ctrl-A still selects everything. The copy uses OSC 52 when `TuiCapabilities::osc52_write` is set (`UPP_TUI_OSC52=1`), otherwise the platform clipboard. In the GUI, it uses the platform clipboard. `/copy` copies the last answer.
+
+```sh
+TERM=xterm-256color UPP_TUI_DUMP=0 script -q -e -c '/tmp/kilo/SweAgentTui-tui-owned --test-picker' /tmp/kilo/picker.log
+TERM=xterm-256color UPP_TUI_DUMP=0 script -q -e -c '/tmp/kilo/SweAgentTui-tui-owned --test-composer-modes' /tmp/kilo/modes.log
+python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --kilo-composer --theme kilo
+```
+
+`--test-picker` checks the fuzzy match, the regrouping of sections, the geometry of the provider, model and session pickers and of the dropdown, "No matches", the text rows, the selection bar, the ✓ and ● gutter, the dimming, the cursor (wrap, paging), typing into the search and the vendor and model conversions under both themes. `--test-composer-modes` checks:
+
+- the flags, the mode cycle and its roles;
+- the slash filter and popup geometry, the copied text and the help picker;
+- on the runtime: a turn's counter; a shell command in Plan mode that stays local, is not sent and leaves the counter as it was; a gated shell command that waits for approval and is denied; `/compact` moving the context start and resetting the counter.
+
+`SweAgentDemo test 50` checks the runtime API with a recording provider:
+
+- `Compact` sends the conversation with the compaction prompt and no tools, and the next request starts from the summary;
+- Ask sends no tools and Plan sends only the read-only ones;
+- `RunShell` runs locally and is never in a request.
+
+The `--kilo-composer` replay (104×54, kilo theme, `--kilo-composer-replay`, `UPP_TUI_OSC52=1` outside tmux's passthrough, tmux `set-clipboard on`) takes these steps:
+
+1. Creates `kilo` and sends `hello` (21.40K in).
+2. Types `/` (all commands) and `com`.
+3. Presses Enter (`/compact`: the divider and the running footer while the fake provider holds), then F6 (the summary, `Compaction · 1m 0s`, 2.00K).
+4. Presses Tab four times (Ask, Debug, Orchestrator, Plan).
+5. Types `!` and `seq 1 12`, presses Enter (the approval popup) and Yes (the block, the counter unchanged).
+6. Presses Tab (Code).
+7. Drags the mouse over the answer (inverted, the toast, `tmux show-buffer` is the text), then presses F8 (the toast closes).
+8. Opens the model picker from LLM config (searches `luna`), then the provider picker, and quits.
+
+It checks the roles of the popup, divider, mode bars and words, panel paper and edge, shell hint, selection, toast and pickers, and the dimmed backdrop. It writes `capture-compare.txt` against kilo captures 153839.186, 153914.387, 153933.786, 154533.375, 154603.313, 155503.338, 151718.272 and 151642.004. On 2026-12-20, 32 of 58 compared rows matched cell by cell: the divider, the toast, the selection colors, the picker titles and search rows, the shell block frame and the composer edges and margins. Every other row differs in fake data (the model name, the commands, `seq` instead of `ls`) or in the documented layout (the input bar above the panel, and the shell hint in the input bar).
