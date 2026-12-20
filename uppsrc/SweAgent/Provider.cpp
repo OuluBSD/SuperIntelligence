@@ -164,19 +164,30 @@ bool OpenAiCompatibleProvider::ChatCompletionStream(const Vector<ChatMessage>& m
 	return ChatCompletionInternal(messages, tools, model, response_msg, on_text_delta, true);
 }
 
+bool OpenAiCompatibleProvider::ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages,
+	                                                               const Vector<Tool*>& tools,
+	                                                               const String& model,
+	                                                               ChatMessage& response_msg,
+	                                                               Function<void(const String&)> on_text_delta,
+	                                                               Function<void(const String&)> on_reasoning_delta)
+{
+	return ChatCompletionInternal(messages, tools, model, response_msg, on_text_delta, true, on_reasoning_delta);
+}
+
 bool OpenAiCompatibleProvider::ChatCompletionInternal(const Vector<ChatMessage>& messages,
 	                                                   const Vector<Tool*>& tools,
 	                                                   const String& model,
 	                                                   ChatMessage& response_msg,
 	                                                   Function<void(const String&)> on_text_delta,
-	                                                   bool stream)
+	                                                   bool stream,
+	                                                   Function<void(const String&)> on_reasoning_delta)
 {
 	if(api_key.IsEmpty() && !LoadApiKey())
 		return false;
 	ChatOptions options = GetOptions(model, tools);
 	options.stream = stream;
 	last_result = Upp::ChatCompletion(GetAiProvider(), SecretLookup(), messages, options,
-	                                 on_text_delta, cancel_token);
+	                                 on_text_delta, cancel_token, on_reasoning_delta);
 	for(const ChatAttempt& a : last_result.attempts)
 		if(a.error.GetCount())
 			LOG("OpenAiCompatibleProvider: " << a.model << ": " << a.error);

@@ -219,9 +219,11 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 
 enum class AgentToolDecision { DENY, APPROVE_ONCE, APPROVE_FOR_SESSION };
 
-enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS };
+// TEXT_AND_REASONING_DELTAS also streams the visible reasoning (REASONING_DELTA events, in the same
+// per-turn sequence as the text deltas).
+enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS, TEXT_AND_REASONING_DELTAS };
 
-enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, ERROR, CANCELLED };
+enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, ERROR, CANCELLED, REASONING_DELTA };
 
 struct AgentSessionStreamEvent : Moveable<AgentSessionStreamEvent> {
 	String session_id;

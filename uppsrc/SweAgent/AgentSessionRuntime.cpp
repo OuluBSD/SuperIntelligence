@@ -188,8 +188,8 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		agent.WhenApproveTool = [this, raw](const ToolCall& call, const ValueMap& args) {
 			return WaitToolApproval(raw, call, args);
 		};
-	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_DELTAS)
-		agent.WhenTextDelta = [this, raw](const String& delta) {
+	auto delta_event = [this, raw](AgentSessionStreamKind kind) {
+		return [this, raw, kind](const String& delta) {
 			if(delta.IsEmpty())
 				return;
 			AgentSessionStreamEvent event;
@@ -200,12 +200,17 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 				event.session_id = raw->info.id;
 				event.turn_id = raw->stream_turn_id;
 				event.sequence = raw->stream_sequence++;
-				event.kind = AgentSessionStreamKind::TEXT_DELTA;
+				event.kind = kind;
 				event.text = delta;
 			}
 			if(WhenStream)
 				WhenStream(event);
 		};
+	};
+	if(stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING)
+		agent.WhenTextDelta = delta_event(AgentSessionStreamKind::TEXT_DELTA);
+	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS)
+		agent.WhenReasoningDelta = delta_event(AgentSessionStreamKind::REASONING_DELTA);
 	agent.WhenConversationChanged = [this, raw](const Conversation& conversation) {
 		{
 			std::lock_guard<std::mutex> snapshot_lock(raw->snapshot_mutex);
@@ -944,7 +949,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
-		bool stream_turn = stream_policy_ == AgentSessionTextStreamPolicy::TEXT_DELTAS;
+		bool stream_turn = stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING;
 		if(stream_turn) {
 			std::lock_guard<std::mutex> lock(session->stream_mutex);
 			session->stream_turn_id = session->info.id + ":" + AsString(++session->stream_turn_count);

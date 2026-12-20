@@ -31,6 +31,22 @@ public:
 		return true;
 	}
 
+	// Opt-in streaming of the visible reasoning as well. Providers that do not stream it give the whole
+	// reasoning once, after the text deltas of the request.
+	virtual bool ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages,
+	                                               const Vector<Tool*>& tools,
+	                                               const String& model,
+	                                               ChatMessage& response_msg,
+	                                               Function<void(const String&)> on_text_delta,
+	                                               Function<void(const String&)> on_reasoning_delta)
+	{
+		if(!ChatCompletionStream(messages, tools, model, response_msg, on_text_delta))
+			return false;
+		if(on_reasoning_delta && !response_msg.reasoning.IsEmpty())
+			on_reasoning_delta(response_msg.reasoning);
+		return true;
+	}
+
 	virtual bool LoadApiKey() = 0;
 	virtual Vector<String> GetAllowedModels() = 0;
 	virtual void SetCancelToken(std::atomic<bool>*) {}
@@ -72,6 +88,12 @@ public:
 	                                  const String& model,
 	                                  ChatMessage& response_msg,
 	                                  Function<void(const String&)> on_text_delta) override;
+	virtual bool ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages,
+	                                               const Vector<Tool*>& tools,
+	                                               const String& model,
+	                                               ChatMessage& response_msg,
+	                                               Function<void(const String&)> on_text_delta,
+	                                               Function<void(const String&)> on_reasoning_delta) override;
 
 	virtual bool LoadApiKey() override;
 	virtual Vector<String> GetAllowedModels() override;
@@ -92,7 +114,8 @@ public:
 private:
 	bool ChatCompletionInternal(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
 	                            const String& model, ChatMessage& response_msg,
-	                            Function<void(const String&)> on_text_delta, bool stream);
+	                            Function<void(const String&)> on_text_delta, bool stream,
+	                            Function<void(const String&)> on_reasoning_delta = {});
 };
 
 #endif

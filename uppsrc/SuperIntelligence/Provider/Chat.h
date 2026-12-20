@@ -104,10 +104,11 @@ bool   ChatWrongModel(int http_status, const String& error);
 String ChatInvalidModel(int http_status, const String& error);
 
 // on_text gets each piece of streamed text (or the whole text without streaming). Text that has already been
-// passed to on_text is never thrown away for a fallback: an error after it ends the call.
+// passed to on_text is never thrown away for a fallback: an error after it ends the call. on_reasoning gets each
+// piece of streamed reasoning (with ChatOptions::include_reasoning), or the whole reasoning without streaming.
 ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, const Vector<ChatMessage>& messages,
                           const ChatOptions& opt, Function<void (const String&)> on_text = {},
-                          std::atomic<bool> *cancel = nullptr);
+                          std::atomic<bool> *cancel = nullptr, Function<void (const String&)> on_reasoning = {});
 
 // The provider's model list (GET <base>/v1/models, public on OpenRouter). free_only keeps OpenRouter ":free"
 // models that output text; "~" aliases (moving targets) are left out. Empty + error on failure.
