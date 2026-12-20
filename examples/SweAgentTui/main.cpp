@@ -13,6 +13,8 @@
 #include "ThreadView.h"
 #include "ConfigMenu.h"
 #include "ToolApproval.h"
+#include "Transcript.h"
+#include "ExitSummary.h"
 
 using namespace Upp;
 
@@ -293,8 +295,31 @@ public:
 	// answer reports its output or the denial.
 	bool tools = false;
 	std::atomic<int> tool_call_count{0};
+	// Kilo transcript replay: a Markdown answer whose reasoning streams in two parts (held
+	// until F12, then the answer until F6), and for a prompt with "run" a shell call with
+	// 14 output lines.
+	bool kilo = false;
+	std::atomic<bool> hold_reasoning{false};
 	explicit SessionReplayProvider(const String& text) : reply(text) {}
 	ChatMessage Respond(const Vector<ChatMessage>& messages) {
+		if(kilo && messages.GetCount()) {
+			const ChatMessage& last = messages.Top();
+			if(last.role == MessageRole::TOOL)
+				return MakeAssistantText("The command printed the numbers **1** to **14**, one per line.");
+			if(last.role == MessageRole::USER && last.content.Find("run") >= 0) {
+				ChatMessage call;
+				call.role = MessageRole::ASSISTANT;
+				ToolCall& tc = call.tool_calls.Add();
+				tc.id = Format("kilo-call-%d", ++tool_call_count);
+				tc.name = "shell";
+				tc.arguments = "{\"command\":\"seq 1 14\"}";
+				return call;
+			}
+			ChatMessage answer = MakeAssistantText(reply);
+			answer.reasoning = "Planning a short Markdown sample for the user.\n"
+			                   "It should show a heading, a list, code, a quote, a link, a table and a diff.";
+			return answer;
+		}
 		if(tools && messages.GetCount()) {
 			const ChatMessage& last = messages.Top();
 			if(last.role == MessageRole::TOOL)
@@ -362,10 +387,43 @@ public:
 		on_delta(reply.Mid(split));
 		return true;
 	}
+	bool ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                                       const String& model, ChatMessage& response,
+	                                       Function<void(const String&)> on_delta,
+	                                       Function<void(const String&)> on_reasoning) override {
+		if(!kilo)
+			return LlmProvider::ChatCompletionStreamWithReasoning(messages, tools, model, response, on_delta, on_reasoning);
+		observed_tools.store(tools.GetCount());
+		auto stopped = [&] { return cancel && cancel->load(); };
+		response = Respond(messages);
+		if(!response.reasoning.IsEmpty()) {
+			int split = response.reasoning.Find('\n') + 1;
+			on_reasoning(response.reasoning.Left(split));
+			while(hold_reasoning.load() && !stopped()) Sleep(5);
+			on_reasoning(response.reasoning.Mid(split));
+			while(hold.load() && !stopped()) Sleep(5);
+		}
+		if(stopped()) return false;
+		int half = response.content.GetCount() / 2;
+		if(half > 0) on_delta(response.content.Left(half));
+		if(response.content.GetCount() > half) on_delta(response.content.Mid(half));
+		return true;
+	}
 	bool LoadApiKey() override { return true; }
 	Vector<String> GetAllowedModels() override { return Vector<String>(); }
 	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
 };
+
+// The kilo transcript replay's Markdown answer: every styled element of the captures.
+static const char *KILO_MARKDOWN =
+	"# Hello, world!\n\n"
+	"Here's some **bold**, *italic*, and `inline code`.\n\n"
+	"- First item\n- Second item\n\n"
+	"> A quoted line for emphasis.\n\n"
+	"```sh\nls -l\n```\n\n"
+	"See [Avaa demo](https://example.com/demo) for more.\n\n"
+	"| Nimi | Tila | Linkki |\n|---|---|---|\n| Demo | Valmis | [Avaa demo](https://example.com/demo) |\n\n"
+	"```diff\n--- demo-before\n+++ demo-after\n@@\n title: Demo\n-status: draft\n+status: ready\n```\n";
 
 static bool RunComposerWorkflowTests();
 
@@ -513,28 +571,65 @@ static bool RunFakeSessionTests()
 
 // DocEdit's one-pixel left border covers a whole terminal cell in TUI.
 // Restore each visible visual line's first character after the base paint.
-// Transcript paragraph styles produced by TranscriptPresentation.
-enum TranscriptStyle { TS_TEXT, TS_USER_LABEL, TS_ASSISTANT_LABEL, TS_ASSISTANT_TEXT, TS_CODE };
-
-static const ThemeRole& TranscriptRole(int style)
-{
-	const Theme& t = ActiveTheme();
-	switch(style) {
-	case TS_USER_LABEL:      return t.user_label;
-	case TS_ASSISTANT_LABEL: return t.assistant_label;
-	case TS_ASSISTANT_TEXT:  return t.assistant_text;
-	case TS_CODE:            return t.code_text;
-	default:                 return t.text;
-	}
-}
+// Transcript paragraph styles (TranscriptStyle, TranscriptRole) are in Transcript.h.
 
 class TuiDocEdit : public DocEdit {
  bool transcript_style_ = false;
  bool default_paper_ = false;
  const ThemeRole *ink_role_ = nullptr;
+ const ThemeRole *paper_role_ = nullptr;
  Vector<int> paragraph_styles_;
+ Vector<StyledLine> styled_; // the styled transcript: one entry per paragraph (themes with message_panels)
+ void PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int y, int p, int sell, int selh);
 public:
 	Event<> WhenViewportChanged;
+	// A click on a block's toggle row (tool "…" / "Click to expand", "+ Thought").
+	Event<const String&> WhenToggle;
+	void SetStyledLines(Vector<StyledLine>&& lines) { styled_ = pick(lines); Refresh(); }
+	void ClearStyledLines() { if(styled_.GetCount()) { styled_.Clear(); Refresh(); } }
+	// The transcript paper role (Null keeps the terminal default paper).
+	void PaperRole(const ThemeRole& role) { paper_role_ = &role; }
+	// The toggle key of the block at or above the cursor row, for the toggle key.
+	String ToggleNearCursor() const {
+		int pos = (int)min<int64>(GetCursor(), GetLength());
+		int line = GetLinePos(pos);
+		for(int i = min(line, styled_.GetCount() - 1); i >= 0; i--)
+			if(styled_[i].toggle.GetCount()) return styled_[i].toggle;
+		return String();
+	}
+	void LeftDown(Point p, dword flags) override {
+		if(styled_.GetCount()) {
+			int line = LineAt(p);
+			if(line >= 0 && line < styled_.GetCount() && styled_[line].toggle.GetCount()) {
+				SetFocus();
+				WhenToggle(styled_[line].toggle);
+				return;
+			}
+		}
+		DocEdit::LeftDown(p, flags);
+	}
+	// The paragraph painted at p, by the same arithmetic as Paint: paragraph i starts at
+	// y = 1 - sb + (heights above). The scroll position need not be a whole number of
+	// cells, so DocEdit's GetMousePos (the pixel under p) can name the paragraph above
+	// the one a TUI cell shows; in the TUI a paragraph owns the cell rows its text lands on.
+	int LineAt(Point p) {
+		int h = max(1, CellSize().cy);
+		auto floor_div = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+		int y = 1 - int(sb);
+		for(int i = 0; i < para.GetCount() && y <= p.y + h; i++) {
+			Fmt fmt = Format(GetWLine(i));
+			int height = fmt.line.GetCount() * fmt.fi.GetHeight();
+#ifdef flagTUI
+			int top = floor_div(y, h) * h;
+#else
+			int top = y - 1;
+#endif
+			if(p.y >= top && p.y < top + max(height, 1))
+				return i;
+			y += height + after;
+		}
+		return -1;
+	}
 	TuiDocEdit() { sb.WhenScroll = [this] { Scroll(); WhenViewportChanged(); }; }
 	void TranscriptStyle() { transcript_style_ = true; }
 	void SetParagraphStyles(const Vector<int>& styles) { paragraph_styles_ = clone(styles); Refresh(); }
@@ -558,8 +653,10 @@ public:
 	}
 	void Paint(Draw& w) override
 	{
-		if(default_paper_)
-			PaintDefaultPaper(w, GetSize());
+		if(default_paper_) {
+			if(paper_role_) PaintRoleBackground(w, GetSize(), *paper_role_);
+			else PaintDefaultPaper(w, GetSize());
+		}
 		DocEdit::Paint(w);
 		int y = 1 - int(sb);
 		int pos = 0;
@@ -571,6 +668,12 @@ public:
 			const ThemeRole& role = TranscriptRole(style);
 			Fmt fmt = Format(raw);
 			int p = pos;
+			if(i < styled_.GetCount()) {
+				PaintStyledLine(w, styled_[i], fmt, y, p, sell, selh);
+				y += fmt.line.GetCount() * fmt.fi.GetHeight() + after;
+				pos += GetLineLength(i) + 1;
+				continue;
+			}
 			for(int line = 0; line < fmt.line.GetCount(); line++) {
 				int first = fmt.line[line];
 				int count = fmt.LineEnd(line) - first;
@@ -602,6 +705,50 @@ public:
 			ApplyRoleInk(w, GetSize(), *ink_role_);
 	}
 };
+
+// One styled row: the panel fill, the base ink, then each span with its role and
+// paper. A row that touches the selection keeps DocEdit's selection painting.
+void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int y, int p, int sell, int selh)
+{
+	Size cell = CellSize();
+	int h = fmt.fi.GetHeight();
+	for(int vl = 0; vl < fmt.line.GetCount(); vl++, y += h) {
+		int first = fmt.line[vl];
+		int count = fmt.LineEnd(vl) - first;
+		int start = p + first;
+		if(y + h <= 0 || y - 1 >= GetSize().cy)
+			continue;
+		if(start < selh && start + count > sell)
+			continue;
+		Rect row(0, y - 1, GetSize().cx, y - 1 + h);
+		if(line.fill >= 0) {
+			const ThemeRole& fill = TranscriptRole(line.fill);
+			if(!IsNull(fill.color))
+				w.DrawRect(line.fill_from * cell.cx, y - 1, max(0, line.fill_to - line.fill_from) * cell.cx, h, fill.color);
+		}
+		Vector<int> xs; // x of each character of this visual line, and its end
+		xs.Add(1);
+		for(int k = 0; k < count; k++) xs.Add(xs.Top() + fmt.width[first + k]);
+		const ThemeRole& base = TranscriptRole(line.style);
+		if(count > 0) {
+			w.DrawText(1, y, ~fmt.text + first, base.Apply(font), base.Ink(SColorText()), count, fmt.width + first);
+			ApplyRoleInk(w, Rect(0, y - 1, xs.Top(), y - 1 + h), base);
+		}
+		for(const StyledSpan& s : line.spans) {
+			int a = max(s.from, first), b = min(s.from + s.count, first + count);
+			if(a >= b) continue;
+			int xa = xs[a - first], xb = xs[b - first];
+			if(s.paper >= 0) {
+				const ThemeRole& paper = TranscriptRole(s.paper);
+				if(!IsNull(paper.color)) w.DrawRect(xa - 1, y - 1, xb - xa, h, paper.color);
+			}
+			const ThemeRole& role = TranscriptRole(s.style);
+			w.DrawText(xa, y, ~fmt.text + a, role.Apply(font), role.Ink(base.Ink(SColorText())), b - a, fmt.width + a);
+			ApplyRoleInk(w, Rect(xa - 1, y - 1, xb - 1, y - 1 + h), role);
+		}
+		(void)row;
+	}
+}
 
 class NoctiumScrollOverlay : public Ctrl {
 	TuiDocEdit *edit_ = nullptr;
@@ -967,7 +1114,10 @@ class NoctiumBar : public Label {
 	bool endcap_ = false;
 	Vector<String> segments_; // alternating label and key; empty = plain text
 	String right_;
+	int scanner_ = -1; // the working scanner's animation step; -1 = none
 public:
+	// The scanner over cells 3..10 of a plain bar (themes with the scanner flag).
+	void Scanner(int tick) { if(tick != scanner_) { scanner_ = tick; Refresh(); } }
 	// Footer hints: segments alternate label and key (keys use the key role), and
 	// `right` is right-aligned, as in noctium's thread list footer.
 	void Segments(const Vector<String>& segments, const String& right) {
@@ -1021,6 +1171,15 @@ public:
 			if(focus >= 0) {
 				int x = ToUnicode(line.Left(focus + 11), CHARSET_UTF8).GetCount() * CellSize().cx;
 				w.DrawText(x, 0, "i", key_->Apply(Monospace()), key_->Ink(text_ink));
+			}
+		}
+		if(scanner_ >= 0) {
+			int style[SCANNER_CELLS];
+			wchar glyph[SCANNER_CELLS];
+			ScannerFrame(scanner_, style, glyph);
+			for(int i = 0; i < SCANNER_CELLS; i++) {
+				const ThemeRole& role = ScannerRole(style[i]);
+				w.DrawText((3 + i) * CellSize().cx, 0, WString(glyph[i], 1), role.Apply(Monospace()), role.Ink(text_ink));
 			}
 		}
 		if(endcap_ && GetSize().cx >= 2 * CellSize().cx)
@@ -1132,6 +1291,24 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, int64> turn_start_, answer_start_;
 	TuiConfig prefs_; // Preferences from sweagenttui.json (reloaded after the configuration menu)
 	std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+	// --kilo-transcript-replay: the fake provider of the kilo transcript look.
+	bool kilo_test_ = false;
+	// Styled transcript (themes with message_panels): block states, streamed reasoning
+	// and the times the UI saw (durations of turns and Thought blocks, message times).
+	BlockStates blocks_;
+	VectorMap<String, String> stream_reasoning_;  // by session: the turn's reasoning deltas
+	VectorMap<String, int> reasoning_mark_;       // by session: where the in-flight request's reasoning starts
+	VectorMap<String, int> turn_assistants_;      // by session: assistant messages of the running turn (-1 = unknown)
+	VectorMap<String, int64> reasoning_start_;    // by session: when the live reasoning began (ClockMs)
+	VectorMap<String, String> reasoning_key_;     // by session: the block key of the live reasoning
+	VectorMap<String, int64> thought_ms_;         // by block key
+	VectorMap<String, int64> turn_clock_;         // by session: when the running turn began (ClockMs)
+	VectorMap<String, int64> turn_ms_;            // by "<session>:<user message id>"
+	Index<String> interrupted_;                   // "<session>:<user message id>" of turns stopped with F6
+	VectorMap<String, Time> user_seen_;           // fake clock: when a user message was first shown
+	TimeCallback anim_;                           // the working scanner (live; the fake clock drives replays)
+	int scanner_ticks_ = 0;
+	String last_opened_;                          // the last thread opened (for the exit summary)
 
 	String StatusFor(const AgentSessionInfo& info) const {
 		int i = completed_.Find(info.id);
@@ -1296,6 +1473,171 @@ class SessionWindow : public TopWindow {
         return result;
     }
 
+	int64 ClockMs() const { return fake_ ? s_fake_now.load() * 1000 : msecs(); }
+	int   ScannerTick() const { return fake_ ? int(s_fake_now.load() / 60) : scanner_ticks_; }
+	static String TurnKey(const String& sid, int user_id) { return sid + ":" + AsString(user_id); }
+	static String SessionMode(const AgentSessionInfo& info) {
+		String m = info.approval_mode.IsEmpty() ? String("confirm") : info.approval_mode;
+		return ToUpper(m.Left(1)) + m.Mid(1);
+	}
+	static Time LocalTimeOf(int64 t) {
+		time_t tt = (time_t)t;
+		struct tm a;
+		if(!localtime_r(&tt, &a)) return Null;
+		return Time(a.tm_year + 1900, a.tm_mon + 1, a.tm_mday, a.tm_hour, a.tm_min, a.tm_sec);
+	}
+	// The time under a user message: its creation time; with the fake clock, when it was first shown.
+	String UserTime(const String& sid, const ConversationMessage& m) {
+		if(!fake_) return FormatMessageTime(m.created);
+		String key = TurnKey(sid, m.id);
+		int i = user_seen_.Find(key);
+		if(i < 0) { user_seen_.Add(key, LocalTimeOf(s_fake_now.load())); i = user_seen_.GetCount() - 1; }
+		return FormatMessageTime(user_seen_[i]);
+	}
+	String TurnDuration(const String& sid, const Conversation& c, const Vector<int>& path, int end,
+	                    const ConversationMessage *user) const {
+		if(!user) return String();
+		int i = turn_ms_.Find(TurnKey(sid, user->id));
+		if(i >= 0) return FormatDuration(turn_ms_[i]);
+		// Turns of earlier runs: from the message times (not with the fake clock).
+		if(fake_ || end <= 0 || IsNull(user->created)) return String();
+		Time last = c.Get(path[end - 1]).created;
+		return IsNull(last) ? String() : FormatDuration(max<int64>(0, last - user->created) * 1000);
+	}
+	static bool FindToolResult(const Conversation& c, const Vector<int>& path, int from, int end,
+	                           const String& id, String& result) {
+		for(int k = from; k < end; k++) {
+			const ConversationMessage& m = c.Get(path[k]);
+			if(m.role == "tool" && m.tool_call_id == id) { result = m.content; return true; }
+		}
+		return false;
+	}
+	static bool HasToolCall(const Conversation& c, const Vector<int>& path, int from, int end, const String& id) {
+		for(int k = from; k < end; k++)
+			for(const ToolCall& call : c.Get(path[k]).tool_calls)
+				if(call.id == id) return true;
+		return false;
+	}
+	// The reasoning of the request in flight (streamed, not yet in the snapshot), and the
+	// Thought durations: from its first delta until its assistant message arrives.
+	String LiveReasoning(const String& sid, const Conversation& c, const Vector<int>& path, int turn_from, int thoughts) {
+		int assistants = 0;
+		const ConversationMessage *newest = nullptr;
+		for(int k = turn_from; k < path.GetCount(); k++)
+			if(c.Get(path[k]).role == "assistant") { assistants++; newest = &c.Get(path[k]); }
+		String stream = stream_reasoning_.Get(sid, String());
+		int& known = turn_assistants_.GetAdd(sid, -1);
+		int& mark = reasoning_mark_.GetAdd(sid, 0);
+		if(known < 0) known = assistants;
+		else if(assistants != known) {
+			known = assistants;
+			mark = stream.GetCount();
+			int s = reasoning_start_.Find(sid);
+			if(s >= 0) {
+				thought_ms_.GetAdd(reasoning_key_.Get(sid, String())) = ClockMs() - reasoning_start_[s];
+				reasoning_start_.Remove(s);
+			}
+		}
+		String live = stream.Mid(min(mark, stream.GetCount()));
+		// A fast request whose message arrived before the UI saw its deltas.
+		if(newest && !TrimBoth(newest->reasoning).IsEmpty() && TrimBoth(live) == TrimBoth(newest->reasoning)) {
+			mark = stream.GetCount();
+			live.Clear();
+		}
+		if(!TrimBoth(live).IsEmpty() && reasoning_start_.Find(sid) < 0) {
+			reasoning_start_.Add(sid, ClockMs());
+			reasoning_key_.GetAdd(sid) = sid + "/think:" + AsString(thoughts);
+		}
+		return TrimBoth(live).IsEmpty() ? String() : live;
+	}
+	String ThoughtDuration(const String& key) const {
+		int i = thought_ms_.Find(key);
+		return i >= 0 ? FormatDuration(thought_ms_[i]) : String();
+	}
+	// The styled transcript: user panels, Thought and tool blocks, answers and footers.
+	TranscriptBuilder BuildStyledTranscript(const Conversation& c, const AgentSessionInfo& info, bool running,
+	                                        int override_id, const String& override_text, const String& remainder,
+	                                        int width) {
+		const Theme& theme = ActiveTheme();
+		TranscriptBuilder b;
+		b.width = width;
+		b.collapsible = theme.collapsible_blocks;
+		b.literal = theme.markdown_literal;
+		String sid = info.id, model = info.model_name;
+		Vector<int> path;
+		for(int id : c.GetPath())
+			if(c.Get(id).role != "system") path.Add(id);
+		int thoughts = 0;
+		for(int i = 0; i < path.GetCount();) {
+			int start = i;
+			const ConversationMessage *user = nullptr;
+			if(c.Get(path[i]).role == "user") user = &c.Get(path[i++]);
+			int end = i;
+			while(end < path.GetCount() && c.Get(path[end]).role != "user") end++;
+			bool last_turn = end >= path.GetCount();
+			if(user) {
+				b.UserPanel(user->content, theme.message_panels && prefs_.show_message_times ? UserTime(sid, *user) : String());
+				b.Blank();
+			}
+			bool final_answer = false;
+			for(int k = i; k < end; k++) {
+				const ConversationMessage& m = c.Get(path[k]);
+				if(m.role == "assistant") {
+					if(m.model.GetCount()) model = m.model;
+					if(!TrimBoth(m.reasoning).IsEmpty()) {
+						String key = sid + "/think:" + AsString(thoughts++);
+						b.Thought(key, m.reasoning, ThoughtDuration(key), blocks_.IsOpen(key), false);
+						b.Blank();
+					}
+					String content = m.id == override_id ? override_text : m.content;
+					if(!TrimBoth(content).IsEmpty()) { b.Answer(content); b.Blank(); }
+					for(const ToolCall& call : m.tool_calls) {
+						String result;
+						bool has = FindToolResult(c, path, k + 1, end, call.id, result);
+						String key = sid + "/tool:" + call.id;
+						b.ToolBlock(key, ToolHeader(call.name, call.arguments), result, has, blocks_.IsOpen(key));
+						b.Blank();
+					}
+					if(!m.error.IsEmpty()) { b.Error("Error: " + m.error); b.Blank(); }
+					final_answer = m.tool_calls.IsEmpty() && m.error.IsEmpty() && !TrimBoth(content).IsEmpty();
+				}
+				else if(m.role == "tool") {
+					if(!HasToolCall(c, path, start, k, m.tool_call_id)) {
+						String key = sid + "/tool:" + m.tool_call_id;
+						b.ToolBlock(key, "Tool result", m.content, true, blocks_.IsOpen(key));
+						b.Blank();
+					}
+					final_answer = false;
+				}
+			}
+			if(running && last_turn) {
+				String live = LiveReasoning(sid, c, path, i, thoughts);
+				if(!live.IsEmpty()) {
+					String key = sid + "/think:" + AsString(thoughts);
+					b.Thought(key, live, String(), blocks_.IsOpen(key), true);
+					b.Blank();
+				}
+				if(!TrimBoth(remainder).IsEmpty()) { b.Answer(remainder); b.Blank(); }
+				b.Footer(SessionMode(info), model, String());
+				b.Blank();
+			}
+			else if(!(last_turn && info.status == "error")) {
+				String key = user ? TurnKey(sid, user->id) : String();
+				String tail = !final_answer || interrupted_.Find(key) >= 0 ? String("interrupted")
+				              : TurnDuration(sid, c, path, end, user);
+				b.Footer(SessionMode(info), model, tail);
+				b.Blank();
+			}
+			i = end;
+		}
+		while(b.lines.GetCount() && b.lines.Top().text.IsEmpty() && b.lines.Top().fill < 0) b.lines.Drop();
+		return b;
+	}
+	void ToggleBlock(const String& key) {
+		blocks_.Toggle(key);
+		RefreshConversation();
+		UpdateNavigation(transcript_.HasFocus());
+	}
 	void RefreshConversation(bool initial = false) {
 		Conversation snapshot;
 		if(!selected_id_.IsEmpty() && runtime_->GetConversation(selected_id_, snapshot)) {
@@ -1315,6 +1657,25 @@ class SessionWindow : public TopWindow {
 				if(!remainder.IsEmpty() && !snapshot_answer.IsEmpty() && streamed.StartsWith(snapshot_answer))
 					override_id = answer_id;
 			}
+			if(ActiveTheme().message_panels) {
+				AgentSessionInfo info;
+				runtime_->GetInfo(selected_id_, info);
+				bool running = info.status == "running" || info.status == "queued";
+				// The window's columns: the rows end two cells before the right edge, as kilo's,
+				// which leaves the scrollbar its own column.
+				int cols = cell.cx > 0 ? max(10, GetSize().cx / cell.cx) : 80;
+				TranscriptBuilder b = BuildStyledTranscript(snapshot, info, running, override_id, streamed,
+				                                            override_id < 0 ? remainder : String(), cols);
+				if(info.status == "error" && !info.last_error.IsEmpty())
+					b.Error("Error: " + ReadableTurnError(info.last_error));
+				String text = b.Text();
+				if(initial || text != rendered_text_) {
+					transcript_.SetStyledLines(pick(b.lines));
+					transcript_.ReplaceSnapshot(text, initial);
+					rendered_text_ = text;
+				}
+			}
+			else {
 			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, streamed);
 			if(override_id < 0 && !remainder.IsEmpty()) display.Message("assistant", remainder);
 			AgentSessionInfo info; // a failed turn (no key, bad model, HTTP error) ends with its error
@@ -1324,6 +1685,7 @@ class SessionWindow : public TopWindow {
 				transcript_.SetParagraphStyles(display.styles);
 				transcript_.ReplaceSnapshot(display.text, initial);
 				rendered_text_ = display.text;
+			}
 			}
 			CheckToolCalls(selected_id_, ConversationProgress(snapshot, false));
 			int64 in, out;
@@ -1349,6 +1711,11 @@ class SessionWindow : public TopWindow {
 		String bar = InputBarText(running, progress.answering, now - phase);
 		if(running && prefs_.show_reasoning)
 			bar = InputBarWithReasoning(bar, progress.reasoning);
+		// The working scanner leads the bar while a turn runs (themes with the scanner flag).
+		bool scanner = running && ActiveTheme().scanner;
+		if(scanner)
+			bar = String(' ', 3 + SCANNER_CELLS + 2) + "F6 interrupt  " + bar;
+		status_.Scanner(scanner ? ScannerTick() : -1);
 		status_.SetText(bar);
 		status_.Right(InputBarRight(running, now - start, progress));
 	}
@@ -1407,9 +1774,10 @@ class SessionWindow : public TopWindow {
 		if(!runtime_->Import("Imported session", existing, config_, id, error)) { message_ = "Import failed: " + error; UpdateList(); return; }
 		UpdateList(id);
 	}
-	void OpenSession() {
+	void OpenSession() { OpenSession(table_.SelectedId()); }
+	void OpenSession(const String& open_id) {
 		AgentSessionInfo info;
-		if(!runtime_->GetInfo(table_.SelectedId(), info)) return;
+		if(!runtime_->GetInfo(open_id, info)) return;
 		String error;
 		if(info.status == "paused" || info.status == "needs review") {
 			if(!runtime_->Resume(info.id, false, error)) { message_ = "Resume failed: " + error; UpdateList(); return; }
@@ -1417,6 +1785,7 @@ class SessionWindow : public TopWindow {
 		runtime_->MarkAccessed(info.id, error);
 		runtime_->GetInfo(info.id, info);
 		selected_id_ = info.id; details_ = true;
+		last_opened_ = info.id;
 		tokens_.Clear();
 		UpdateNavigation(false);
 		header_.SetText(ThreadTitle(info.name, info.linked_workspace));
@@ -1542,6 +1911,7 @@ class SessionWindow : public TopWindow {
 			if(!guard->load()) return;
 			if(info.status == "running") {
 				if(!saw_running_.Get(info.id, false)) {
+					turn_clock_.GetAdd(info.id) = ClockMs();
 					turn_start_.GetAdd(info.id) = Now();
 					int a = answer_start_.Find(info.id);
 					if(a >= 0) answer_start_.Remove(a);
@@ -1549,9 +1919,13 @@ class SessionWindow : public TopWindow {
 				saw_running_.GetAdd(info.id, false) = true; completed_.GetAdd(info.id, false) = false;
 			}
 			else if(info.status == "ready" && saw_running_.GetAdd(info.id, false)) {
+				RecordTurnEnd(info.id, false);
 				completed_.GetAdd(info.id, false) = true; saw_running_.GetAdd(info.id, false) = false;
 			}
-			else if(info.status == "error" || info.status == "paused") { saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false; }
+			else if(info.status == "error" || info.status == "paused") {
+				if(saw_running_.Get(info.id, false)) RecordTurnEnd(info.id, info.status == "paused");
+				saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false;
+			}
 			UpdateList();
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
@@ -1559,6 +1933,19 @@ class SessionWindow : public TopWindow {
 			}
 			CheckApprovals();
 		});
+	}
+	// The duration of the turn that just ended (by its user message), or that it was stopped.
+	void RecordTurnEnd(const String& sid, bool interrupted) {
+		Conversation c;
+		if(!runtime_->GetConversation(sid, c)) return;
+		int user = -1;
+		for(int id : c.GetPath())
+			if(c.Get(id).role == "user") user = id;
+		if(user < 0) return;
+		String key = TurnKey(sid, user);
+		int i = turn_clock_.Find(sid);
+		if(i >= 0) turn_ms_.GetAdd(key) = ClockMs() - turn_clock_[i];
+		if(interrupted) interrupted_.FindAdd(key);
 	}
 	void OnStream(const AgentSessionStreamEvent& event) {
 		// Runtime events arrive on worker threads. Capture owned values before posting.
@@ -1569,17 +1956,23 @@ class SessionWindow : public TopWindow {
 		auto guard = alive_;
 		PostCallback([this, guard, session_id, turn_id, sequence, kind, delta, error] {
 			if(!guard->load() || !runtime_) return;
-			if(kind == AgentSessionStreamKind::TEXT_DELTA) {
+			bool reasoning = kind == AgentSessionStreamKind::REASONING_DELTA;
+			if(kind == AgentSessionStreamKind::TEXT_DELTA || reasoning) {
 				int turn = stream_turns_.Find(session_id);
 				if(turn < 0 || stream_turns_[turn] != turn_id) {
 					stream_turns_.GetAdd(session_id) = turn_id;
 					stream_text_.GetAdd(session_id).Clear();
+					stream_reasoning_.GetAdd(session_id).Clear();
+					reasoning_mark_.GetAdd(session_id) = 0;
+					turn_assistants_.GetAdd(session_id) = -1;
 					stream_next_sequence_.GetAdd(session_id) = 0;
 				}
 				int next = stream_next_sequence_.Find(session_id);
 				if(next < 0 || stream_next_sequence_[next] != sequence) return;
-				stream_text_.GetAdd(session_id) << delta;
+				(reasoning ? stream_reasoning_ : stream_text_).GetAdd(session_id) << delta;
 				stream_next_sequence_.GetAdd(session_id) = sequence + 1;
+				// Only the styled transcript shows streamed reasoning.
+				if(reasoning && !ActiveTheme().message_panels) return;
 			}
 			else {
 				int turn = stream_turns_.Find(session_id);
@@ -1587,6 +1980,12 @@ class SessionWindow : public TopWindow {
 					stream_turns_.Remove(turn);
 					int text = stream_text_.Find(session_id);
 					if(text >= 0) stream_text_.Remove(text);
+					int r = stream_reasoning_.Find(session_id);
+					if(r >= 0) stream_reasoning_.Remove(r);
+					if((r = reasoning_start_.Find(session_id)) >= 0) {
+						thought_ms_.GetAdd(reasoning_key_.Get(session_id, String())) = ClockMs() - reasoning_start_[r];
+						reasoning_start_.Remove(r);
+					}
 					int next = stream_next_sequence_.Find(session_id);
 					if(next >= 0) stream_next_sequence_.Remove(next);
 				}
@@ -1603,6 +2002,13 @@ class SessionWindow : public TopWindow {
 	}
 public:
 	static String RenderSnapshotForTest(const Conversation& conversation) { return FormatTranscript(conversation).text; }
+	// The last thread opened in this run (for the exit summary).
+	bool LastThread(String& id, String& name) const {
+		AgentSessionInfo info;
+		if(last_opened_.IsEmpty() || !runtime_ || !runtime_->GetInfo(last_opened_, info)) return false;
+		id = info.id; name = info.name;
+		return true;
+	}
 	void Layout() override {
 		TopWindow::Layout();
 		Size cs = CellSize(), sz = GetSize();
@@ -1619,10 +2025,11 @@ public:
 		if(runtime_ && details_) RefreshConversation();
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
-	              bool thread_view_test = false, bool tools_test = false)
+	              bool thread_view_test = false, bool tools_test = false, bool kilo_test = false,
+	              const String& open_id = String())
 		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test),
-		  tools_test_(tools_test) {
-		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_;
+		  tools_test_(tools_test), kilo_test_(kilo_test) {
+		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_ && !kilo_test_;
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		transcript_.SetReadOnly();
 		transcript_.SetFont(Monospace()); composer_.SetFont(Monospace());
@@ -1636,6 +2043,8 @@ public:
 		composer_.TerminalDefaultPaper();
 		composer_.InkRole(theme.composer_text);
 		transcript_.TranscriptStyle();
+		transcript_.PaperRole(theme.transcript_bg);
+		transcript_.WhenToggle = [this](const String& key) { ToggleBlock(key); };
 		transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
 		Add(table_header_); Add(table_);
 		table_.WhenSel = [this] { UpdateListFooter(); };
@@ -1664,20 +2073,26 @@ public:
 			}
 			if(markdown_test_) reply = "# Title\n\nA **bold** and [link](https://x.test).\n```sh\necho hello\n```\n";
 			if(thread_view_test_) reply = "Hello world! How can I help?";
+			if(kilo_test_) reply = KILO_MARKDOWN;
 			auto p = std::make_unique<SessionReplayProvider>(reply);
 			p->thread_view = thread_view_test_;
 			p->tools = tools_test_;
+			p->kilo = kilo_test_;
+			p->hold_reasoning.store(kilo_test_);
 			if(markdown_test_) { p->markdown_chunks = true; p->hold_second.store(true); }
 			// Held until F6 (the thread view's "Thinking" state); the tools replay never holds.
-			p->hold.store(!tools_test_ || thread_view_test_); SessionReplayProvider* raw = p.get();
+			p->hold.store(!tools_test_ || thread_view_test_ || kilo_test_); SessionReplayProvider* raw = p.get();
 			providers_.push_back(std::move(p)); fake_by_name_.GetAdd(info.id) = raw; return raw;
 		};
 		// The live UI runs the configured provider with SweAgent's tools under the approval
 		// mode (Security); the older fake replays keep their tool-less sessions.
-		AgentSessionToolPolicy tools = !fake_ || tools_test_ ? AgentSessionToolPolicy::APPROVED_TOOLS
-		                                                     : AgentSessionToolPolicy::NO_TOOLS;
+		AgentSessionToolPolicy tools = !fake_ || tools_test_ || kilo_test_ ? AgentSessionToolPolicy::APPROVED_TOOLS
+		                                                                   : AgentSessionToolPolicy::NO_TOOLS;
+		// The kilo replay's shell call runs without asking (approvals off).
+		if(kilo_test_) config_.mode = "yolo";
+		// Reasoning streams too; only the styled transcript shows it while it arrives.
 		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), tools,
-		                                                AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		                                                AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS);
 		if(fake_) runtime_->SetClock([] { return s_fake_now.load(); });
 		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
 		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
@@ -1686,6 +2101,19 @@ public:
 		if(!runtime_->IsBrokerReady()) message_ = "Session broker unavailable; close the other owner";
 		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
 		ShowList();
+		// --session <id>: open that thread directly (the exit summary prints this command).
+		if(!open_id.IsEmpty()) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(open_id, info)) OpenSession(open_id);
+			else { message_ = "No thread with session id " + open_id; UpdateList(); }
+		}
+		// The working scanner moves with a UI timer; replays step it with the fake clock.
+		if(ActiveTheme().scanner)
+			anim_.Set(-120, [this] {
+				if(fake_ || popup_open_ || !details_ || !IsSessionBusy()) return;
+				scanner_ticks_++;
+				status_.Scanner(scanner_ticks_);
+			});
 		// Live times: "Today 02:54pm" turns into "Yesterday ..." without a key press.
 		// In the thread view the busy input bar counts seconds.
 		tick_.Set(-1000, [this] {
@@ -1730,6 +2158,12 @@ public:
 			composer_.SetFocus(); FocusChanged(false); return true;
 		}
 		if(details_ && key == 'n' && transcript_.HasFocus()) { RenameThread(); return true; }
+		// 'e' opens or closes the block at (or above) the History cursor (collapsible blocks).
+		if(details_ && key == 'e' && transcript_.HasFocus() && ActiveTheme().collapsible_blocks) {
+			String block = transcript_.ToggleNearCursor();
+			if(block.GetCount()) ToggleBlock(block);
+			return true;
+		}
 		if(details_ && key == 'w' && transcript_.HasFocus()) { Workspace(); return true; }
 		if(details_ && key == K_CTRL_D) {
 			if(IsSessionBusy()) status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
@@ -1796,6 +2230,11 @@ public:
 			}
 			return true;
 		}
+		if(details_ && kilo_test_ && key == K_F12) { // the rest of the streamed reasoning
+			int i = fake_by_name_.Find(selected_id_);
+			if(i >= 0) fake_by_name_[i]->hold_reasoning.store(false);
+			return true;
+		}
 		if(details_ && markdown_test_ && key == K_F12) {
 			AgentSessionInfo info;
 			if(runtime_->GetInfo(selected_id_, info)) {
@@ -1826,6 +2265,7 @@ public:
 			PostCallback([] { s_late_callback_runs.fetch_add(1); });
 		}
 		tick_.Kill();
+		anim_.Kill();
 		alive_->store(false); Ctrl::DeinstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::DeinstallMouseHook(SessionPointerHook);
 		s_session_window = nullptr;
@@ -1925,6 +2365,48 @@ static bool RunMarkdownGoldenTests()
 		}
 		ok &= Check(cells <= test.width, "Markdown final line fits cell width");
 	}
+	// Styled presentation (themes whose markdown_literal flag is off): kilo-*.txt goldens
+	// with {style:text} markers; the literal goldens above stay as they are.
+	const Fixture styled[] = {
+		{"kilo-headings", "# Hello, world!\n## Sub *heading*\n", 80},
+		{"kilo-inline", "Here's some **bold**, *italic*, and `inline code`; snake_case_name stays.\n", 80},
+		{"kilo-lists", "- First item\n- Second item that wraps onto the next line\n  - nested\n1. one\n", 24},
+		{"kilo-quote", "> A quoted line for emphasis.\n", 80},
+		{"kilo-link", "See [Avaa demo](https://example.com/demo) now.\n", 80},
+		{"kilo-table", "| Nimi | Tila | Linkki |\n|---|---|---|\n| Demo | Valmis | [Avaa demo](https://example.com/demo) |\n", 97},
+		{"kilo-table-narrow", "| a | bbbbbbbbbb |\n|---|---|\n| 1 | two words |\n", 12},
+		{"kilo-diff", "```diff\n--- demo-before\n+++ demo-after\n@@\n title: Demo\n-status: draft\n+status: ready\n```\n", 80},
+		{"kilo-fence", "```sh\nls -l\n```\n", 80},
+		{"kilo-stream-open", "Intro\n```sh\necho hello", 80},
+		{"kilo-malformed", "broken [link](https://x and **open `tick\n", 80},
+		{"kilo-unicode", "A\xe7\x95\x8c **\xe6\x97\xa5** e\xcc\x81\n", 6},
+		{"kilo-control", "plain \x1b[31m\n", 80},
+		{"kilo-rule", "above\n\n---\n", 10},
+	};
+	for(const Fixture& test : styled) {
+		String path = AppendFileName(dir, String(test.name) + ".txt");
+		Vector<MdLine> lines = RenderTuiMarkdownStyled(test.source, test.width);
+		String actual = DumpMarkdownStyled(lines);
+		bool match = FileExists(path) && actual == LoadFile(path) &&
+		             actual == DumpMarkdownStyled(RenderTuiMarkdownStyled(test.source, test.width));
+		String description = String("Markdown golden ") + test.name;
+		ok &= Check(match, ~description);
+		if(!match) Cerr() << "actual " << test.name << ":\n" << actual << "\n";
+		for(const MdLine& l : lines) {
+			int cells = 0;
+			for(wchar ch : l.text) cells += max(0, GetCharWidth(ch));
+			ok &= Check(cells <= test.width, "styled Markdown line fits cell width");
+			int end = 0;
+			for(const MdSpan& sp : l.spans) {
+				ok &= Check(sp.from >= end && sp.count > 0 && sp.from + sp.count <= l.text.GetCount(), "spans are ordered and inside the line");
+				end = sp.from + sp.count;
+			}
+		}
+	}
+	// The markup never reaches the screen in the styled form.
+	String all = DumpMarkdownStyled(RenderTuiMarkdownStyled(KILO_MARKDOWN, 97));
+	ok &= Check(all.Find("**") < 0 && all.Find("```") < 0 && all.Find("# Hello") < 0 && all.Find("|---") < 0,
+	            "styled Markdown hides the markup characters");
 	if(ok) Cout() << "MARKDOWN_GOLDEN_PASS\n";
 	return ok;
 }
@@ -1999,6 +2481,21 @@ GUI_APP_MAIN
 		SetExitCode(RunToolTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-blocks") >= 0) {
+		bool ok = RunBlockTests();
+		ok &= RunExitSummaryTests();
+		if(ok) Cout() << "EXIT_SUMMARY_TEST_PASS\n";
+		SetExitCode(ok ? 0 : 1);
+		return;
+	}
+	// --session <id>: open that thread directly after the start flow.
+	int session_arg = FindArgument(arguments, "--session");
+	String open_id = session_arg >= 0 && session_arg + 1 < arguments.GetCount() ? arguments[session_arg + 1] : String();
+	if(session_arg >= 0 && open_id.IsEmpty()) {
+		Cerr() << "SweAgentTui: --session requires a session id\n";
+		SetExitCode(2);
+		return;
+	}
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.
@@ -2008,12 +2505,16 @@ GUI_APP_MAIN
 	bool thread_view_replay = FindArgument(arguments, "--thread-view-replay") >= 0 || noctium_flow_replay;
 	// --tools-replay: the thread view with a fake provider whose shell calls run for real
 	// (APPROVED_TOOLS): the approval popup, approve, deny, and Security approvals off.
+	// --kilo-transcript-replay: the styled transcript with a fake provider: streamed reasoning,
+	// a Markdown answer, a 14-line shell result; the workspace (SWEAGENT_WORKSPACE) is kept,
+	// so the exit summary's --session command reopens the thread.
+	bool kilo_replay = FindArgument(arguments, "--kilo-transcript-replay") >= 0;
 	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0 || noctium_flow_replay;
 	// --start-flow-replay: the normal start flow (in whatever HOME the caller
 	// gives), then the fake-provider session list instead of live sessions.
 	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0 || noctium_flow_replay;
 	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
-	                       start_flow_replay || thread_view_replay || tools_replay;
+	                       start_flow_replay || thread_view_replay || tools_replay || kilo_replay;
 	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
@@ -2024,11 +2525,26 @@ GUI_APP_MAIN
 			return;
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
-		String work = sessions_replay ? (tools_replay && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
-		                                                                                     : NewTestWorkspace())
+		String work = sessions_replay ? ((tools_replay || kilo_replay) && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
+		                                                                                                    : NewTestWorkspace())
 		                              : GetEnv("SWEAGENT_WORKSPACE");
 		if(sessions_replay) RealizeDirectory(work);
-		{ SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay); window.Run(); }
+		String last_id, last_name;
+		{
+			SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay,
+			                     kilo_replay, open_id);
+			window.Run();
+			window.LastThread(last_id, last_name);
+		}
+		if(last_id.GetCount()) {
+			// After the TUI has left the alternate screen: the logo, the thread and how to reopen it.
+			Vector<String> args;
+			if(theme_arg >= 0) args << "--theme" << arguments[theme_arg + 1];
+			String env;
+			if(kilo_replay) { args << "--kilo-transcript-replay"; env = "SWEAGENT_WORKSPACE=" + ShellQuote(work) + " "; }
+			SetExitSummary(ExitSummaryText(last_name, last_id, env + ReopenCommand(GetExeFilePath(), args, last_id),
+			                               ExitSummaryColor(), ExitSummaryTruecolor()));
+		}
 		if(viewport_replay) {
 			for(int i = 0; i < 10; i++) {
 				Sleep(5);
@@ -2040,7 +2556,7 @@ GUI_APP_MAIN
 			}
 			else Cout() << "VIEWPORT_TEARDOWN_PASS\n";
 		}
-		if(sessions_replay) DeleteFolderDeep(work);
+		if(sessions_replay && !kilo_replay) DeleteFolderDeep(work);
 		return;
 	}
 	String smoke_workspace;

@@ -288,6 +288,22 @@ FakeOpenAiServer::Reply TextReply(const String& a, const String& b)
 	return r;
 }
 
+// A streamed answer whose reasoning arrives first, in two pieces.
+FakeOpenAiServer::Reply ReasoningReply(const String& r1, const String& r2, const String& text)
+{
+	FakeOpenAiServer::Reply r;
+	String usage = "\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}";
+	r.json = "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":" +
+	         AsJSON(text) + ",\"reasoning\":" + AsJSON(r1 + r2) + "},\"finish_reason\":\"stop\"}]," + usage + "}";
+	r.events << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning\":" +
+	            AsJSON(r1) + "},\"finish_reason\":null}]}"
+	         << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":" + AsJSON(r2) +
+	            "},\"finish_reason\":null}]}"
+	         << "{\"model\":\"fake/http-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + AsJSON(text) +
+	            "},\"finish_reason\":\"stop\"}]," + usage + "}";
+	return r;
+}
+
 bool WaitApproval(AgentSessionRuntime& runtime, const String& id)
 {
 	AgentToolApproval a;
@@ -446,6 +462,7 @@ bool RunToolTests()
 	denied.status = 401;
 	denied.json = "{\"error\":{\"message\":\"No auth credentials found\",\"code\":401}}";
 	server.replies.Add(denied);
+	server.replies.Add(ReasoningReply("Thinking about ", "the answer.", "Reasoned answer"));
 	ok &= ToolExpect(server.Start(), "the fake endpoint listens on 127.0.0.1");
 	if(server.port) {
 		AgentConfig http = config;
@@ -496,6 +513,48 @@ bool RunToolTests()
 		             ReadableTurnError(info.last_error).Find("Check the API key") >= 0,
 		             "HTTP 401: the turn fails with a readable error");
 		ok &= ToolExpect(info.last_error.Find(fake_key) < 0, "the error does not contain the key");
+		runtime.Shutdown();
+	}
+	if(server.port) {
+		// TEXT_AND_REASONING_DELTAS: the reasoning streams before the text, in one sequence.
+		AgentConfig http = config;
+		http.provider_endpoint = server.Url();
+		http.api_key = "${file:~/openrouter-apikey.txt}";
+		http.model_name = "fake/http-model";
+		AgentSessionRuntime runtime(AppendFileName(home, "http-reasoning-catalog.json"), {}, AgentSessionToolPolicy::NO_TOOLS,
+		                            AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS);
+		String trace;
+		int64 expected_sequence = 0;
+		bool ordered = true;
+		std::mutex trace_mutex;
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& e) {
+			std::lock_guard<std::mutex> lock(trace_mutex);
+			if(e.sequence != expected_sequence++) ordered = false;
+			if(e.kind == AgentSessionStreamKind::REASONING_DELTA) trace << "R[" << e.text << "]";
+			else if(e.kind == AgentSessionStreamKind::TEXT_DELTA) trace << "T[" << e.text << "]";
+			else if(e.kind == AgentSessionStreamKind::COMPLETE) trace << "C";
+		};
+		String id, error;
+		Conversation c;
+		ok &= ToolExpect(runtime.Create("HTTP reasoning", http, id, error) && runtime.Send(id, "think", error) &&
+		             WaitStatus(runtime, id, "ready"), "HTTP reasoning: the turn completes");
+		for(int64 end = msecs() + 5000; msecs() < end; Sleep(2)) {
+			std::lock_guard<std::mutex> lock(trace_mutex);
+			if(trace.EndsWith("C")) break;
+		}
+		{
+			std::lock_guard<std::mutex> lock(trace_mutex);
+			ok &= ToolExpect(trace == "R[Thinking about ]R[the answer.]T[Reasoned answer]C" && ordered,
+			             "HTTP reasoning: reasoning deltas stream before the text in one ordered sequence");
+		}
+		runtime.GetConversation(id, c);
+		String reasoning;
+		for(int m : c.GetPath()) if(c.Get(m).role == "assistant") reasoning = c.Get(m).reasoning;
+		ok &= ToolExpect(reasoning == "Thinking about the answer." && LastOf(runtime, id, "assistant") == "Reasoned answer",
+		             "HTTP reasoning: the message keeps the whole reasoning once");
+		std::lock_guard<std::mutex> lock(server.mutex);
+		ok &= ToolExpect(server.bodies.GetCount() == 4 && server.bodies.Top().Find("\"stream\":true") >= 0,
+		                 "HTTP reasoning: one streamed request");
 		runtime.Shutdown();
 	}
 	server.Stop();

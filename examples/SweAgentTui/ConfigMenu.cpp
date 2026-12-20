@@ -74,8 +74,11 @@ PopupSpec PreferencesSpec(const AgentConfig& config, const TuiConfig& tui)
 	       << Bracket("Show reasoning in input pane while running", OnOff(tui.show_reasoning))
 	       << Bracket("Auto-prompt workspace setup when entering a thread", OnOff(tui.auto_workspace_prompt))
 	       << Bracket("Thread view default focus (input/history)", tui.default_focus == "history" ? "history" : "input")
-	       << Bracket("Text wrapping in frames", tui.text_wrapping)
-	       << "New user experience (help modals)"
+	       << Bracket("Text wrapping in frames", tui.text_wrapping);
+	// Themes with message panels can show the time under each user message.
+	if(ActiveTheme().message_panels)
+		s.rows << Bracket("Show message times", OnOff(tui.show_message_times));
+	s.rows << "New user experience (help modals)"
 	       << "Back";
 	return s;
 }
@@ -221,6 +224,14 @@ struct ConfigMenuRun {
 	void Preferences() {
 		for(;;) {
 			PopupResult r = Ask(PreferencesSpec(config, tui));
+			if(ActiveTheme().message_panels && r.choice >= 6) {
+				if(r.choice == 6) {
+					Question(tui.show_message_times, QuestionSpec("message-times", "Show the time under each message?",
+					                                              tui.show_message_times));
+					continue;
+				}
+				r.choice--;
+			}
 			switch(r.choice) {
 			case 0:
 				Question(tui.summarize_on_continue, SummarizeQuestionSpec(config, tui.summarize_on_continue));

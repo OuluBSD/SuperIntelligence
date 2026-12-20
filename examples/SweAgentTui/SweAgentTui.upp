@@ -22,7 +22,11 @@ file
 	ConfigMenu.cpp,
 	ConfigMenu.h,
 	ToolApproval.cpp,
-	ToolApproval.h;
+	ToolApproval.h,
+	Transcript.cpp,
+	Transcript.h,
+	ExitSummary.cpp,
+	ExitSummary.h;
 
 mainconfig
 	"TUI" = "GUI TUI";
