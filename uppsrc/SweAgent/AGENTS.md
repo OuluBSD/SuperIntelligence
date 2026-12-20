@@ -20,5 +20,10 @@
   The transcript is `Agent::conversation`, a `Conversation` (SuperIntelligence/Conversation): `config.system_prompt`
   as its system prompt, then one branch of user, assistant (reasoning, tool calls, model, usage) and tool messages;
   requests are built with `GetMessages()` (= `BuildPrompt()`), so the shared chat view can show it as is.
+  `Agent::tool_mode` filters the tools of a request ("ask": none, "plan": tools without `NeedsApproval()`, else all;
+  `AgentSessionRuntime::SetAgentMode`, catalog field `agent_mode`). `Agent::Compact` summarizes the context in one
+  request without tools; the summary (finish `compaction`) becomes `Conversation::context_start` and leads later
+  requests as a user message. `Agent::RunLocalCommand` runs a user's command through the approval gate and stores it
+  as local messages (shown, never sent). The runtime runs both on the session worker (`Compact`, `RunShell`).
 - `SessionStore.h/.cpp`: `AgentSession` keeps that `conversation`; session files written before it have a
   `history` array, which still loads (converted).

@@ -227,6 +227,214 @@ bool Agent::ResumeSession(const String& id)
 	return true;
 }
 
+void Agent::EnsureProvider()
+{
+	if(provider)
+		return;
+	fallback_provider.Create();
+	if(!config.provider_endpoint.IsEmpty())
+		fallback_provider->endpoint = config.provider_endpoint;
+	if(!config.api_key.IsEmpty())
+		fallback_provider->api_key = config.api_key;
+	else
+		fallback_provider->LoadApiKey();
+	fallback_provider->thinking_effort = config.thinking_effort;
+	provider = ~fallback_provider;
+}
+
+void Agent::LoadStoredSession()
+{
+	if(!config.session_id.IsEmpty()) {
+		AgentSession existing;
+		if(SessionStore::Load(config.workspace_dir, config.session_id, existing)) {
+			conversation = existing.conversation;
+			if(current_task.IsEmpty() && !existing.task.IsEmpty())
+				current_task = existing.task;
+			total_usage = existing.usage;
+			total_cost = existing.cost;
+			generation_count = existing.generation_count;
+			return;
+		}
+	}
+	ClearMessages();
+	ResetUsage();
+}
+
+bool Agent::ToolAllowed(const String& mode, const Tool& tool)
+{
+	if(mode == "ask")
+		return false;
+	if(mode == "plan")
+		return !tool.NeedsApproval();
+	return true;
+}
+
+Vector<Tool*> Agent::ActiveTools() const
+{
+	Vector<Tool*> active;
+	for(Tool *tool : tools)
+		if(tool && ToolAllowed(tool_mode, *tool))
+			active.Add(tool);
+	return active;
+}
+
+Vector<ChatMessage> Agent::GetMessages() const
+{
+	Vector<ChatMessage> v = conversation.BuildPrompt();
+	if(conversation.context_start >= 0) {
+		int i = v.GetCount() && v[0].role == MessageRole::SYSTEM ? 1 : 0;
+		if(i < v.GetCount() && v[i].role == MessageRole::ASSISTANT) {
+			// Providers expect the context to start with a user turn.
+			v[i].role = MessageRole::USER;
+			v[i].content = "Summary of the conversation so far:\n\n" + v[i].content;
+			v[i].reasoning.Clear();
+			v[i].tool_calls.Clear();
+		}
+	}
+	return v;
+}
+
+String Agent::CompactionPrompt()
+{
+	return "Summarize this conversation so that the work can continue from the summary alone: "
+	       "the user's goal, important details and decisions, what was done, what is in progress, "
+	       "what is blocked, the next step and the relevant files. Use short Markdown sections. "
+	       "Do not call tools.";
+}
+
+bool Agent::Compact(const String& instructions, bool preserve_cancel)
+{
+	bool expected = false;
+	if(!running.compare_exchange_strong(expected, true)) {
+		session_error = "agent is already running";
+		return false;
+	}
+	struct RunningGuard {
+		std::atomic<bool>& running;
+		~RunningGuard() { running.store(false); }
+	} running_guard{running};
+	if(!preserve_cancel)
+		cancel_requested.store(false);
+	EnsureProvider();
+	LoadStoredSession();
+	conversation.system = config.system_prompt;
+	if(conversation.GetPath().IsEmpty()) {
+		session_error = "there is nothing to compact";
+		if(WhenError)
+			WhenError(session_error);
+		return false;
+	}
+	Vector<ChatMessage> messages = GetMessages();
+	messages.Add(ChatMessage(MessageRole::USER, Nvl(TrimBoth(instructions), CompactionPrompt())));
+	String model = config.model_name;
+	String env_model = GetEnv("OPENROUTER_MODEL");
+	if(config.use_environment_model && !env_model.IsEmpty())
+		model = env_model;
+	Vector<Tool*> none;
+	ChatMessage response;
+	provider->SetCancelToken(&cancel_requested);
+	bool generated;
+	if(WhenTextDelta)
+		generated = provider->ChatCompletionStream(messages, none, model, response,
+			[&](const String& delta) { if(WhenTextDelta && !delta.IsEmpty()) WhenTextDelta(delta); });
+	else
+		generated = provider->ChatCompletion(messages, none, model, response);
+	provider->SetCancelToken(nullptr);
+	OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
+	String summary = TrimBoth(response.content);
+	if(!generated || cancel_requested.load() || summary.IsEmpty()) {
+		if(WhenError)
+			WhenError(cancel_requested.load() ? String("Task cancelled by user")
+			          : !generated && op && op->last_result.error.GetCount() ? "Compaction failed: " + op->last_result.error
+			          : generated ? String("Compaction failed: the model returned no summary")
+			          : String("Compaction failed: LLM request failed"));
+		return false;
+	}
+	GenerationUsage used = provider->GetLastUsage();
+	total_usage.prompt_tokens += used.prompt_tokens;
+	total_usage.completion_tokens += used.completion_tokens;
+	total_usage.total_tokens += used.total_tokens;
+	total_cost += (double)used.prompt_tokens * config.price_input_per_million / 1000000.0
+	            + (double)used.completion_tokens * config.price_output_per_million / 1000000.0;
+	generation_count++;
+	ChatMessage reply(MessageRole::ASSISTANT, summary);
+	ConversationMessage& m = conversation.Append(reply);
+	m.model = op ? op->last_result.model : String();
+	if(m.model.IsEmpty())
+		m.model = model;
+	m.finish = COMPACTION_FINISH;
+	m.usage = used;
+	conversation.context_start = m.id;
+	NotifyConversationChanged();
+	PersistSession();
+	return true;
+}
+
+bool Agent::RunLocalCommand(const String& command, bool preserve_cancel)
+{
+	String cmd = TrimBoth(command);
+	if(cmd.IsEmpty()) {
+		session_error = "the command is empty";
+		return false;
+	}
+	Tool *tool = FindTool("shell");
+	if(!tool) {
+		session_error = "this agent has no shell tool";
+		if(WhenError)
+			WhenError(session_error);
+		return false;
+	}
+	bool expected = false;
+	if(!running.compare_exchange_strong(expected, true)) {
+		session_error = "agent is already running";
+		return false;
+	}
+	struct RunningGuard {
+		std::atomic<bool>& running;
+		~RunningGuard() { running.store(false); }
+	} running_guard{running};
+	if(!preserve_cancel)
+		cancel_requested.store(false);
+	LoadStoredSession();
+	conversation.system = config.system_prompt;
+	if(IsNull(conversation.created))
+		conversation.created = GetSysTime();
+	ValueMap args;
+	args.Add("command", cmd);
+	ToolCall call;
+	call.id = "local-" + AsString(conversation.next_id);
+	call.name = "shell";
+	call.arguments = AsJSON(args);
+	ChatMessage request(MessageRole::ASSISTANT, String());
+	request.tool_calls.Add(call);
+	ConversationMessage& asked = conversation.Append(request);
+	asked.local = true;
+	NotifyConversationChanged();
+	if(WhenAction)
+		WhenAction(call.name, args);
+	String observation;
+	if(cancel_requested.load())
+		observation = "Error: tool call cancelled before execution.";
+	else if(tool->NeedsApproval() && WhenApproveTool && !WhenApproveTool(call, args))
+		observation = cancel_requested.load() ? String("Error: tool call cancelled before execution.")
+		                                      : String(DENIED_OBSERVATION);
+	else {
+		if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
+			shell->timeout_seconds = config.tool_timeout_secs;
+		observation = AsString(tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir
+		                                                                                : config.tool_dir,
+		                                                &cancel_requested));
+	}
+	if(WhenObservation)
+		WhenObservation(call.name, observation);
+	ChatMessage result(MessageRole::TOOL, observation);
+	result.tool_call_id = call.id;
+	conversation.Append(result).local = true;
+	NotifyConversationChanged();
+	PersistSession();
+	return true;
+}
+
 Tool* Agent::FindTool(const String& name)
 {
 	for(int i = 0; i < tools.GetCount(); i++) {
@@ -279,39 +487,11 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 	if(!preserve_cancel)
 		cancel_requested.store(false);
 
-	if(!provider) {
-		fallback_provider.Create();
-		if(!config.provider_endpoint.IsEmpty())
-			fallback_provider->endpoint = config.provider_endpoint;
-		if(!config.api_key.IsEmpty())
-			fallback_provider->api_key = config.api_key;
-		else
-			fallback_provider->LoadApiKey();
-		fallback_provider->thinking_effort = config.thinking_effort;
-		provider = ~fallback_provider;
-	}
+	EnsureProvider();
 
 	step = 0;
 	current_task = instructions;
-	if(!config.session_id.IsEmpty()) {
-		AgentSession existing;
-		if(SessionStore::Load(config.workspace_dir, config.session_id, existing)) {
-			conversation = existing.conversation;
-			if(current_task.IsEmpty() && !existing.task.IsEmpty())
-				current_task = existing.task;
-			total_usage = existing.usage;
-			total_cost = existing.cost;
-			generation_count = existing.generation_count;
-		}
-		else {
-			ClearMessages();
-			ResetUsage();
-		}
-	}
-	else {
-		ClearMessages();
-		ResetUsage();
-	}
+	LoadStoredSession();
 	loop_detector.Reset();
 	loop_detector.SetLimits(config.loop_consecutive_limit, config.loop_global_limit);
 
@@ -333,6 +513,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 	if(config.use_environment_model && !env_model.IsEmpty())
 		model = env_model;
 
+	Vector<Tool*> turn_tools = ActiveTools();
 	while(step < max_steps) {
 		if(cancel_requested) {
 			if(WhenError)
@@ -346,7 +527,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
 		bool generated;
 		if(WhenReasoningDelta) {
-			generated = provider->ChatCompletionStreamWithReasoning(GetMessages(), tools, model, response,
+			generated = provider->ChatCompletionStreamWithReasoning(GetMessages(), turn_tools, model, response,
 				[&](const String& delta) {
 					if(WhenTextDelta && !delta.IsEmpty())
 						WhenTextDelta(delta);
@@ -357,14 +538,14 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 				});
 		}
 		else if(WhenTextDelta) {
-			generated = provider->ChatCompletionStream(GetMessages(), tools, model, response,
+			generated = provider->ChatCompletionStream(GetMessages(), turn_tools, model, response,
 				[&](const String& delta) {
 					if(WhenTextDelta && !delta.IsEmpty())
 						WhenTextDelta(delta);
 				});
 		}
 		else
-			generated = provider->ChatCompletion(GetMessages(), tools, model, response);
+			generated = provider->ChatCompletion(GetMessages(), turn_tools, model, response);
 		provider->SetCancelToken(nullptr);
 		if(!generated) {
 			if(cancel_requested.load()) {
@@ -422,6 +603,9 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		for(int i = 0; i < response.tool_calls.GetCount(); i++) {
 			const ToolCall& tc = response.tool_calls[i];
 			Tool* tool = FindTool(tc.name);
+			bool unavailable = tool && !ToolAllowed(tool_mode, *tool);
+			if(unavailable)
+				tool = nullptr;
 			ValueMap args = ParseArgs(tc.arguments);
 			String observation;
 			if(cancel_requested.load()) {
@@ -461,7 +645,8 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 				observation = "Error: tool call cancelled before execution.";
 			}
 			else if(!tool) {
-				observation = "Error: Tool '" + tc.name + "' not found.";
+				observation = unavailable ? "Error: Tool '" + tc.name + "' is not available in " + tool_mode + " mode."
+				                          : "Error: Tool '" + tc.name + "' not found.";
 			}
 			else if(tool->NeedsApproval() && WhenApproveTool && !WhenApproveTool(tc, args)) {
 				observation = cancel_requested.load() ? String("Error: tool call cancelled before execution.")

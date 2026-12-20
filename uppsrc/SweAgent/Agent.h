@@ -19,6 +19,10 @@ public:
 	GenerationUsage total_usage;
 	double         total_cost = 0.0;
 	int            generation_count = 0;
+	// The agent mode of the next requests (SweAgentTui's composer modes). "ask" sends no tools,
+	// "plan" only the tools that change nothing (NeedsApproval() false: file_read, list_dir);
+	// any other mode ("code", "debug", "orchestrator", empty) sends every tool.
+	String         tool_mode;
 
 	// Event callbacks for ReAct loop
 	Event<const String&>                  WhenReasoning;
@@ -42,6 +46,12 @@ public:
 	// mini-swe-agent's modes: "confirm" (the default) and "human" ask before commands, "yolo" does not.
 	static bool ApprovalRequired(const String& mode) { return mode != "yolo"; }
 	static constexpr const char *DENIED_OBSERVATION = "Error: the user denied this tool call; it was not run.";
+	static bool ToolAllowed(const String& mode, const Tool& tool);
+	// The tools of this agent that tool_mode allows.
+	Vector<Tool*> ActiveTools() const;
+	// The finish reason that marks a compaction summary (ConversationMessage::finish).
+	static constexpr const char *COMPACTION_FINISH = "compaction";
+	static String CompactionPrompt();
 
 	Agent(int max_steps_ = 10);
 	~Agent() {}
@@ -61,8 +71,20 @@ public:
 	void ExportUsage(const String& md_path) const;
 
 	bool ExecuteTask(const String& instructions, bool preserve_cancel = false);
-	// The transcript as wire messages (system prompt first), as sent to the model.
-	Vector<ChatMessage> GetMessages() const { return conversation.BuildPrompt(); }
+	// Compaction: one request without tools that asks the model to summarize the conversation
+	// (the context sent so far plus `instructions`, CompactionPrompt() if empty). The answer is
+	// appended as an assistant message (finish COMPACTION_FINISH) and becomes the start of the
+	// model's context (Conversation::context_start); the earlier messages stay shown. Text deltas
+	// stream as in a turn. Returns false (and the conversation is unchanged) if the request fails.
+	bool Compact(const String& instructions = String(), bool preserve_cancel = false);
+	// Runs a shell command the user typed (not the model): through WhenApproveTool like a model's
+	// shell call, in tool_dir (else workspace_dir). The call and its output are appended as local
+	// messages (shown, never sent to the model); no provider request is made. A denied command is
+	// not run and its result is DENIED_OBSERVATION. Returns false without a shell tool.
+	bool RunLocalCommand(const String& command, bool preserve_cancel = false);
+	// The transcript as wire messages (system prompt first), as sent to the model. After a
+	// compaction the summary leads the context as a user message.
+	Vector<ChatMessage> GetMessages() const;
 	void ClearMessages() { conversation = Conversation(); NotifyConversationChanged(); }
 
 private:
@@ -70,6 +92,9 @@ private:
 	ValueMap ParseArgs(const String& raw_args);
 	void NotifyConversationChanged();
 	bool AppendQueuedInputs();
+	void EnsureProvider();
+	// Reloads the stored session (conversation, usage) before a turn, as ExecuteTask does.
+	void LoadStoredSession();
 	Vector<String> TakeQueuedInputs();
 
 	mutable std::mutex pending_mutex_;

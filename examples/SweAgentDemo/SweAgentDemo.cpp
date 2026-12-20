@@ -5131,6 +5131,258 @@ static bool RunTest49()
 	return success;
 }
 
+// Records every request (messages and tool names) and answers from a script.
+class RecordingMockProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	int prompt_tokens = 100, completion_tokens = 10;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		Vector<ChatMessage>& m = requests_.Add();
+		m = clone(messages);
+		Vector<String>& names = tools_.Add();
+		for(const Tool *tool : tools)
+			names.Add(tool->GetName());
+		int call = next_++;
+		if(call >= script.GetCount())
+			return false;
+		response = script[call];
+		usage_.prompt_tokens = prompt_tokens;
+		usage_.completion_tokens = completion_tokens;
+		usage_.total_tokens = prompt_tokens + completion_tokens;
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	GenerationUsage GetLastUsage() const override { return usage_; }
+	int Calls() const { std::lock_guard<std::mutex> lock(mutex_); return requests_.GetCount(); }
+	Vector<ChatMessage> Request(int i) const { std::lock_guard<std::mutex> lock(mutex_); return clone(requests_[i]); }
+	Vector<String> Tools(int i) const { std::lock_guard<std::mutex> lock(mutex_); return clone(tools_[i]); }
+
+private:
+	mutable std::mutex mutex_;
+	int next_ = 0;
+	Array<Vector<ChatMessage>> requests_;
+	Array<Vector<String>> tools_;
+	GenerationUsage usage_;
+};
+
+static bool WaitForIdle(AgentSessionRuntime& runtime, const String& id, const String& status = "ready")
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == status)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static String RequestText(const Vector<ChatMessage>& messages)
+{
+	String out;
+	for(const ChatMessage& m : messages)
+		out << m.GetRoleName() << ": " << m.content << "\n";
+	return out;
+}
+
+static bool RunTest50()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 50: Compaction, agent modes, user shell     ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_compact_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/compact";
+	config.max_steps = 4;
+	ArrayMap<String, RecordingMockProvider> providers;
+	providers.Add("Compact");
+	providers.Add("Modes");
+	providers.Add("Shell");
+	providers.Add("Empty");
+	RecordingMockProvider& cp = providers.Get("Compact");
+	cp.script.Add(MakeContentResponse("first answer"));
+	cp.script.Add(MakeContentResponse("## Goal\n- SUMMARY-ONE"));
+	cp.script.Add(MakeContentResponse("second answer"));
+	cp.script.Add(MakeContentResponse("## Goal\n- SUMMARY-TWO"));
+	RecordingMockProvider& mp = providers.Get("Modes");
+	for(int i = 0; i < 4; i++)
+		mp.script.Add(MakeContentResponse("mode answer " + AsString(i)));
+	RecordingMockProvider& sp = providers.Get("Shell");
+	sp.script.Add(MakeContentResponse("after shell"));
+	String error, compact, modes, shell, empty;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		Vector<String> streamed;
+		std::mutex stream_mutex;
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& e) {
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			if(e.kind == AgentSessionStreamKind::TEXT_DELTA) streamed.Add(e.text);
+		};
+		AgentSessionInfo info;
+
+		// Compaction: a request without tools whose answer becomes the start of the context.
+		check(runtime.Create("Compact", config, compact, error), "the compaction session is created");
+		check(runtime.Send(compact, "first question", error) && WaitForIdle(runtime, compact) && cp.Calls() == 1,
+		      "the first turn completes");
+		check(runtime.Compact(compact, error), "Compact is accepted on an idle session");
+		check(WaitForIdle(runtime, compact) && cp.Calls() == 2, "the compaction request runs and the session is ready");
+		Vector<ChatMessage> request = cp.Request(1);
+		check(cp.Tools(1).IsEmpty(), "the compaction request sends no tools");
+		check(request.GetCount() == 4 && request[1].content == "first question" && request[2].content == "first answer" &&
+		      request[3].role == MessageRole::USER && request[3].content == Agent::CompactionPrompt(),
+		      "the compaction request is the context plus the summary instruction: " + RequestText(request));
+		{
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			check(Join(streamed, "").Find("SUMMARY-ONE") >= 0, "the summary streams as text deltas");
+		}
+		Conversation c;
+		check(runtime.GetConversation(compact, c), "the conversation is readable");
+		Vector<int> path = c.GetPath();
+		const ConversationMessage& summary = c.Get(path.Top());
+		check(path.GetCount() == 3 && summary.role == "assistant" && summary.content == "## Goal\n- SUMMARY-ONE" &&
+		      summary.finish == Agent::COMPACTION_FINISH && c.context_start == summary.id &&
+		      summary.usage.completion_tokens == 10,
+		      "the summary is appended (finish compaction) and starts the context; earlier messages stay shown");
+		check(runtime.Send(compact, "second question", error) && WaitForIdle(runtime, compact) && cp.Calls() == 3,
+		      "the turn after the compaction completes");
+		request = cp.Request(2);
+		check(request.GetCount() == 3 && request[0].role == MessageRole::SYSTEM &&
+		      request[1].role == MessageRole::USER &&
+		      request[1].content == "Summary of the conversation so far:\n\n## Goal\n- SUMMARY-ONE" &&
+		      request[2].content == "second question" && RequestText(request).Find("first answer") < 0 &&
+		      cp.Tools(2).GetCount() == 5,
+		      "the next request starts with the summary and leaves out the compacted messages: " + RequestText(request));
+		check(runtime.Compact(compact, error) && WaitForIdle(runtime, compact) && cp.Calls() == 4, "a second compaction runs");
+		request = cp.Request(3);
+		check(request.GetCount() == 5 && request[1].content.Find("SUMMARY-ONE") >= 0 && request[2].content == "second question",
+		      "the second compaction starts from the first summary");
+		check(runtime.GetConversation(compact, c) && c.Get(c.GetPath().Top()).content.Find("SUMMARY-TWO") >= 0 &&
+		      c.context_start == c.GetPath().Top() && c.GetPath().GetCount() == 6, "the second summary starts the context");
+		// Rejections: unknown, empty conversation (the turn fails), and a busy session.
+		check(!runtime.Compact("missing", error) && !error.IsEmpty(), "Compact rejects an unknown session");
+		check(runtime.Create("Empty", config, empty, error) && runtime.Compact(empty, error) &&
+		      WaitForIdle(runtime, empty, "error") && runtime.GetInfo(empty, info) &&
+		      info.last_error.Find("nothing to compact") >= 0 && providers.Get("Empty").Calls() == 0,
+		      "compacting an empty conversation fails without a request");
+
+		// Agent modes: ask sends no tools, plan the tools that change nothing, code all.
+		check(runtime.Create("Modes", config, modes, error) && runtime.GetInfo(modes, info) && info.agent_mode == "code",
+		      "a new session is in code mode");
+		check(runtime.SetAgentMode(modes, "ask", error) && runtime.Send(modes, "q0", error) && WaitForIdle(runtime, modes) &&
+		      mp.Tools(0).IsEmpty(), "ask mode sends no tools");
+		check(runtime.SetAgentMode(modes, "Plan", error) && runtime.Send(modes, "q1", error) && WaitForIdle(runtime, modes) &&
+		      Join(mp.Tools(1), ",") == "file_read,list_dir", "plan mode sends only the tools that change nothing");
+		check(runtime.SetAgentMode(modes, "debug", error) && runtime.Send(modes, "q2", error) && WaitForIdle(runtime, modes) &&
+		      mp.Tools(2).GetCount() == 5, "debug mode is a label: all tools");
+		check(!runtime.SetAgentMode(modes, "turbo", error) && !runtime.SetAgentMode("missing", "ask", error) &&
+		      runtime.GetInfo(modes, info) && info.agent_mode == "debug", "unknown modes and sessions are rejected");
+
+		// The user's shell command: no model request, the approval gate, local messages.
+		check(runtime.Create("Shell", config, shell, error) && runtime.LinkWorkspace(shell, repo, error),
+		      "the shell session is linked to a folder");
+		AgentToolApproval approval;
+		check(runtime.RunShell(shell, "printf denied > denied.txt", error) && WaitForToolApproval(runtime, shell, approval) &&
+		      approval.tool == "shell" && approval.summary == "printf denied > denied.txt" && approval.directory == repo,
+		      "a user's command waits for approval like a model's shell call");
+		check(!runtime.RunShell(shell, "true", error) && !runtime.Compact(shell, error), "a waiting session is busy");
+		check(runtime.DecideToolApproval(shell, approval.request_id, AgentToolDecision::DENY, error) &&
+		      WaitForIdle(runtime, shell) && !FileExists(AppendFileName(repo, "denied.txt")) &&
+		      LastToolObservation(runtime, shell) == Agent::DENIED_OBSERVATION, "a denied command is not run");
+		check(runtime.RunShell(shell, "printf 'LOCAL-OUT\\n'; printf x > ran.txt", error) &&
+		      WaitForToolApproval(runtime, shell, approval) &&
+		      runtime.DecideToolApproval(shell, approval.request_id, AgentToolDecision::APPROVE_ONCE, error) &&
+		      WaitForIdle(runtime, shell) && FileExists(AppendFileName(repo, "ran.txt")) &&
+		      LastToolObservation(runtime, shell).Find("LOCAL-OUT") >= 0, "an approved command runs in the linked folder");
+		check(runtime.GetConversation(shell, c) && c.GetPath().GetCount() == 4 && sp.Calls() == 0, "no model request is made");
+		bool all_local = true;
+		for(int id : c.GetPath()) all_local &= c.Get(id).local;
+		check(all_local && c.Get(c.GetPath()[0]).tool_calls.GetCount() == 1 &&
+		      c.Get(c.GetPath()[0]).tool_calls[0].name == "shell", "the call and its result are local messages");
+		check(runtime.Send(shell, "now answer", error) && WaitForIdle(runtime, shell) && sp.Calls() == 1, "a turn follows");
+		request = sp.Request(0);
+		check(request.GetCount() == 2 && request[1].content == "now answer" && RequestText(request).Find("LOCAL-OUT") < 0,
+		      "local messages are never sent to the model: " + RequestText(request));
+		check(runtime.SetApprovalMode(shell, "yolo", error) && runtime.RunShell(shell, "printf y > yolo.txt", error) &&
+		      WaitForIdle(runtime, shell) && FileExists(AppendFileName(repo, "yolo.txt")), "yolo runs a command without asking");
+		check(!runtime.RunShell(shell, "  ", error) && !runtime.RunShell("missing", "true", error), "empty commands and unknown sessions are rejected");
+		runtime.Shutdown();
+	}
+	{
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		Conversation c;
+		check(runtime.GetInfo(modes, info) && info.agent_mode == "debug", "the agent mode survives a reload");
+		check(runtime.GetConversation(compact, c) && c.context_start >= 0 &&
+		      c.Get(c.context_start).content.Find("SUMMARY-TWO") >= 0, "the context start survives a reload");
+		check(runtime.GetConversation(shell, c) && c.Get(c.GetPath()[0]).local, "local messages survive a reload");
+		runtime.Shutdown();
+	}
+	{
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap item;
+		item.Add("id", "old-session");
+		item.Add("name", "Old");
+		item.Add("workspace_dir", workspace);
+		item.Add("provider_endpoint", config.provider_endpoint);
+		item.Add("model_name", config.model_name);
+		item.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(item);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &unused; });
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.agent_mode == "code", "an old catalog loads in code mode");
+		runtime.Shutdown();
+		Conversation old;
+		check(LoadFromJson(old, "{\"messages\":[{\"id\":1,\"parent\":-1,\"role\":\"user\",\"content\":\"x\"}]}") &&
+		      old.context_start == -1 && !old.Get(1).local && old.BuildPrompt().GetCount() == 1,
+		      "an old conversation loads without a context start or local messages");
+	}
+	{
+		String no_catalog = AppendFileName(root, "notools.json");
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(no_catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		String id;
+		check(runtime.Create("NoTools", config, id, error) && !runtime.RunShell(id, "true", error) &&
+		      error.Find("no shell") >= 0, "a NO_TOOLS session has no shell");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 50 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -5302,6 +5554,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 50) {
+			bool success = RunTest50();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 49) {
 			bool success = RunTest49();
 			SetExitCode(success ? 0 : 1);

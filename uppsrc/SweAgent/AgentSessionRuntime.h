@@ -104,6 +104,9 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
+	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
+	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
+	String agent_mode = "code";
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -113,7 +116,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
-	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode) {}
+	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
+	  agent_mode(o.agent_mode) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -137,6 +141,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
+		agent_mode = o.agent_mode;
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -162,7 +167,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("archived", archived)
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
-		    ("approval_mode", approval_mode);
+		    ("approval_mode", approval_mode)
+		    ("agent_mode", agent_mode);
 	}
 };
 
@@ -271,6 +277,21 @@ public:
 	// The session's approval mode (AgentConfig::mode: "confirm", "human" or "yolo").
 	// Allowed while the session runs; it applies to the next tool call.
 	bool SetApprovalMode(const String& id, const String& mode, String& error);
+	// The session's agent mode (AgentSessionInfo::agent_mode; IsAgentMode). Allowed while the
+	// session runs; it applies to the next turn.
+	bool SetAgentMode(const String& id, const String& mode, String& error);
+	static bool IsAgentMode(const String& mode);
+	// Compaction (Agent::Compact): an idle session summarizes its conversation in one request
+	// without tools; the summary becomes the start of the model's context. It runs on the session's
+	// worker like a turn (status running, text deltas streamed, then ready or error). `instructions`
+	// empty = Agent::CompactionPrompt().
+	bool Compact(const String& id, String& error, const String& instructions = String());
+	// Runs a command the user typed on the session's worker (Agent::RunLocalCommand): no model
+	// request; under APPROVED_TOOLS it waits for DecideToolApproval like a model's shell call
+	// (the session's approval mode and "don't ask again" apply). The call and its output are
+	// local messages of the conversation (shown, never sent to the model). Idle sessions only;
+	// NO_TOOLS sessions have no shell.
+	bool RunShell(const String& id, const String& command, String& error);
 	// The tool call this session is waiting on (APPROVED_TOOLS), if any.
 	bool GetToolApproval(const String& id, AgentToolApproval& approval) const;
 	// Decides the waiting call `request_id`. APPROVE_FOR_SESSION also approves later calls
@@ -332,6 +353,7 @@ private:
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
 	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
+	bool QueueJob(const String& id, int job, const String& text, String& error);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);
 	void StartBroker();

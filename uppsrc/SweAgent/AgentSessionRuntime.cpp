@@ -34,9 +34,14 @@ struct AgentSessionRuntime::RuntimeSession {
 	int approval_decision = -1; // AgentToolDecision, -1 = none yet
 	AgentToolApproval approval;
 	Index<String> approved_tools; // APPROVE_FOR_SESSION, by tool name
+	// A compaction or a user's shell command waiting for the worker; guarded by the runtime's mutex_.
+	std::atomic<int> job{0};      // JOB_NONE, JOB_COMPACT, JOB_SHELL
+	String job_text;              // the shell command, or the compaction instructions
 
 	RuntimeSession() : agent(20) {}
 };
+
+enum { JOB_NONE, JOB_COMPACT, JOB_SHELL };
 
 // SWEAGENT_BROKER_SOCKET overrides the broker socket path so isolated test runs
 // do not collide with a live instance owning the default <catalog>/agent-runtime/sessions.sock.
@@ -133,6 +138,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.use_environment_model = false;
 	agent.config.thinking_effort = info.thinking_effort;
 	agent.config.mode = info.approval_mode;
+	agent.tool_mode = info.agent_mode;
 	agent.config.max_steps = info.max_steps;
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt =
@@ -848,6 +854,103 @@ bool AgentSessionRuntime::SetApprovalMode(const String& id, const String& mode, 
 	return true;
 }
 
+bool AgentSessionRuntime::IsAgentMode(const String& mode)
+{
+	for(const char *m : { "code", "ask", "debug", "orchestrator", "plan" })
+		if(mode == m)
+			return true;
+	return false;
+}
+
+bool AgentSessionRuntime::SetAgentMode(const String& id, const String& mode, String& error)
+{
+	String selected = ToLower(TrimBoth(mode));
+	if(!IsAgentMode(selected)) {
+		error = "unknown agent mode '" + mode + "' (code, ask, debug, orchestrator or plan)";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.agent_mode == selected)
+			return true;
+		String old = session->info.agent_mode;
+		session->info.agent_mode = selected;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.agent_mode = old;
+			error = "failed to persist agent mode";
+			return false;
+		}
+		if(!session->agent.running.load())
+			session->agent.tool_mode = selected;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::QueueJob(const String& id, int job, const String& text, String& error)
+{
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(shutting_down_ || session->shutdown.load()) {
+			error = "agent session is shutting down";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" || session->info.status == "stopping" ||
+		   session->agent.running.load() || session->agent.HasQueuedInput() || session->job.load() != JOB_NONE) {
+			error = "the session is busy; wait for the current turn to end";
+			return false;
+		}
+		if(session->paused.load()) {
+			error = "the session is paused; resume it first";
+			return false;
+		}
+		if(job == JOB_SHELL && tool_policy_ == AgentSessionToolPolicy::NO_TOOLS) {
+			error = "this session has no shell tool";
+			return false;
+		}
+		session->job_text = text;
+		session->job.store(job);
+		session->info.status = "queued";
+		session->info.updated = Now();
+		SaveCatalogLocked();
+		if(!session->worker.joinable())
+			session->worker = std::thread([this, session] { RunSession(session); });
+	}
+	{
+		std::lock_guard<std::mutex> wait_lock(session->wait_mutex);
+	}
+	session->wake.notify_one();
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Compact(const String& id, String& error, const String& instructions)
+{
+	return QueueJob(id, JOB_COMPACT, instructions, error);
+}
+
+bool AgentSessionRuntime::RunShell(const String& id, const String& command, String& error)
+{
+	String cmd = TrimBoth(command);
+	if(cmd.IsEmpty()) {
+		error = "the command is empty";
+		return false;
+	}
+	return QueueJob(id, JOB_SHELL, cmd, error);
+}
+
 bool AgentSessionRuntime::GetToolApproval(const String& id, AgentToolApproval& approval) const
 {
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -934,22 +1037,29 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 		{
 			std::unique_lock<std::mutex> wait_lock(session->wait_mutex);
 			session->wake.wait(wait_lock, [&] {
-				return session->shutdown.load() || (!session->paused.load() && session->agent.HasQueuedInput());
+				return session->shutdown.load() ||
+				       (!session->paused.load() && (session->agent.HasQueuedInput() || session->job.load() != JOB_NONE));
 			});
 			if(session->shutdown.load())
 				return;
 		}
+		int job = JOB_NONE;
+		String job_text;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if(session->paused.load())
 				continue;
+			job = session->job.exchange(JOB_NONE);
+			job_text = session->job_text;
+			session->job_text.Clear();
 			session->info.status = "running";
 			session->info.updated = Now();
 			session->agent.config.mode = session->info.approval_mode;
+			session->agent.tool_mode = session->info.agent_mode;
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
-		bool stream_turn = stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING;
+		bool stream_turn = stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING && job != JOB_SHELL;
 		if(stream_turn) {
 			std::lock_guard<std::mutex> lock(session->stream_mutex);
 			session->stream_turn_id = session->info.id + ":" + AsString(++session->stream_turn_count);
@@ -957,7 +1067,9 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			session->stream_error.Clear();
 			session->stream_active = true;
 		}
-		bool ok = session->agent.ExecuteTask(String(), true);
+		bool ok = job == JOB_COMPACT ? session->agent.Compact(job_text, true)
+		        : job == JOB_SHELL   ? session->agent.RunLocalCommand(job_text, true)
+		        : session->agent.ExecuteTask(String(), true);
 		String id = session->info.id;
 		AgentSessionStreamEvent terminal;
 		String turn_error;
