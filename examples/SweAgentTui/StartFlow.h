@@ -30,6 +30,8 @@ bool IsApiKeyConfigured(const AgentConfig& config);
 bool StoreVendorKey(AgentConfig& config, int vendor, const String& key, String& error);
 // Whether the vendor's key file holds a key (the key itself is not kept).
 bool HasVendorKey(int vendor);
+// HasVendorKey of every vendor (the ✓ of the provider picker).
+Vector<bool> VendorKeys();
 // Points the settings at a vendor whose key file already holds a key.
 bool UseVendorKey(AgentConfig& config, int vendor, String& error);
 

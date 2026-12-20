@@ -135,10 +135,40 @@ static const Array<NamedTheme>& Themes()
 			m.exit_logo         = R(amber, true);
 			m.exit_text         = R(text, true);
 			m.exit_muted        = R(muted);
+			// Pickers, composer, toast and selection (151718, 154117, 153839, 152025, 154533, 155503).
+			m.picker_bg            = R(panel);
+			m.picker_title         = R(text, true);
+			m.picker_text          = R(text);
+			m.picker_muted         = R(muted);
+			m.picker_section       = R(amber, true);
+			m.picker_selected_bg   = R(amber);
+			m.picker_selected_text = R(screen, true);
+			m.picker_ok            = R(green);
+			m.picker_border        = R(Color(68, 64, 59));
+			m.composer_bg          = R(raised);
+			m.composer_screen      = R(screen);
+			m.composer_variant     = R(dark_yellow, true);
+			m.mode_code            = R(muted);
+			m.mode_ask             = R(amber);
+			m.mode_debug           = R(dark_yellow);
+			m.mode_orchestrator    = R(blue);
+			m.mode_plan            = R(muted);
+			m.mode_shell           = R(amber);
+			m.divider              = R(amber);
+			m.toast_bg             = R(panel);
+			m.toast_bar            = R(blue);
+			m.toast_text           = R(text);
+			m.selection_bg         = R(text);
+			m.selection_text       = R(screen);
 			m.markdown_literal   = false;
 			m.collapsible_blocks = true;
 			m.message_panels     = true;
 			m.scanner            = true;
+			m.picker_panels      = true;
+			m.composer_panel     = true;
+			m.toasts             = true;
+			m.copy_on_select     = true;
+			m.backdrop_alpha     = 150;
 		}
 		return t;
 	}();
@@ -150,6 +180,11 @@ static int s_active = 0;
 const Theme& ActiveTheme()
 {
 	return Themes()[s_active].theme;
+}
+
+String ActiveThemeName()
+{
+	return Themes()[s_active].name;
 }
 
 bool SelectTheme(const String& name)
@@ -180,6 +215,11 @@ void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole
 	ROLE(thought_label); ROLE(thought_open); ROLE(thought_text); ROLE(footer_mode); ROLE(footer_text); ROLE(footer_muted);
 	ROLE(scanner_head); ROLE(scanner_tail1); ROLE(scanner_tail2); ROLE(scanner_tail3); ROLE(scanner_tail4);
 	ROLE(scanner_idle); ROLE(exit_logo); ROLE(exit_text); ROLE(exit_muted);
+	ROLE(picker_bg); ROLE(picker_title); ROLE(picker_text); ROLE(picker_muted); ROLE(picker_section);
+	ROLE(picker_selected_bg); ROLE(picker_selected_text); ROLE(picker_ok); ROLE(picker_border);
+	ROLE(composer_bg); ROLE(composer_screen); ROLE(composer_variant); ROLE(mode_code); ROLE(mode_ask); ROLE(mode_debug);
+	ROLE(mode_orchestrator); ROLE(mode_plan); ROLE(mode_shell); ROLE(divider);
+	ROLE(toast_bg); ROLE(toast_bar); ROLE(toast_text); ROLE(selection_bg); ROLE(selection_text);
 #undef ROLE
 }
 
@@ -189,6 +229,10 @@ void VisitThemeFlags(const Theme& t, Function<void(const char *, bool)> fn)
 	fn("collapsible_blocks", t.collapsible_blocks);
 	fn("message_panels", t.message_panels);
 	fn("scanner", t.scanner);
+	fn("picker_panels", t.picker_panels);
+	fn("composer_panel", t.composer_panel);
+	fn("toasts", t.toasts);
+	fn("copy_on_select", t.copy_on_select);
 }
 
 static int Xterm256(Color c)
@@ -231,7 +275,8 @@ String ThemeJson(const String& name)
 		});
 		Json flags;
 		VisitThemeFlags(n.theme, [&](const char *flag, bool value) { flags(flag, value); });
-		return Json("theme", n.name)("roles", roles)("flags", flags);
+		// backdrop_alpha: how dark a picker panel makes the screen behind it (0: not at all).
+		return Json("theme", n.name)("roles", roles)("flags", flags)("backdrop_alpha", n.theme.backdrop_alpha);
 	}
 	return String();
 }

@@ -88,15 +88,57 @@ struct Theme {
 	ThemeRole exit_text;         // session name in the exit summary
 	ThemeRole exit_muted;        // session id and reopen command in the exit summary
 
+	// Picker panels (themes with picker_panels): the shared panel of the slash popup and the
+	// provider and model pickers (Picker.h).
+	ThemeRole picker_bg;            // panel paper
+	ThemeRole picker_title;         // "Select model"
+	ThemeRole picker_text;          // item names
+	ThemeRole picker_muted;         // "esc", the "Search" placeholder, details, shortcuts, hint keys
+	ThemeRole picker_section;       // section headings
+	ThemeRole picker_selected_bg;   // the selection bar, paper
+	ThemeRole picker_selected_text; // the selection bar, text (and the current-item dot on it)
+	ThemeRole picker_ok;            // "✓" before a ready item (a provider with a key)
+	ThemeRole picker_border;        // the side bars of the slash popup
+
+	// Composer panel (themes with composer_panel): the bar and the mode word share the mode's role.
+	ThemeRole composer_bg;       // panel paper (and the ink of its bottom edge)
+	ThemeRole composer_screen;   // paper of the composer's margins and edge (Null: the window's)
+	ThemeRole composer_variant;  // reasoning effort after the model in the mode line
+	ThemeRole mode_code;
+	ThemeRole mode_ask;
+	ThemeRole mode_debug;
+	ThemeRole mode_orchestrator;
+	ThemeRole mode_plan;
+	ThemeRole mode_shell;        // '!' shell mode
+	ThemeRole divider;           // "──── Compaction ────" in the transcript
+
+	// Toasts (themes with toasts) and the transcript selection (themes with copy_on_select).
+	ThemeRole toast_bg;
+	ThemeRole toast_bar;         // the side bars of an info toast
+	ThemeRole toast_text;
+	ThemeRole selection_bg;      // selected transcript text, paper
+	ThemeRole selection_text;    // selected transcript text, ink
+
 	// Presentation flags, values of the same table (code never asks for a theme name).
 	bool markdown_literal = true;    // assistant Markdown as typed (Task28) instead of styled
 	bool collapsible_blocks = false; // Thought and tool output as +/- blocks
 	bool message_panels = false;     // user panels with a left bar, assistant footers, message times option
 	bool scanner = false;            // working scanner in the input bar while a turn runs
+	bool picker_panels = false;      // the shared Picker panel for the slash popup and the provider/model
+	                                 // pickers (off: noctium's popup boxes)
+	bool composer_panel = false;     // the composer as a panel with a mode bar: Tab modes, '!' shell
+	                                 // mode, the '/' popup (off: noctium's plain Input pane)
+	bool toasts = false;             // notices in the top-right corner
+	bool copy_on_select = false;     // a mouse selection in the transcript is copied (OSC 52 or the
+	                                 // platform clipboard) and shown inverted
+	// Black over the background behind a picker panel, 0..255 (0 = no dimming); a value of the
+	// same table, like the flags.
+	int  backdrop_alpha = 0;
 };
 
 const Theme&   ActiveTheme();
 bool           SelectTheme(const String& name);
+String         ActiveThemeName();
 Vector<String> ThemeNames();
 // Every role of a theme with its name, in table order (for --dump-theme).
 void           VisitThemeRoles(const Theme& theme, Function<void(const char *, const ThemeRole&)> fn);

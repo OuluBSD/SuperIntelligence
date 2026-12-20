@@ -1,4 +1,5 @@
 #include "StartFlow.h"
+#include "Picker.h"
 #ifdef PLATFORM_POSIX
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -76,6 +77,14 @@ bool StoreVendorKey(AgentConfig& config, int vendor, const String& key, String& 
 	config.api_key = String("${file:") + v.key_file + "}";
 	config.provider_endpoint = v.endpoint;
 	return AuthStore::SaveSettings(config, error);
+}
+
+Vector<bool> VendorKeys()
+{
+	Vector<bool> keys;
+	for(int i = 0; i < StartVendorCount(); i++)
+		keys.Add(HasVendorKey(i));
+	return keys;
 }
 
 bool HasVendorKey(int vendor)
@@ -336,7 +345,10 @@ bool RunStartFlowUi()
 {
 	PopupBackdrop backdrop;
 	backdrop.Open();
-	bool ok = RunStartFlow([](const PopupSpec& spec) { return RunPopup(spec); });
+	// Themes with picker_panels show the vendor and model choosers as pickers.
+	bool ok = RunStartFlow([](const PopupSpec& spec) {
+		return RunPopupOrPicker(spec, [](const PopupSpec& s) { return RunPopup(s); }, VendorKeys());
+	});
 	backdrop.Close();
 	return ok;
 }
