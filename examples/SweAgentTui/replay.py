@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Capture two deterministic fake-agent terminal interactions in private tmux servers."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shlex
@@ -25,23 +26,55 @@ parser.add_argument('--config', action='store_true',
                     help='walk the noctium configuration menus at 104x54: LLM config, model chooser, preferences, security')
 parser.add_argument('--tools', action='store_true',
                     help='walk tool approvals at 104x54: approve, deny, then Security approvals off')
+parser.add_argument('--noctium-flow', action='store_true',
+                    help='walk the whole noctium flow in one run at 104x54, from the welcome popup to ESC quit')
+parser.add_argument('--theme', choices=('noctium', 'kilo'),
+                    help='run the app with this theme (truecolor); color checks read its roles from --dump-theme')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view, args.config, args.tools)) > 1:
+        args.thread_view, args.config, args.tools, args.noctium_flow)) > 1:
     parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view, '
-                 '--config and --tools are separate cases')
-WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools
+                 '--config, --tools and --noctium-flow are separate cases')
+WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow
+# The noctium flow always names its theme (noctium by default).
+THEME = args.theme or ('noctium' if args.noctium_flow else None)
 WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
 binary = args.binary.resolve(strict=True)
+# The one role table: the expected colors and attributes of the theme in use, as the
+# binary exports them. No colors are written here per theme.
+ROLES = json.loads(subprocess.check_output([str(binary), '--dump-theme', THEME or 'noctium'],
+                                           stdin=subprocess.DEVNULL))['roles']
+# The noctium captures are references only for the noctium theme.
+COMPARE = args.captures.is_dir() and (THEME or 'noctium') == 'noctium'
+NO_COMPARE = (f'captures not found at {args.captures}; comparison skipped' if not args.captures.is_dir() else
+              f'theme {THEME}: the noctium captures are no reference for it; comparison skipped')
+
+
+def role_color(role, layer):
+    # The SGR color a role paints as decoded by apply_sgr: palette slots as SGR 30-37/90-97
+    # (paper 40-47/100-107), RGB as '#rrggbb' (truecolor), Null as the terminal default.
+    color = ROLES[role]['color']
+    if color is None:
+        return 39 if layer == 'fg' else 49
+    if color.startswith('slot:'):
+        n = int(color[5:])
+        return (30 if layer == 'fg' else 40) + n if n < 8 else (90 if layer == 'fg' else 100) + n - 8
+    return color
+
+
+def role_cell(ink, paper):
+    # The (fg, bg, bold, italic, underline) a cell painted with these roles carries.
+    r = ROLES[ink]
+    return (role_color(ink, 'fg'), role_color(paper, 'bg') if paper else 49, r['bold'], r['italic'], r['underline'])
 root = Path(tempfile.mkdtemp(prefix='sweagent-tui-replay-'))
 # The thread view replay starts in a git repository that both runs share, so the
 # detected path (and the linked workspace in the title) is the same in both trees.
 repo = root / 'repo'
-if args.thread_view:
+if args.thread_view or args.noctium_flow:
     repo.mkdir()
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
 # The model ids of noctium's OpenRouter chooser (150536.201, 150620.467), used as the
@@ -71,30 +104,239 @@ MODELS = [
 # First-time popups of the thread view, dismissed for the replays that predate them.
 THREAD_VIEW_HELP = ['thread-view', 'thread-started', 'running-commands', 'workspace-intro']
 
+NAME_BOX = b'Enter new thread name (ESC to cancel):'
+SEARCH_BOX = b'Search threads (case-sensitive, ESC to cancel):'
+CONFIG_MENU = (b'LLM config', b'Preferences', b'Security', b'Back')
+TV_TIPS = b'This is the thread view:'
+TV_TITLE = b'Thread: testi | workspace: (not configured)'
+TOKENS1 = b'[tokens:{in:2.23K out:12}]'
+tokens2 = b'[tokens:{in:6.70K out:36}]'
+answer2 = b"I couldn't run `ls`: tools are not enabled in this build yet."
 
-def navigation_cells(ansi_line):
-    # Noctium's saved cyan-row reference uses SGR 30 for labels, 31 for
-    # shortcut cells and 46 for paper. Start with the inherited row colors.
-    text = ansi_line.decode('utf-8')
-    fg, bg, cells = 30, 46, []
-    for part in re.split(r'(\x1b\[[0-9;]*m)', text):
-        if part.startswith('\x1b['):
-            for value in (int(x or '0') for x in part[2:-1].split(';')):
-                if value in (30, 31, 39): fg = value
-                elif value in (46, 49): bg = value
-                elif value == 0: fg, bg = 39, 49
+
+# Theme-aware color checks of the flow: (step, [(row, text, ink role, paper role)]).
+_LIST = [(0, 'Thread#', 'table_header_text', 'table_header_bg'), (53, 'Nav:', 'nav_text', 'nav_bg'),
+         (53, '↑', 'nav_key', 'nav_bg')]
+_VIEW = [(0, 'Thread: testi', 'header_text', 'header_bg'), (47, 'What can I help with?', 'status_text', 'status_bg'),
+         (53, 'Nav:', 'nav_text', 'nav_bg'), (53, 'Ctrl-d', 'nav_key', 'nav_bg')]
+FLOW_ROLE_CHECKS = [
+    (0, [(24, 'Welcome to SweAgent.', 'popup_text', 'popup_bg'), (23, '┌──', 'popup_border', 'popup_bg')]),
+    (1, [(24, 'Choose an LLM vendor:', 'popup_text', 'popup_bg')]),
+    (6, [(27, '*****', 'input_text', 'popup_bg')]),
+    (10, _LIST),
+    (14, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
+    (16, _VIEW),
+    (17, _VIEW + [(48, 'hello world!', 'composer_text', None)]),
+    (20, _VIEW + [(1, 'You:', 'user_label', None), (2, 'hello world!', 'text', None),
+                  (4, 'Octium:', 'assistant_label', None), (5, 'Hello world! How can I help?', 'assistant_text', None)]),
+    (29, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
+    (61, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
+]
+
+
+_DIALOGUE = ('tool answer', 'history focus', 'workspace intro', 'workspace chooser')
+
+
+def flow_reason(screen, row):
+    # Why a row of the flow differs from its noctium capture: 'deliberate: ...' (a SweAgent
+    # choice), 'reference: ...' (the capture shows another moment), 'gap: ...' (a known
+    # difference still open); None: unexplained, which fails the replay.
+    y, state, ours, theirs = row[:4]
+    if y == HEIGHT - 1:
+        # The footer ends with the program name; noctium's version text is longer (and clipped).
+        mine = ours.removesuffix('SweAgent').rstrip()
+        cut = theirs.find(' octium-v0')
+        if mine == (theirs[:cut] if cut >= 0 else theirs).rstrip():
+            return 'deliberate: SweAgent name in the footer'
+        if screen in _DIALOGUE:
+            return 'reference: other dialogue (token totals)'
+        if screen == 'thinking':
+            return "reference: the capture is the second turn's Thinking (the first turn's was not captured)"
+        return None
+    if screen == 'welcome':
+        return 'deliberate: SweAgent name (the box is two cells wider)'
+    if screen == 'vendor':
+        return "deliberate: SweAgent's default vendor OpenRouter has the * (noctium's current vendor: OpenAI)"
+    if screen == 'key typed':
+        return 'deliberate: masked key (noctium echoes it; the capture is redacted)'
+    if screen == 'thinking':
+        return "reference: the capture is the second turn's Thinking (the first turn's was not captured)"
+    if y == 1 and theirs.startswith('│        1 │     idle │') and ours.startswith('│        1 │     idle │'):
+        return 'deliberate: times from the fake clock'
+    if 'Reasoning effort (low/medium/high) [default]' in ours:
+        return "deliberate: SweAgent's default effort ([default]) before Medium is picked"
+    if 'Require approvals for running shell commands [on]' in ours:
+        return "deliberate: SweAgent's default (approvals on) before the toggle"
+    if screen == 'running commands':
+        if y in (9, 10):
+            return 'deliberate: SweAgent shows the tool call in the history'
+        if 23 <= y <= 30:
+            return 'deliberate: no sandbox texts'
+        if y == 47 and re.sub(r'\d+s', 'Ns', ours) == re.sub(r'\d+s', 'Ns', theirs):
+            return 'deliberate: fake clock (the fake provider answers at once)'
+    if screen in _DIALOGUE:
+        if screen == 'workspace intro' and 23 <= y <= 30 and y != 21:
+            return 'deliberate: no clone, no sandbox texts'
+        if screen == 'workspace chooser' and y == 24:
+            return "reference: the replay's repository path"
+        if y < 47:
+            return ("reference: other dialogue (noctium's sandbox runner was missing, 145834.280, and a third "
+                    "exchange followed, 150046.825); SweAgent also shows the tool call and result")
+    return None
+
+
+
+def screen_diffs(ours, capture):
+    # Per row of a whole screen: (row, 'match' | 'text-diff' | 'color-diff', our text,
+    # noctium text, first differing column).
+    mine = screen_cells(ours.decode('utf-8'))
+    theirs = screen_cells(capture.read_text(encoding='utf-8', errors='replace'))
+    out = []
+    for y in range(HEIGHT):
+        a = mine[y] if y < len(mine) else []
+        b = theirs[y] if y < len(theirs) else []
+        a = (a + [(' ', 39, 49)] * WIDTH)[:WIDTH]; b = (b + [(' ', 39, 49)] * WIDTH)[:WIDTH]
+        ta, tb = ''.join(x[0] for x in a), ''.join(x[0] for x in b)
+        if ta != tb:
+            out.append((y, 'text-diff', ta.rstrip(), tb.rstrip(), next(x for x in range(WIDTH) if a[x][0] != b[x][0])))
+        elif a != b:
+            x = next(x for x in range(WIDTH) if a[x] != b[x])
+            out.append((y, 'color-diff', ta.rstrip(), tb.rstrip(), x, a[x][1:], b[x][1:]))
         else:
-            cells.extend((c, fg, bg) for c in part)
-    return cells
+            out.append((y, 'match', ta.rstrip(), tb.rstrip(), None))
+    return out
+
+
+def thread_view_steps(run_text):
+    # The thread view walk shared by --thread-view and --noctium-flow: from the empty
+    # list through the first answer to the "Running commands:" popup of a tool call.
+    run = run_text.encode() if isinstance(run_text, str) else run_text
+    return [
+        (None, b'Quit:ESC', (b'Thread#',), ()),
+        ('n', NAME_BOX, (), ()),
+        ('TEXT:testi', NAME_BOX, (b'testi',), ()),
+        ('Enter', b"You've made your first thread.", (), (), 'testi'),
+        ('Enter', b'Archive:a', (('idle', 'testi'),), (b"You've made",), 'testi'),
+        # +5: open the thread: title bar and the tips popup.
+        ('Enter', TV_TIPS, (TV_TITLE, b'What can I help with?', b'FocusHistory:ESC'), (b'Thread#',)),
+        # +6: OK: the empty thread view.
+        ('Enter', b'FocusHistory:ESC', (TV_TITLE, b'What can I help with?'), (TV_TIPS, b'tokens')),
+        ('TEXT:hello world!', b'hello world!', (b'What can I help with?',), ()),
+        # +8: Ctrl-D sends; the text stays in the input pane while the popup shows.
+        ('C-d', b'Thread started.', (b'hello world!',), ()),
+        # +9: OK: the held fake provider is thinking.
+        ('Enter', b'Thinking(0s)...', (b'You:', b'hello world!', b'[time:0s req:1 tools:0]'), (b'Thread started.',)),
+        # +10: F6 releases the fake provider: the answer and the token counter.
+        ('F6', TOKENS1, (b'Octium:', b'Hello world! How can I help?', b'What can I help with?'), (b'Thinking',)),
+        ('TEXT:' + run.decode(), run, (), ()),
+        # +12: the tool call shows the first-time "Running commands:" popup.
+        ('C-d', b'Running commands:', (b'without a sandbox',), (b'Thread started.',)),
+    ]
+
+
+def config_walk(state):
+    # The configuration walk shared by --config and --noctium-flow (from the thread
+    # list with the one thread testi in `state`): LLM config, the model chooser with
+    # search, Preferences, Security, back to the list.
+    prefs = b'Preferences:'
+    menu = CONFIG_MENU
+    return [
+        # +0: c: Configuration; Enter: LLM config with the current values.
+        ('c', b'Configuration:', menu, ()),
+        ('Enter', b'LLM config:', (b'Vendor [openrouter]', b'Model [openai/gpt-6.1-terra]', b'API key [set]'), ()),
+        ('Down', b'LLM config:', (), ()),
+        # +3: the tall model chooser; Up wraps to the end of the list.
+        ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
+        ('Up', b'x-ai/grok-4', (b'openai/gpt-6.1-terra*', b'google/gemini-3.1-pro-preview'), (b'anthropic/',)),
+        ('Up', b'x-ai/grok-4', (), ()),
+        # +6: type-to-search: "luna" leaves the two luna models.
+        ('TEXT:luna', b'Search: luna', (b'openai/gpt-5.6-luna', b'openai/gpt-6-luna'), (b'x-ai/grok-4', b'terra')),
+        ('Down', b'Search: luna', (), ()),
+        ('Enter', b'Model [openai/gpt-6-luna]', (b'Vendor [openrouter]',), (b'Choose a',)),
+        ('Up', b'Model [openai/gpt-6-luna]', (), ()),
+        ('Enter', b'Configuration:', menu, (b'LLM config:',)),
+        ('Down', b'Configuration:', (), ()),
+        # +12: Preferences, the yes/no question (No is the current value) and the effort popup.
+        ('Enter', prefs, (b'Reasoning effort (low/medium/high) [default]', b'Text wrapping in frames [word]'), ()),
+        ('Enter', b'Summarize dialogue when continuing threads?', (b'Yes', b'No'), (prefs,)),
+        ('Enter', prefs, (b'Summarize dialogue when continuing threads [off]',), (b'Yes',)),
+        ('Down', prefs, (), ()),
+        ('Enter', b'Reasoning effort:', (b'Low', b'Medium (default)', b'High'), (prefs,)),
+        ('Down', b'Reasoning effort:', (), ()),
+        ('Enter', b'Reasoning effort (low/medium/high) [medium]', (), (b'Reasoning effort:',)),
+        ('Up', prefs, (), ()),
+        ('Enter', b'Configuration:', menu, (prefs,)),
+        ('Down', b'Configuration:', (), ()),
+        ('Down', b'Configuration:', (), ()),
+        # +23: Security; Enter toggles the approvals row (SweAgent's default: on).
+        ('Enter', b'Security:', (b'Require approvals for running shell commands [on]',
+                                 b'Enable audit logging (logs prompts/tool use) [on]'), ()),
+        ('Enter', b'Require approvals for running shell commands [off]', (), ()),
+        ('Up', b'Security:', (), ()),
+        ('Enter', b'Configuration:', menu, (b'Security:',)),
+        ('Up', b'Configuration:', (), ()),
+        ('Enter', b'Quit:ESC', ((state, 'testi'),), (b'Configuration:',), 'testi'),
+    ]
+
+
+# The config walk's capture cases: (name, step from the walk start, capture, rows, strict rows, columns).
+_MENU_ROWS, _CHOOSER_ROWS, _PREFS_ROWS = range(23, 31), range(2, 53), range(21, 33)
+_NOT25 = [y for y in _PREFS_ROWS if y != 25]
+CONFIG_CASES = [
+    ('configuration', 0, '150456.958', _MENU_ROWS, _MENU_ROWS, None),
+    ('llm config', 1, '150514.968', _MENU_ROWS, _MENU_ROWS, None),
+    ('model chooser', 3, '150536.201', _CHOOSER_ROWS, _CHOOSER_ROWS, None),
+    ('model chooser top border', 3, '150536.201', (1,), (), range(30, 73)),
+    ('model chooser wrapped to the end', 4, '150620.467', _CHOOSER_ROWS, _CHOOSER_ROWS, None),
+    ('model chooser up', 5, '150621.514', _CHOOSER_ROWS, _CHOOSER_ROWS, None),
+    ('llm config new model', 8, '150622.579', _MENU_ROWS, _MENU_ROWS, None),
+    ('configuration after back', 10, '150645.784', _MENU_ROWS, _MENU_ROWS, None),
+    ('configuration preferences focused', 11, '150646.312', _MENU_ROWS, _MENU_ROWS, None),
+    ('preferences', 12, '150656.116', _PREFS_ROWS, _NOT25, None),
+    ('summarize question', 13, '150741.436', range(2, 52), range(2, 52), None),
+    ('preferences after no', 14, '150759.887', _PREFS_ROWS, _NOT25, None),
+    ('preferences effort focused', 15, '150806.566', _PREFS_ROWS, _NOT25, None),
+    ('effort popup', 16, '150807.093', range(23, 30), range(23, 30), None),
+    ('effort medium focused', 17, '150837.344', range(23, 30), range(23, 30), None),
+    ('preferences after medium', 18, '150838.380', _PREFS_ROWS, _PREFS_ROWS, None),
+    ('preferences back focused', 19, '150841.464', _PREFS_ROWS, _PREFS_ROWS, None),
+    ('configuration from preferences', 20, '150841.985', _MENU_ROWS, _MENU_ROWS, None),
+    ('configuration preferences', 21, '150842.506', _MENU_ROWS, _MENU_ROWS, None),
+    ('configuration security focused', 22, '150843.028', _MENU_ROWS, _MENU_ROWS, None),
+    ('security default', 23, '150843.549', range(23, 30), (23, 24, 25, 27, 28, 29), None),
+    ('security approvals off', 24, '150843.549', range(23, 30), range(23, 30), None)]
+
+
+# --noctium-flow: (name, flow step, noctium capture) for every state with a capture.
+FLOW_CAPTURES = [
+    ('welcome', 0, '143653.173'), ('vendor', 1, '143803.339'), ('key prompt', 5, '144644.039'),
+    ('key typed', 6, '144914.574'), ('help', 9, '144951.240'), ('empty list', 10, '145318.288'),
+    ('name popup', 11, '145420.887'), ('name typed', 12, '145436.901'), ('first-thread tips', 13, '145447.208'),
+    ('one thread', 14, '145524.576'), ('thread view tips', 15, '145557.806'), ('empty thread view', 16, '145627.197'),
+    ('typed input', 17, '145636.530'), ('thread started', 18, '145706.421'), ('thinking', 19, '145801.195'),
+    ('answer', 20, '145725.685'), ('run typed', 21, '145752.410'), ('running commands', 22, '145803.858'),
+    ('tool answer', 24, '145834.280'), ('history focus', 25, '150238.459'), ('workspace intro', 26, '150241.036'),
+    ('workspace chooser', 27, '150329.890'), ('list after thread', 29, '150412.713'),
+] + [(name, 30 + step, stamp) for name, step, stamp, *_ in CONFIG_CASES if name != 'model chooser top border'] + [
+    ('search popup', 59, '150917.890'), ('search typed', 60, '150920.473'), ('search result', 61, '150948.171'),
+    ('search left', 62, '151006.640'),
+]
+
+
+def navigation_cells(ansi, row):
+    # (char, fg, bg) cells of one row of a whole capture (the SGR state carries across rows).
+    return screen_cells(ansi.decode('utf-8'))[row]
 
 
 def expected_navigation_prefix(width):
-    # From the matched Noctium focus-history capture; truncate at pane edge.
-    segments = [('Nav:', 30), ('↑', 31), ('/', 30), ('↓', 31), ('/', 30),
-                ('→', 31), ('/', 30), ('←', 31), ('/', 30), ('PgUp', 31),
-                ('/', 30), ('PgDn', 31), ('/', 30), ('Home', 31), ('/', 30),
-                ('End', 31), (' Send:', 30), ('Ctrl-d', 31)]
-    return [(c, fg, 46) for value, fg in segments for c in value][:width]
+    # From the matched Noctium focus-history capture; truncate at pane edge. The colors
+    # are the theme's nav_text, nav_key and nav_bg roles (noctium: SGR 30, 31 and 46).
+    text, key, paper = role_color('nav_text', 'fg'), role_color('nav_key', 'fg'), role_color('nav_bg', 'bg')
+    segments = [('Nav:', text), ('↑', key), ('/', text), ('↓', key), ('/', text),
+                ('→', key), ('/', text), ('←', key), ('/', text), ('PgUp', key),
+                ('/', text), ('PgDn', key), ('/', text), ('Home', key), ('/', text),
+                ('End', key), (' Send:', text), ('Ctrl-d', key)]
+    return [(c, fg, paper) for value, fg in segments for c in value][:width]
 
 
 def apply_sgr(seq, fg, bg):
@@ -153,6 +395,75 @@ def screen_cells(ansi):
     return rows
 
 
+def styled_cells(ansi):
+    # (char, fg, bg, bold, italic, underline) rows of a whole capture; the SGR state
+    # carries across rows as in screen_cells.
+    fg, bg, bold, italic, underline, rows = 39, 49, False, False, False, []
+    for row in ansi.split('\n'):
+        row = re.sub(r'[ \t]*\t$', '', row)
+        cells = []
+        for part in re.split(r'(\x1b\[[0-9;]*m)', row):
+            if part.startswith('\x1b['):
+                fg, bg = apply_sgr(part, fg, bg)
+                values = [int(x or '0') for x in part[2:-1].split(';')]
+                i = 0
+                while i < len(values):
+                    v = values[i]; i += 1
+                    if v in (38, 48) and i < len(values):
+                        i += 4 if values[i] == 2 else 2
+                    elif v == 0: bold = italic = underline = False
+                    elif v == 1: bold = True
+                    elif v == 3: italic = True
+                    elif v == 4: underline = True
+                    elif v == 22: bold = False
+                    elif v == 23: italic = False
+                    elif v == 24: underline = False
+            else:
+                for c in part:
+                    if c == '\t':
+                        cells.extend((' ', fg, bg, bold, italic, underline) for _ in range(8 - len(cells) % 8))
+                    else:
+                        cells.append((c, fg, bg, bold, italic, underline))
+        rows.append(cells)
+    return rows
+
+
+def check_roles(name, ansi, checks):
+    # Theme-aware color checks: each (row, text, ink role, paper role) says that the
+    # first occurrence of `text` on that row (None: the row's first cell) is painted
+    # with the roles' colors and attributes. Returns report lines and failures.
+    rows = styled_cells(ansi.decode('utf-8'))
+    report, failed = [], []
+    for y, text, ink, paper in checks:
+        line = ''.join(c[0] for c in rows[y]) if y < len(rows) else ''
+        at = 0 if text is None else line.find(text)
+        if at < 0:
+            failed.append(f'{name}: row {y} has no {text!r}'); continue
+        span = rows[y][at:at + (1 if text is None else len(text))]
+        want = role_cell(ink, paper)
+        bad = [c for c in span if c[0] != ' ' and c[1:] != want]
+        state = 'match' if not bad else 'differs'
+        report.append(f'{name} row {y} {text or "first cell"!r}: {ink}/{paper or "-"} {state}' +
+                      (f' (want {want}, got {bad[0][1:]})' if bad else ''))
+        if bad: failed.append(report[-1])
+    return report, failed
+
+
+def foreign_colors(result):
+    # Colors on any captured screen that no theme role gives (in either layer).
+    allowed = {39, 49}
+    for role in ROLES:
+        allowed |= {role_color(role, 'fg'), role_color(role, 'bg')}
+    found = {}
+    for path in sorted(result.glob('*.ansi')):
+        for row in styled_cells(path.read_text(encoding='utf-8')):
+            for cell in row:
+                for color in cell[1:3]:
+                    if color not in allowed:
+                        found.setdefault(color, path.name)
+    return found
+
+
 def compare_with_capture(name, ours, capture, rows, strict_rows, columns=None, carry=False):
     # Per-cell text and SGR colors of some rows against a noctium capture.
     # `columns` limits the comparison (for example the footer without its
@@ -199,11 +510,12 @@ def row_has(screen, state, name):
 
 
 def selected_name(ansi):
-    # Name of the thread row painted with the noctium cursor paper (SGR 46).
+    # Name of the thread row painted with the theme's cursor paper (noctium: SGR 46).
+    paper = role_color('table_cursor_bg', 'bg')
     for cells in screen_cells(ansi.decode('utf-8'))[1:HEIGHT - 1]:
         text = ''.join(c for c, _, _ in cells)
         at = text.rfind('│ ')
-        if at >= 0 and text.startswith('│') and len(cells) > at + 2 and cells[at + 2][2] == 46:
+        if at >= 0 and text.startswith('│') and len(cells) > at + 2 and cells[at + 2][2] == paper:
             return text[at + 2:].rstrip()
     return None
 
@@ -248,13 +560,13 @@ for run in (1, 2):
     home = work / 'home'
     dump.mkdir(parents=True)
     home.mkdir()
-    if not (args.start_flow or args.thread_view):
+    if not (args.start_flow or args.thread_view or args.noctium_flow):
         (home / '.sweagent').mkdir()
         dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config or args.tools else [])
         if args.tools:  # the tools replay shows "Running commands:" before the first approval
             dismissed.remove('running-commands')
         (home / '.sweagent' / 'sweagenttui.json').write_text('{"dismissed_help":%s}' % str(dismissed).replace("'", '"'))
-    if args.start_flow or args.config:
+    if args.start_flow or args.config or args.noctium_flow:
         (home / 'openrouter-models.txt').write_text('\n'.join(MODELS) + '\n')
     if args.config:
         # The captured state: OpenRouter with a key and openai/gpt-6.1-terra. Effort and
@@ -268,8 +580,11 @@ for run in (1, 2):
     # The tools replay's session workspace: the same folder in both runs (the approval
     # popup shows it); the app deletes it when it exits.
     tools_work = root / 'tools-work'
-    if args.tools:
+    if args.tools or args.noctium_flow:
         tools_work.mkdir(exist_ok=True)
+    if args.noctium_flow:  # what noctium's `ls` listed in its sandbox home (150046.825)
+        for name in ('shared', 'tmp'):
+            (tools_work / name).mkdir(exist_ok=True)
     sock = f'sweagent-replay-{os.getpid()}-{run}'
     try:
         # UPP_TUI_STRICT_FONTS=0: since BazaarCore 1740fc6 a font that is not
@@ -281,9 +596,12 @@ for run in (1, 2):
         # TZ=UTC: thread times are local times of a fixed fake clock.
         launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') +
-                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  # A named theme runs in truecolor, so RGB roles reach the capture as given.
+                  (' UPP_TUI_COLORS=truecolor' if THEME else '') +
+                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
-                  (' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
+                  (' --theme ' + THEME if THEME else '') +
+                  (' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -292,7 +610,7 @@ for run in (1, 2):
             command = ('cd ' + shlex.quote(str(work)) + ' && ' + launch(1) + '; a=$?; ' + launch(2) + '; b=$?; ' + launch(3) +
                        '; printf "%s %s %s\\n" "$a" "$b" "$?" >' + shlex.quote(str(work / 'exit-code')))
         else:
-            command = ('cd ' + shlex.quote(str(repo if args.thread_view else work)) + ' && ' + launch(1) +
+            command = ('cd ' + shlex.quote(str(repo if args.thread_view or args.noctium_flow else work)) + ' && ' + launch(1) +
                        '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
         tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', str(WIDTH), '-y', str(HEIGHT), 'sleep 60')
         tmux(sock, 'set-option', '-g', 'status', 'off')
@@ -440,39 +758,14 @@ for run in (1, 2):
                 ('F4', b'Quit:ESC', (('idle', 'testi'),), (), 'testi'),
             ]
         elif args.thread_view:
-            name_box = b'Enter new thread name (ESC to cancel):'
-            tips = b'This is the thread view:'
-            title = b'Thread: testi | workspace: (not configured)'
-            tokens1 = b'[tokens:{in:2.23K out:12}]'
-            tokens2 = b'[tokens:{in:6.70K out:36}]'
-            answer2 = b"I couldn't run `ls`: tools are not enabled in this build yet."
-            steps = [
-                (None, b'Quit:ESC', (b'Thread#',), ()),
-                ('n', name_box, (), ()),
-                ('TEXT:testi', name_box, (b'testi',), ()),
-                ('Enter', b"You've made your first thread.", (), (), 'testi'),
-                ('Enter', b'Archive:a', (('idle', 'testi'),), (b"You've made",), 'testi'),
-                # 5: open the thread: title bar and the tips popup.
-                ('Enter', tips, (title, b'What can I help with?', b'FocusHistory:ESC'), (b'Thread#',)),
-                # 6: OK: the empty thread view.
-                ('Enter', b'FocusHistory:ESC', (title, b'What can I help with?'), (tips, b'tokens')),
-                ('TEXT:hello world!', b'hello world!', (b'What can I help with?',), ()),
-                # 8: Ctrl-D sends; the text stays in the input pane while the popup shows.
-                ('C-d', b'Thread started.', (b'hello world!',), ()),
-                # 9: OK: the held fake provider is thinking.
-                ('Enter', b'Thinking(0s)...', (b'You:', b'hello world!', b'[time:0s req:1 tools:0]'), (b'Thread started.',)),
-                # 10: F6 releases the fake provider: the answer and the token counter.
-                ('F6', tokens1, (b'Octium:', b'Hello world! How can I help?', b'What can I help with?'), (b'Thinking',)),
-                ('TEXT:Please run ls in shell', b'Please run ls in shell', (), ()),
-                # 12: the fake tool call shows the first-time "Running commands:" popup.
-                ('C-d', b'Running commands:', (b'without a sandbox',), (b'Thread started.',)),
+            steps = thread_view_steps(b'Please run ls in shell') + [
                 ('Enter', answer2, (tokens2, b'Tool call shell'), (b'Running commands:',)),
                 # 14: Esc: History focus and its footer.
                 # The counter is clipped at the right edge, as in noctium (150238.459).
-            ('Escape', b'Rename:n', (b'FocusInput:i Workspace:w Rename:n Back:ESC [tokens:{in:6.70K',), (b'FocusHistory',)),
-                ('n', name_box, (b'testi',), ()),
-                ('TEXT:renamed', name_box, (b'renamed',), ()),
-                ('Enter', b'Thread: renamed | workspace: (not configured)', (), (name_box,)),
+                ('Escape', b'Rename:n', (b'FocusInput:i Workspace:w Rename:n Back:ESC [tokens:{in:6.70K',), (b'FocusHistory',)),
+                ('n', NAME_BOX, (b'testi',), ()),
+                ('TEXT:renamed', NAME_BOX, (b'renamed',), ()),
+                ('Enter', b'Thread: renamed | workspace: (not configured)', (), (NAME_BOX,)),
                 # 18: w: the workspace intro, then the repository chooser.
                 ('w', b'Workspace intro:', (b'no clone, no sandbox',), ()),
                 ('Enter', b'A git repository was detected', (str(repo).encode(), b'Yes, use it', b'No, choose another'), ()),
@@ -522,51 +815,53 @@ for run in (1, 2):
                 ('Escape', b'Rename:n', (), ()),
                 ('Escape', b'Quit:ESC', (('idle', 'tools'),), (b'Thread: tools',), 'tools'),
             ]
+        elif args.noctium_flow:
+            # The user's order through the noctium captures, in one run of the app.
+            stars = b'*' * len(FAKE_KEY)
+            ask = b'Run this shell command?'
+            steps = [
+                # 0: the start flow without a key: welcome, vendor, key, model, help.
+                (None, b'Welcome to SweAgent.', (b'Continue', b'Quit'), (b'Thread#',)),
+                ('Enter', b'Choose an LLM vendor:', (b'Anthropic', b'Google', b'OpenAI', b'OpenRouter*'), (b'Welcome',)),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Down', b'Choose an LLM vendor:', (), ()),
+                ('Enter', b'Enter your OpenRouter API key (ESC to cancel):', (b'Please visit https://openrouter.ai/keys',), ()),
+                ('TEXT:' + FAKE_KEY, stars, (), (FAKE_KEY.encode(),)),
+                # 7: the model step (noctium has none); search picks noctium's model.
+                ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5',), (stars,)),
+                ('TEXT:6.1-terra', b'Search: 6.1-terra', (b'openai/gpt-6.1-terra',), (b'anthropic/',)),
+                ('Enter', b'Threads are saved conversations.', (b'OK', b"Don't show again"), (b'Choose a',)),
+                # 10: OK: the empty list; from here the thread view walk.
+                ('Enter', b'Quit:ESC', (b'Thread#',), (b'Threads are saved',)),
+            ] + thread_view_steps('Please run "ls" in shell')[1:] + [
+                # 23: after the hint, the approval popup (noctium runs it in its sandbox unasked).
+                ('Enter', ask, (b'$ ls', b'Thread: testi', b'Directory: ' + str(tools_work).encode(), b'Yes, run it'),
+                 (b'Running commands:',)),
+                # 24: Yes, run it: the real `ls` of the session workspace (the runtime folder, the catalog,
+                # shared and tmp) and the answer with it.
+                ('Enter', b'Command output: agent-runtime', (b'Tool result [tools-call-1]: agent-runtime', b'shared\ntmp', b'What can I help with?'), (ask,)),
+                # 25: Esc: History focus; w: the workspace intro and the repository chooser.
+                ('Escape', b'Rename:n', (b'FocusInput:i Workspace:w Rename:n Back:ESC',), (b'FocusHistory',)),
+                ('w', b'Workspace intro:', (b'no clone, no sandbox',), ()),
+                ('Enter', b'A git repository was detected', (str(repo).encode(), b'Yes, use it', b'No, choose another'), ()),
+                ('Enter', b'Thread: testi | workspace: ' + str(repo).encode(), (), (b'A git repository',)),
+                # 29: Esc: back to the list.
+                ('Escape', b'Quit:ESC', (('idle', 'testi'),), (b'Thread: testi',), 'testi'),
+            ] + config_walk('idle') + [
+                # 59: / search "test", Enter, ESC leaves the search; the final ESC quits.
+                ('/', SEARCH_BOX, (), ()),
+                ('TEXT:test', SEARCH_BOX, (b'test',), ()),
+                ('Enter', b'Exit Search:ESC', (('idle', 'testi'),), (b'New:n', SEARCH_BOX), 'testi'),
+                ('Escape', b'Quit:ESC', (('idle', 'testi'),), (b'Exit Search',), 'testi'),
+            ]
         elif args.config:
-            name_box = b'Enter new thread name (ESC to cancel):'
-            menu = (b'LLM config', b'Preferences', b'Security', b'Back')
-            prefs = b'Preferences:'
             steps = [
                 (None, b'Quit:ESC', (b'Thread#',), ()),
-                ('n', name_box, (), ()),
-                ('TEXT:testi', name_box, (b'testi',), ()),
-                ('Enter', b'Archive:a', (('idle', 'testi'),), (name_box,), 'testi'),
-                # 4: c: Configuration; Enter: LLM config with the current values.
-                ('c', b'Configuration:', menu, ()),
-                ('Enter', b'LLM config:', (b'Vendor [openrouter]', b'Model [openai/gpt-6.1-terra]', b'API key [set]'), ()),
-                ('Down', b'LLM config:', (), ()),
-                # 7: the tall model chooser; Up wraps to the end of the list.
-                ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
-                ('Up', b'x-ai/grok-4', (b'openai/gpt-6.1-terra*', b'google/gemini-3.1-pro-preview'), (b'anthropic/',)),
-                ('Up', b'x-ai/grok-4', (), ()),
-                # 10: type-to-search: "luna" leaves the two luna models.
-                ('TEXT:luna', b'Search: luna', (b'openai/gpt-5.6-luna', b'openai/gpt-6-luna'), (b'x-ai/grok-4', b'terra')),
-                ('Down', b'Search: luna', (), ()),
-                ('Enter', b'Model [openai/gpt-6-luna]', (b'Vendor [openrouter]',), (b'Choose a',)),
-                ('Up', b'Model [openai/gpt-6-luna]', (), ()),
-                ('Enter', b'Configuration:', menu, (b'LLM config:',)),
-                ('Down', b'Configuration:', (), ()),
-                # 16: Preferences, the yes/no question (No is the current value) and the effort popup.
-                ('Enter', prefs, (b'Reasoning effort (low/medium/high) [default]', b'Text wrapping in frames [word]'), ()),
-                ('Enter', b'Summarize dialogue when continuing threads?', (b'Yes', b'No'), (prefs,)),
-                ('Enter', prefs, (b'Summarize dialogue when continuing threads [off]',), (b'Yes',)),
-                ('Down', prefs, (), ()),
-                ('Enter', b'Reasoning effort:', (b'Low', b'Medium (default)', b'High'), (prefs,)),
-                ('Down', b'Reasoning effort:', (), ()),
-                ('Enter', b'Reasoning effort (low/medium/high) [medium]', (), (b'Reasoning effort:',)),
-                ('Up', prefs, (), ()),
-                ('Enter', b'Configuration:', menu, (prefs,)),
-                ('Down', b'Configuration:', (), ()),
-                ('Down', b'Configuration:', (), ()),
-                # 27: Security; Enter toggles the approvals row (SweAgent's default: on).
-                ('Enter', b'Security:', (b'Require approvals for running shell commands [on]',
-                                         b'Enable audit logging (logs prompts/tool use) [on]'), ()),
-                ('Enter', b'Require approvals for running shell commands [off]', (), ()),
-                ('Up', b'Security:', (), ()),
-                ('Enter', b'Configuration:', menu, (b'Security:',)),
-                ('Up', b'Configuration:', (), ()),
-                ('Enter', b'Quit:ESC', (('idle', 'testi'),), (b'Configuration:',), 'testi'),
-            ]
+                ('n', NAME_BOX, (), ()),
+                ('TEXT:testi', NAME_BOX, (b'testi',), ()),
+                ('Enter', b'Archive:a', (('idle', 'testi'),), (NAME_BOX,), 'testi'),
+            ] + config_walk('idle')
         else:
             steps = [
                 (None, b'Replay ready:', (b' Run the fake tool\n', b' and return its result.\n'), ()),
@@ -624,20 +919,21 @@ for run in (1, 2):
                     raise RuntimeError(f'not at bottom in step {n}; artifacts: {root}')
         if args.negative:
             final = (result / 'step5.txt').read_text().splitlines()
-            ansi = (result / 'step5.ansi').read_bytes().splitlines()
+            whole = (result / 'step5.ansi').read_bytes()
             user_row = next(i for i, line in enumerate(final) if 'USER_SENTINEL' in line)
             fake_label = next(i for i, line in enumerate(final) if line.strip() == 'Octium:')
-            if user_row <= fake_label or b'\x1b[34m' in ansi[user_row] or b'\x1b[94m' in ansi[user_row] or b'\x1b[3m' in ansi[user_row]:
-                raise RuntimeError(f'user text acquired assistant/code styling; artifacts: {root}')
             assistant_rows = [i for i, line in enumerate(final) if line.strip() == 'Octium:']
-            if len(assistant_rows) != 2 or b'\x1b[34m' in ansi[assistant_rows[0]] or b'\x1b[34m' not in ansi[assistant_rows[1]]:
-                raise RuntimeError(f'user role-label impersonation; artifacts: {root}')
             user_fence = next(i for i, line in enumerate(final) if line.strip() == '```sh')
-            if user_fence > user_row or any(code in ansi[user_fence] for code in (b'\x1b[34m', b'\x1b[94m', b'\x1b[3m')):
-                raise RuntimeError(f'user fence acquired assistant/code styling; artifacts: {root}')
-            code = next(line for line in ansi if b'echo hello' in line)
-            if b'\x1b[3m' not in code or b'\x1b[94m' not in code:
-                raise RuntimeError(f'assistant code styling missing; artifacts: {root}')
+            code_row = next(i for i, line in enumerate(final) if 'echo hello' in line)
+            if user_row <= fake_label or len(assistant_rows) != 2 or user_fence > user_row:
+                raise RuntimeError(f'user/assistant row order mismatch; artifacts: {root}')
+            # The user's lines keep the text role; the real label and code keep theirs.
+            _, failed = check_roles('negative', whole, [
+                (user_row, 'USER_SENTINEL', 'text', None), (assistant_rows[0], 'Octium:', 'text', None),
+                (user_fence, '```sh', 'text', None), (assistant_rows[1], 'Octium:', 'assistant_label', None),
+                (code_row, 'echo hello', 'code_text', None)])
+            if failed:
+                raise RuntimeError(f'user text acquired assistant/code styling or lost its own: {failed}; artifacts: {root}')
         if args.markdown:
             final = (result / 'step5.txt').read_text()
             if final.count('Octium:') != 1 or final.count('echo hello') != 1:
@@ -652,29 +948,34 @@ for run in (1, 2):
                 raise RuntimeError(f'Noctium message/code row mismatch; artifacts: {root}')
             if any(row.ljust(80)[79] in '▲▼│█' for row in rows[1:18]):
                 raise RuntimeError(f'unexpected scrollbar for fitting 80x25 history; artifacts: {root}')
-            assistant = next((line for line in ansi if b'Octium:' in line), b'')
-            code = next((line for line in ansi if b'echo hello' in line), b'')
-            if b'\x1b[34m' not in assistant or b'\x1b[3m' not in code or b'\x1b[94m' not in code:
-                raise RuntimeError(f'assistant/code SGR mismatch; artifacts: {root}')
-            if b'\x1b[42m' not in ansi[0] or b'\x1b[46m' not in ansi[18] or b'\x1b[46m' not in ansi[24]:
-                raise RuntimeError(f'header/status background SGR mismatch; artifacts: {root}')
+            whole = (result / 'step5.ansi').read_bytes()
+            _, failed = check_roles('markdown', whole, [
+                (next(i for i, r in enumerate(rows) if 'Octium:' in r), 'Octium:', 'assistant_label', None),
+                (10, 'echo hello', 'code_text', None)])
+            if failed:
+                raise RuntimeError(f'assistant/code SGR mismatch: {failed}; artifacts: {root}')
+            _, failed = check_roles('markdown', whole, [(0, 'Thread: ', 'header_text', 'header_bg'),
+                                                        (18, 'What can I help with?', 'status_text', 'status_bg'),
+                                                        (24, 'Nav:', 'nav_text', 'nav_bg')])
+            if failed:
+                raise RuntimeError(f'header/status background SGR mismatch: {failed}; artifacts: {root}')
             nav_report = []
             for step, row, width in ((6, 24, 80), (12, 14, 40)):
-                nav = (result / f'step{step}.ansi').read_bytes().splitlines()[row]
                 expected = expected_navigation_prefix(width)
-                actual = navigation_cells(nav)[:len(expected)]
+                actual = navigation_cells((result / f'step{step}.ansi').read_bytes(), row)[:len(expected)]
                 if actual != expected:
                     raise RuntimeError(f'Noctium per-cell navigation colors differ at {width} columns; artifacts: {root}')
                 nav_report.extend(f'{width}x{len(rows) if width == 80 else 15} ({x},{row}) {c} fg={fg} bg={bg} match' for x,(c,fg,bg) in enumerate(actual))
             # At 80 columns the History hints end in "Back:" (Back:ESC is clipped, as in noctium).
             for step, keys in ((6, ('i', 'w', 'n')), (7, ('ESC',))):
-                cells = navigation_cells((result / f'step{step}.ansi').read_bytes().splitlines()[24])
+                cells = navigation_cells((result / f'step{step}.ansi').read_bytes(), 24)
+                shortcut = (role_color('nav_key', 'fg'), role_color('nav_bg', 'bg'))
                 text = ''.join(c for c, _, _ in cells)
                 for key in keys:
                     label = {'i': 'FocusInput:', 'w': 'Workspace:', 'n': 'Rename:'}.get(key)
                     base = text.find(label + key) if label else text.rfind('ESC')
                     pos = base + len(label) if label and base >= 0 else base
-                    if pos < 0 or any(cells[pos+j][1:] != (31, 46) for j in range(len(key))):
+                    if pos < 0 or any(cells[pos+j][1:] != shortcut for j in range(len(key))):
                         raise RuntimeError(f'focus shortcut {key} color mismatch at step {step}; artifacts: {root}')
             (result / 'navigation-cells.txt').write_text('\n'.join(nav_report) + '\n')
             initial = [row.split() for row in (result / 'step2.attrs').read_text().splitlines()]
@@ -724,7 +1025,7 @@ for run in (1, 2):
             if 'threads' not in (home / '.sweagent' / 'sweagenttui.json').read_text():
                 raise RuntimeError(f'"Don\'t show again" not saved; artifacts: {root}')
             report = []
-            if args.captures.is_dir():
+            if COMPARE:
                 cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
                 # (step, capture, popup rows, rows that must match exactly)
                 cases = [('welcome', 0, '143653.173', range(23, 31), ()),
@@ -741,7 +1042,7 @@ for run in (1, 2):
                     if failed:
                         raise RuntimeError(f'{name} popup differs from capture {stamp} in rows {failed}; artifacts: {root}')
             else:
-                report.append(f'captures not found at {args.captures}; comparison skipped')
+                report.append(NO_COMPARE)
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
         if args.thread_list:
             row = next(line for line in (result / f'step{len(steps) - 1}.txt').read_text().split('\n')
@@ -750,7 +1051,7 @@ for run in (1, 2):
             if cells[3] == cells[5] or cells[3].strip() != 'Today 03:04pm':
                 raise RuntimeError(f'Last Accessed did not move after open and return: {row!r}; artifacts: {root}')
             report = []
-            if args.captures.is_dir():
+            if COMPARE:
                 cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
                 hints = {0: 68, 4: 78, 10: 70}  # footer hint cells per step (without the version text)
                 # (name, step, capture, rows, strict rows, columns)
@@ -780,7 +1081,7 @@ for run in (1, 2):
                     if failed:
                         raise RuntimeError(f'{name} differs from capture {stamp} in rows {failed}; artifacts: {root}')
             else:
-                report.append(f'captures not found at {args.captures}; comparison skipped')
+                report.append(NO_COMPARE)
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
         if args.config:
             for path in sorted(result.iterdir()):
@@ -793,34 +1094,9 @@ for run in (1, 2):
                 raise RuntimeError(f'model, effort or approval mode not saved: {settings!r}; artifacts: {root}')
             report = []
             failures = []
-            if args.captures.is_dir():
+            if COMPARE:
                 cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
-                menu_rows, chooser_rows = range(23, 31), range(2, 53)
-                prefs_rows = range(21, 33)
-                not25 = [y for y in prefs_rows if y != 25]
-                # (name, step, capture, rows, strict rows, columns)
-                cases = [('configuration', 4, '150456.958', menu_rows, menu_rows, None),
-                         ('llm config', 5, '150514.968', menu_rows, menu_rows, None),
-                         ('model chooser', 7, '150536.201', chooser_rows, chooser_rows, None),
-                         ('model chooser top border', 7, '150536.201', (1,), (), range(30, 73)),
-                         ('model chooser wrapped to the end', 8, '150620.467', chooser_rows, chooser_rows, None),
-                         ('model chooser up', 9, '150621.514', chooser_rows, chooser_rows, None),
-                         ('llm config new model', 12, '150622.579', menu_rows, menu_rows, None),
-                         ('configuration after back', 14, '150645.784', menu_rows, menu_rows, None),
-                         ('configuration preferences focused', 15, '150646.312', menu_rows, menu_rows, None),
-                         ('preferences', 16, '150656.116', prefs_rows, not25, None),
-                         ('summarize question', 17, '150741.436', range(2, 52), range(2, 52), None),
-                         ('preferences after no', 18, '150759.887', prefs_rows, not25, None),
-                         ('preferences effort focused', 19, '150806.566', prefs_rows, not25, None),
-                         ('effort popup', 20, '150807.093', range(23, 30), range(23, 30), None),
-                         ('effort medium focused', 21, '150837.344', range(23, 30), range(23, 30), None),
-                         ('preferences after medium', 22, '150838.380', prefs_rows, prefs_rows, None),
-                         ('preferences back focused', 23, '150841.464', prefs_rows, prefs_rows, None),
-                         ('configuration from preferences', 24, '150841.985', menu_rows, menu_rows, None),
-                         ('configuration preferences', 25, '150842.506', menu_rows, menu_rows, None),
-                         ('configuration security focused', 26, '150843.028', menu_rows, menu_rows, None),
-                         ('security default', 27, '150843.549', range(23, 30), (23, 24, 25, 27, 28, 29), None),
-                         ('security approvals off', 28, '150843.549', range(23, 30), range(23, 30), None)]
+                cases = [(name, 4 + step, stamp, rows, strict, columns) for name, step, stamp, rows, strict, columns in CONFIG_CASES]
                 for name, step, stamp, rows, strict, columns in cases:
                     if not cap(stamp).exists():
                         report.append(f'{name}: capture {stamp} missing'); continue
@@ -830,10 +1106,65 @@ for run in (1, 2):
                     if failed:
                         failures.append(f'{name} ({stamp}) rows {failed}')
             else:
-                report.append(f'captures not found at {args.captures}; comparison skipped')
+                report.append(NO_COMPARE)
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
             if failures:
                 raise RuntimeError('differs from the captures: ' + '; '.join(failures) + f'; artifacts: {root}')
+        if args.noctium_flow:
+            for path in sorted(result.iterdir()):
+                if FAKE_KEY.encode() in path.read_bytes() or b'sk-' in path.read_bytes():
+                    raise RuntimeError(f'key-like text in {path.name}; artifacts: {root}')
+            settings = (home / '.sweagent' / 'settings.yaml').read_text()
+            setting = lambda name, value: re.search(r'^  %s: "?%s"?$' % (name, re.escape(value)), settings, re.M)
+            if ((home / 'openrouter-apikey.txt').read_text() != FAKE_KEY or FAKE_KEY in settings or
+                    not setting('model_name', 'openai/gpt-6-luna') or not setting('thinking_effort', '2') or
+                    not setting('mode', 'yolo')):
+                raise RuntimeError(f'key, model, effort or approvals not saved: {settings!r}; artifacts: {root}')
+            failures = []
+            # Theme roles: the same cells under every theme, the expected values from --dump-theme.
+            role_report = [f'## Theme roles ({THEME}; expected values from --dump-theme {THEME})']
+            for step, checks in FLOW_ROLE_CHECKS:
+                lines, failed = check_roles(f'step{step}', (result / f'step{step}.ansi').read_bytes(), checks)
+                role_report.extend(lines); failures.extend(failed)
+            foreign = foreign_colors(result)
+            role_report.append(f'colors of all {len(steps)} screens that are not theme roles: ' +
+                               (', '.join(f'{k} ({v})' for k, v in foreign.items()) or 'none'))
+            failures.extend(f'color {k} in {v} is not a theme role' for k, v in foreign.items())
+            report = [f'# --noctium-flow --theme {THEME}: {len(steps)} states at {WIDTH}x{HEIGHT}', '']
+            if COMPARE:
+                cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
+                table, detail, total = [], [], [0, 0]
+                for name, step, stamp in FLOW_CAPTURES:
+                    if not cap(stamp).exists():
+                        table.append(f'| {name} | step{step} | {stamp} | missing | |'); continue
+                    rows = screen_diffs((result / f'step{step}.ansi').read_bytes(), cap(stamp))
+                    same = sum(1 for r in rows if r[1] == 'match')
+                    total[0] += same; total[1] += len(rows)
+                    reasons = []
+                    for r in rows:
+                        if r[1] == 'match': continue
+                        why = flow_reason(name, r)
+                        if why is None:
+                            why = 'UNEXPLAINED'
+                            failures.append(f'{name} ({stamp}) row {r[0]} {r[1]}')
+                        reasons.append(why)
+                        detail.append(f'{name} (step{step}, {stamp}) row {r[0]}: {r[1]} at col {r[4]}: {why}')
+                        detail.append('  ours:    ' + r[2])
+                        detail.append('  noctium: ' + r[3])
+                        if r[1] == 'color-diff':
+                            detail.append(f'  colors: ours fg/bg {r[5][0]}/{r[5][1]}, noctium {r[6][0]}/{r[6][1]}')
+                    kinds = sorted(set(reasons), key=reasons.index)
+                    table.append(f'| {name} | step{step} | {stamp} | {same}/{len(rows)} | {"; ".join(kinds)} |')
+                report += ['## Summary: rows matching noctium cell by cell (text + SGR colors)', '',
+                           '| screen | state | capture | rows | differences |', '| --- | --- | --- | --- | --- |'] + table
+                report += ['', f'Total: {total[0]}/{total[1]} rows in {len(FLOW_CAPTURES)} screens', '',
+                           '## Differences', ''] + detail
+            else:
+                report.append(NO_COMPARE)
+            report += [''] + role_report
+            (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
+            if failures:
+                raise RuntimeError('noctium flow: ' + '; '.join(failures[:12]) + f'; artifacts: {root}')
         if args.tools:
             # The settings now hold yolo (approvals off), and the thread's commands ran in its workspace.
             if not re.search(r'mode:\s*"?yolo', (home / '.sweagent' / 'settings.yaml').read_text()):
@@ -843,7 +1174,7 @@ for run in (1, 2):
                 if b'sk-' in path.read_bytes():
                     raise RuntimeError(f'key-like text in {path.name}; artifacts: {root}')
             report = []
-            if args.captures.is_dir():
+            if COMPARE:
                 cap = lambda stamp: args.captures / f'noctium-20261219-{stamp}.ansi'
                 # (name, step, capture, rows, strict rows, columns)
                 cases = [('title', 6, '145627.197', (0,), (0,), None),
@@ -878,9 +1209,9 @@ for run in (1, 2):
                     if failed:
                         failures.append(f'{name} ({stamp}) rows {failed}')
             else:
-                report.append(f'captures not found at {args.captures}; comparison skipped')
+                report.append(NO_COMPARE)
             (result / 'capture-compare.txt').write_text('\n'.join(report) + '\n')
-            if args.captures.is_dir() and failures:
+            if COMPARE and failures:
                 raise RuntimeError('differs from the captures: ' + '; '.join(failures) + f'; artifacts: {root}')
         if args.viewport:
             final_view = (result / 'step4.txt').read_text()
@@ -893,7 +1224,8 @@ for run in (1, 2):
             if first.count('Session 1 answer') != 1 or second.count('Session 2 answer') != 1:
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
-        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config or args.tools else 'F10')
+        tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config or args.tools or
+             args.noctium_flow else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
