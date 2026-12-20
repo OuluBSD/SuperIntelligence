@@ -61,12 +61,15 @@ static const Array<NamedTheme>& Themes()
 			m.table_cursor_bg   = R(P(6));
 			m.table_cursor_text = R(P(0));
 			m.composer_text     = R(Null);
+			// The noctium transcript stays literal (flags off); only the exit summary
+			// logo has a color.
+			m.exit_logo         = R(P(6));
 		}
 		{
 			// Kilo: truecolor values from the kilo 7.9.0 captures.
 			Color text(250, 250, 249), muted(166, 160, 155), amber(255, 221, 0),
 			      green(137, 209, 133), panel(28, 25, 23), raised(41, 37, 36),
-			      screen(12, 10, 9);
+			      screen(12, 10, 9), dark_yellow(204, 167, 0), blue(55, 148, 255);
 			NamedTheme& n = t.Add();
 			n.name = "kilo";
 			Theme& m = n.theme;
@@ -95,6 +98,47 @@ static const Array<NamedTheme>& Themes()
 			m.table_cursor_bg   = R(amber);
 			m.table_cursor_text = R(screen, true);
 			m.composer_text     = R(text);
+			// Transcript look (152353, 152441, 153628, 155243, 155405, 155450).
+			m.transcript_bg     = R(screen);
+			m.panel_bg          = R(panel);
+			m.user_bar          = R(muted);
+			m.tool_bar          = R(screen);
+			m.muted             = R(muted);
+			m.md_heading        = R(amber, true);
+			m.md_bold           = R(amber, true);
+			m.md_italic         = R(dark_yellow, false, false, true);
+			m.md_code           = R(green);
+			m.md_list_marker    = R(amber);
+			m.md_quote_bar      = R(muted);
+			m.md_quote_text     = R(text, false, false, true);
+			m.md_link_text      = R(blue, false, true);
+			m.md_link_url       = R(amber, false, true);
+			m.md_table_border   = R(muted);
+			m.md_table_header   = R(amber, true);
+			m.diff_marker       = R(blue);
+			m.diff_add_text     = R(green);
+			m.diff_add_bg       = R(Color(18, 35, 24));
+			m.diff_del_text     = R(Color(255, 100, 103));
+			m.diff_del_bg       = R(Color(42, 18, 20));
+			m.thought_label     = R(dark_yellow);
+			m.thought_open      = R(Color(151, 123, 3));
+			m.thought_text      = R(Color(184, 183, 182));
+			m.footer_mode       = R(muted);
+			m.footer_text       = R(text);
+			m.footer_muted      = R(muted);
+			m.scanner_head      = R(Color(173, 167, 161));
+			m.scanner_tail1     = R(Color(112, 108, 104));
+			m.scanner_tail2     = R(Color(77, 74, 71));
+			m.scanner_tail3     = R(Color(54, 51, 49));
+			m.scanner_tail4     = R(Color(40, 37, 35));
+			m.scanner_idle      = R(Color(69, 65, 63));
+			m.exit_logo         = R(amber, true);
+			m.exit_text         = R(text, true);
+			m.exit_muted        = R(muted);
+			m.markdown_literal   = false;
+			m.collapsible_blocks = true;
+			m.message_panels     = true;
+			m.scanner            = true;
 		}
 		return t;
 	}();
@@ -128,7 +172,48 @@ void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole
 	ROLE(popup_bg); ROLE(popup_border); ROLE(popup_text); ROLE(focus_bg); ROLE(focus_text); ROLE(input_text);
 	ROLE(table_header_bg); ROLE(table_header_text); ROLE(table_bg); ROLE(table_text);
 	ROLE(table_cursor_bg); ROLE(table_cursor_text); ROLE(composer_text);
+	ROLE(transcript_bg); ROLE(panel_bg); ROLE(user_bar); ROLE(tool_bar); ROLE(muted);
+	ROLE(md_heading); ROLE(md_bold); ROLE(md_italic); ROLE(md_code); ROLE(md_list_marker);
+	ROLE(md_quote_bar); ROLE(md_quote_text); ROLE(md_link_text); ROLE(md_link_url);
+	ROLE(md_table_border); ROLE(md_table_header);
+	ROLE(diff_marker); ROLE(diff_add_text); ROLE(diff_add_bg); ROLE(diff_del_text); ROLE(diff_del_bg);
+	ROLE(thought_label); ROLE(thought_open); ROLE(thought_text); ROLE(footer_mode); ROLE(footer_text); ROLE(footer_muted);
+	ROLE(scanner_head); ROLE(scanner_tail1); ROLE(scanner_tail2); ROLE(scanner_tail3); ROLE(scanner_tail4);
+	ROLE(scanner_idle); ROLE(exit_logo); ROLE(exit_text); ROLE(exit_muted);
 #undef ROLE
+}
+
+void VisitThemeFlags(const Theme& t, Function<void(const char *, bool)> fn)
+{
+	fn("markdown_literal", t.markdown_literal);
+	fn("collapsible_blocks", t.collapsible_blocks);
+	fn("message_panels", t.message_panels);
+	fn("scanner", t.scanner);
+}
+
+static int Xterm256(Color c)
+{
+	auto level = [](int v) { return v < 48 ? 0 : v < 115 ? 1 : (v - 35) / 40; };
+	int r = level(c.GetR()), g = level(c.GetG()), b = level(c.GetB());
+	return 16 + 36 * r + 6 * g + b;
+}
+
+String RoleSgr(const ThemeRole& role, bool truecolor)
+{
+	Vector<String> p;
+	if(role.bold) p.Add("1");
+	if(role.italic) p.Add("3");
+	if(role.underline) p.Add("4");
+	if(!IsNull(role.color)) {
+		int slot = role.color.GetSpecial();
+		if(slot >= 0)
+			p.Add(AsString(slot < 8 ? 30 + slot : 90 + slot - 8));
+		else if(truecolor)
+			p.Add(Format("38;2;%d;%d;%d", role.color.GetR(), role.color.GetG(), role.color.GetB()));
+		else
+			p.Add(Format("38;5;%d", Xterm256(role.color)));
+	}
+	return Join(p, ";");
 }
 
 String ThemeJson(const String& name)
@@ -144,7 +229,9 @@ String ThemeJson(const String& name)
 				        : Format("#%02x%02x%02x", r.color.GetR(), r.color.GetG(), r.color.GetB());
 			roles(role, Json("color", color)("bold", r.bold)("underline", r.underline)("italic", r.italic));
 		});
-		return Json("theme", n.name)("roles", roles);
+		Json flags;
+		VisitThemeFlags(n.theme, [&](const char *flag, bool value) { flags(flag, value); });
+		return Json("theme", n.name)("roles", roles)("flags", flags);
 	}
 	return String();
 }

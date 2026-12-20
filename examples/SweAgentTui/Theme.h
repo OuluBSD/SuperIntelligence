@@ -49,6 +49,50 @@ struct Theme {
 	ThemeRole table_cursor_bg;   // selected thread row, paper (behind its text)
 	ThemeRole table_cursor_text; // selected thread row, text
 	ThemeRole composer_text;     // text typed in the thread view's Input pane (Null = terminal default ink)
+
+	// Transcript look (used where the flags below turn it on).
+	ThemeRole transcript_bg;     // transcript paper (Null = terminal default)
+	ThemeRole panel_bg;          // user message panel and tool block paper
+	ThemeRole user_bar;          // left bar of a user message panel
+	ThemeRole tool_bar;          // left bar of a tool block
+	ThemeRole muted;             // secondary text: "Click to expand", message times
+	ThemeRole md_heading;        // Markdown heading
+	ThemeRole md_bold;           // **bold**
+	ThemeRole md_italic;         // *italic*
+	ThemeRole md_code;           // `inline code`
+	ThemeRole md_list_marker;    // "- " and "1. "
+	ThemeRole md_quote_bar;      // "│" of a quote
+	ThemeRole md_quote_text;     // quoted text
+	ThemeRole md_link_text;      // link text
+	ThemeRole md_link_url;       // " (url)" after the link text
+	ThemeRole md_table_border;   // box-drawing grid of a table
+	ThemeRole md_table_header;   // header cells of a table
+	ThemeRole diff_marker;       // leading +/- of a diff line
+	ThemeRole diff_add_text;     // added diff line
+	ThemeRole diff_add_bg;       // added diff line, paper
+	ThemeRole diff_del_text;     // removed diff line
+	ThemeRole diff_del_bg;       // removed diff line, paper
+	ThemeRole thought_label;     // "+ Thought: 1.2s" / "+ Thinking" (closed)
+	ThemeRole thought_open;      // "- Thought: 1.2s" / "- Thinking" (open)
+	ThemeRole thought_text;      // reasoning text of an open Thought block
+	ThemeRole footer_mode;       // "▣" of an assistant footer
+	ThemeRole footer_text;       // mode name in the footer
+	ThemeRole footer_muted;      // " · model · 1.9s" in the footer
+	ThemeRole scanner_head;      // the bright cell of the working scanner
+	ThemeRole scanner_tail1;     // the fading tail, brightest first
+	ThemeRole scanner_tail2;
+	ThemeRole scanner_tail3;
+	ThemeRole scanner_tail4;
+	ThemeRole scanner_idle;      // unlit scanner cells
+	ThemeRole exit_logo;         // BZR logo of the exit summary
+	ThemeRole exit_text;         // session name in the exit summary
+	ThemeRole exit_muted;        // session id and reopen command in the exit summary
+
+	// Presentation flags, values of the same table (code never asks for a theme name).
+	bool markdown_literal = true;    // assistant Markdown as typed (Task28) instead of styled
+	bool collapsible_blocks = false; // Thought and tool output as +/- blocks
+	bool message_panels = false;     // user panels with a left bar, assistant footers, message times option
+	bool scanner = false;            // working scanner in the input bar while a turn runs
 };
 
 const Theme&   ActiveTheme();
@@ -56,8 +100,15 @@ bool           SelectTheme(const String& name);
 Vector<String> ThemeNames();
 // Every role of a theme with its name, in table order (for --dump-theme).
 void           VisitThemeRoles(const Theme& theme, Function<void(const char *, const ThemeRole&)> fn);
+// The presentation flags of a theme with their names (for --dump-theme).
+void           VisitThemeFlags(const Theme& theme, Function<void(const char *, bool)> fn);
+// SGR parameters for a role's color and attributes on a terminal ("" for a Null
+// role without attributes): palette slots as 30-37/90-97, RGB as 38;2 when
+// `truecolor`, else the nearest xterm-256 color.
+String         RoleSgr(const ThemeRole& role, bool truecolor);
 // The named theme's roles as JSON: {"theme": name, "roles": {role: {"color": null |
-// "slot:<n>" | "#rrggbb", "bold", "underline", "italic"}}}; empty for an unknown name.
+// "slot:<n>" | "#rrggbb", "bold", "underline", "italic"}}, "flags": {flag: bool}}; empty
+// for an unknown name.
 String         ThemeJson(const String& name);
 
 }
