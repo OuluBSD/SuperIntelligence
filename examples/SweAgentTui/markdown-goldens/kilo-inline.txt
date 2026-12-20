@@ -1,0 +1,1 @@
+Here's some {bold:bold}, {italic:italic}, and {code:inline code}; snake_case_name stays.

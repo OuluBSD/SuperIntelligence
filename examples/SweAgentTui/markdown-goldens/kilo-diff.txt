@@ -1,0 +1,6 @@
+{diff-mark/del-bg:---}{diff-add/del-bg: demo-before}
+{diff-mark/add-bg:+++}{diff-add/add-bg: demo-after}
+@@
+ title: Demo
+{diff-mark/del-bg:-}{diff-del/del-bg:status: draft}
+{diff-mark/add-bg:+}{diff-add/add-bg:status: ready}

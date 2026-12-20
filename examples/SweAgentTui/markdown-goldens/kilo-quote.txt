@@ -1,0 +1,1 @@
+{quote-bar:│} {quote:A quoted line for emphasis.}
