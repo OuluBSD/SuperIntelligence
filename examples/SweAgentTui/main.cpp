@@ -1946,6 +1946,18 @@ GUI_APP_MAIN
 			return;
 		}
 	}
+	int dump_theme = FindArgument(arguments, "--dump-theme");
+	if(dump_theme >= 0) {
+		// The role table of one theme as JSON, so replays read the expected colors from it.
+		String json = ThemeJson(dump_theme + 1 < arguments.GetCount() ? arguments[dump_theme + 1] : String());
+		if(json.IsEmpty()) {
+			Cerr() << "SweAgentTui: --dump-theme needs one of: " << Join(ThemeNames(), ", ") << "\n";
+			SetExitCode(2);
+			return;
+		}
+		Cout() << json << "\n";
+		return;
+	}
 	if(FindArgument(arguments, "--test-markdown") >= 0) {
 		SetExitCode(RunMarkdownGoldenTests() ? 0 : 1);
 		return;

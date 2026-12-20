@@ -54,6 +54,11 @@ struct Theme {
 const Theme&   ActiveTheme();
 bool           SelectTheme(const String& name);
 Vector<String> ThemeNames();
+// Every role of a theme with its name, in table order (for --dump-theme).
+void           VisitThemeRoles(const Theme& theme, Function<void(const char *, const ThemeRole&)> fn);
+// The named theme's roles as JSON: {"theme": name, "roles": {role: {"color": null |
+// "slot:<n>" | "#rrggbb", "bold", "underline", "italic"}}}; empty for an unknown name.
+String         ThemeJson(const String& name);
 
 }
 

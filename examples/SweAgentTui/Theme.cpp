@@ -119,6 +119,36 @@ bool SelectTheme(const String& name)
 	return false;
 }
 
+void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole&)> fn)
+{
+#define ROLE(r) fn(#r, t.r)
+	ROLE(text); ROLE(user_label); ROLE(assistant_label); ROLE(assistant_text); ROLE(code_text);
+	ROLE(header_bg); ROLE(header_text); ROLE(status_bg); ROLE(status_text);
+	ROLE(nav_bg); ROLE(nav_text); ROLE(nav_key);
+	ROLE(popup_bg); ROLE(popup_border); ROLE(popup_text); ROLE(focus_bg); ROLE(focus_text); ROLE(input_text);
+	ROLE(table_header_bg); ROLE(table_header_text); ROLE(table_bg); ROLE(table_text);
+	ROLE(table_cursor_bg); ROLE(table_cursor_text); ROLE(composer_text);
+#undef ROLE
+}
+
+String ThemeJson(const String& name)
+{
+	for(const NamedTheme& n : Themes()) {
+		if(name != n.name)
+			continue;
+		Json roles;
+		VisitThemeRoles(n.theme, [&](const char *role, const ThemeRole& r) {
+			Value color;
+			if(!IsNull(r.color))
+				color = r.color.GetSpecial() >= 0 ? Format("slot:%d", r.color.GetSpecial())
+				        : Format("#%02x%02x%02x", r.color.GetR(), r.color.GetG(), r.color.GetB());
+			roles(role, Json("color", color)("bold", r.bold)("underline", r.underline)("italic", r.italic));
+		});
+		return Json("theme", n.name)("roles", roles);
+	}
+	return String();
+}
+
 Vector<String> ThemeNames()
 {
 	Vector<String> names;
