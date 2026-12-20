@@ -126,6 +126,20 @@ static String NewTestWorkspace()
 	return AppendFileName(GetTempPath(), "sweagent_tui_" + SessionStore::GenerateId());
 }
 
+// The fake replays' session catalog, and the broker's agent-runtime folder next to it: beside
+// the session workspace, not in it, so the agent's tools (an `ls` in the workspace) never see
+// the runtime's own files. A workspace the caller named (SWEAGENT_WORKSPACE) gets "sessions" in
+// its parent folder, so the broker socket path is no longer than it was inside the workspace
+// (a unix socket path has ~107 bytes); a temporary one gets "<workspace>-sessions".
+static String ReplayCatalog(const String& workspace)
+{
+	String named = GetEnv("SWEAGENT_WORKSPACE");
+	String folder = named.GetCount() && NormalizePath(named) == NormalizePath(workspace)
+	                ? AppendFileName(GetFileFolder(NormalizePath(workspace)), "sessions")
+	                : workspace + "-sessions";
+	return AppendFileName(folder, "catalog.json");
+}
+
 static bool Check(bool condition, const String& message)
 {
 	if(!condition)
@@ -2741,7 +2755,7 @@ public:
 		if(!work.IsEmpty()) config_.workspace_dir = work;
 		else if(config_.workspace_dir.IsEmpty() || config_.workspace_dir == ".") config_.workspace_dir = GetCurrentDirectory();
 		if(fake_) { config_.model_name = "fake/model"; config_.provider_endpoint = "http://127.0.0.1/fake"; }
-		String catalog = fake_ ? AppendFileName(work, "catalog.json") : String();
+		String catalog = fake_ ? ReplayCatalog(work) : String();
 		Function<LlmProvider*(const AgentSessionInfo&)> factory;
 		if(fake_) factory = [this](const AgentSessionInfo& info) -> LlmProvider* {
 			String reply = info.name + " answer";
@@ -3332,8 +3346,11 @@ GUI_APP_MAIN
 			return;
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
-		String work = sessions_replay ? ((tools_replay || kilo_replay || composer_replay) && GetEnv("SWEAGENT_WORKSPACE").GetCount() ? GetEnv("SWEAGENT_WORKSPACE")
-		                                                                                                    : NewTestWorkspace())
+		// A replay keeps a workspace the caller names (and its catalog, see ReplayCatalog), so the exit
+		// summary's command reopens the thread; a temporary one is removed when the app exits.
+		bool named_work = sessions_replay && (tools_replay || kilo_replay || composer_replay) &&
+		                  GetEnv("SWEAGENT_WORKSPACE").GetCount();
+		String work = sessions_replay ? (named_work ? GetEnv("SWEAGENT_WORKSPACE") : NewTestWorkspace())
 		                              : GetEnv("SWEAGENT_WORKSPACE");
 		if(sessions_replay) RealizeDirectory(work);
 		String last_id, last_name;
@@ -3347,10 +3364,23 @@ GUI_APP_MAIN
 			// After the TUI has left the alternate screen: the logo, the thread and how to reopen it.
 			Vector<String> args;
 			if(theme_arg >= 0) args << "--theme" << arguments[theme_arg + 1];
-			String env;
-			if(kilo_replay) { args << "--kilo-transcript-replay"; env = "SWEAGENT_WORKSPACE=" + ShellQuote(work) + " "; }
-			SetExitSummary(ExitSummaryText(last_name, last_id, env + ReopenCommand(GetExeFilePath(), args, last_id),
-			                               ExitSummaryColor(), ExitSummaryTruecolor()));
+			String env, command;
+			// A replay reopens with its own switch (its fake provider and clock) and workspace.
+			static const char *replay_switches[] = {
+				"--kilo-transcript-replay", "--kilo-composer-replay", "--noctium-flow-replay", "--tools-replay",
+				"--thread-view-replay", "--start-flow-replay", "--markdown-replay", "--viewport-replay", "--sessions-replay",
+			};
+			if(sessions_replay)
+				for(const char *s : replay_switches)
+					if(FindArgument(arguments, s) >= 0) { args << s; break; }
+			// A replay's HOME is its own fake one (settings, fake key): the command names it, so
+			// running it never reads or writes the real HOME.
+			if(named_work) env = "HOME=" + ShellQuote(GetEnv("HOME")) + " SWEAGENT_WORKSPACE=" + ShellQuote(work) + " ";
+			if(sessions_replay && !named_work)
+				command = "(replay: its temporary sessions are removed on exit; this thread cannot be reopened)";
+			else
+				command = env + ReopenCommand(GetExeFilePath(), args, last_id);
+			SetExitSummary(ExitSummaryText(last_name, last_id, command, ExitSummaryColor(), ExitSummaryTruecolor()));
 		}
 		if(viewport_replay) {
 			for(int i = 0; i < 10; i++) {
@@ -3363,7 +3393,10 @@ GUI_APP_MAIN
 			}
 			else Cout() << "VIEWPORT_TEARDOWN_PASS\n";
 		}
-		if(sessions_replay && !kilo_replay) DeleteFolderDeep(work);
+		if(sessions_replay && !named_work) {
+			DeleteFolderDeep(work);
+			DeleteFolderDeep(GetFileFolder(ReplayCatalog(work)));
+		}
 		return;
 	}
 	String smoke_workspace;

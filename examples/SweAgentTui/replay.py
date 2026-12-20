@@ -892,7 +892,7 @@ def kilo_exit_summary(sock, work, result, root, launch):
     if lines[0][19:] != 'kilo' or not m or not command.endswith(' --session ' + m.group(1)):
         raise RuntimeError(f'exit summary rows: {lines!r}; artifacts: {root}')
     sid = m.group(1)
-    catalog = (work.parent / 'tools-work' / 'catalog.json').read_text()
+    catalog = (work.parent / 'sessions' / 'catalog.json').read_text()
     if sid not in catalog:
         raise RuntimeError(f'exit summary session id {sid} is not in the catalog; artifacts: {root}')
     rows = styled_cells(ansi)
@@ -900,12 +900,15 @@ def kilo_exit_summary(sock, work, result, root, launch):
     bad = [f'{c[0]!r}' for r in nonblank for c in r[2:16] if c[0] != ' ' and c[1:4] != role_cell('exit_logo', None)[:3]]
     if bad or nonblank[0][19][1:4] != role_cell('exit_text', None)[:3] or nonblank[2][19][1:4] != role_cell('exit_muted', None)[:3]:
         raise RuntimeError(f'exit summary colors are not the exit_* roles; artifacts: {root}')
-    # The id is random: the evidence names it <id>, so both runs are byte-identical.
-    (result / 'exit-summary.txt').write_text('\n'.join(lines).replace(sid, '<id>') + '\n' +
+    # The id is random and each run has its own fake HOME: the evidence names them <id> and
+    # <home>, so both runs are byte-identical.
+    if f'HOME={shlex.quote(str(work / "home"))} ' not in command:
+        raise RuntimeError(f'the exit summary command does not name the replay HOME: {command!r}; artifacts: {root}')
+    (result / 'exit-summary.txt').write_text('\n'.join(lines).replace(sid, '<id>').replace(str(work / 'home'), '<home>') + '\n' +
         f'\nlogo cells: exit_logo {role_cell("exit_logo", None)}; name/id: exit_text; command: exit_muted\n'
         '\nkilo (EXIT-SUMMARY.note): its block logo, then "New session - <time>" and "kilo -s <id>".\n'
         'Ours: a BZR block logo, the thread name, "Session <id>" and the full reopen command\n'
-        '(environment, executable path, --theme, the replay switch and --session <id>).\n')
+        '(the fake HOME and workspace, executable path, --theme, the replay switch and --session <id>).\n')
     # Run the printed command (with the replay's dump settings): it opens the thread directly.
     env = launch(1).split(' ' + shlex.quote(str(binary)))[0]
     env = env.replace(shlex.quote(str(work / 'dump')), shlex.quote(str(work / 'dump' / 'reopen')))
@@ -1262,10 +1265,12 @@ for run in (1, 2):
             'agent:\n  provider_endpoint: "https://openrouter.ai/api/v1/chat/completions"\n'
             '  api_key: "${file:~/openrouter-apikey.txt}"\n  model_name: "openai/gpt-6.1-terra"\n')
     # The tools replay's session workspace: the same folder in both runs (the approval
-    # popup shows it); the app deletes it when it exits.
+    # popup shows it). The app keeps it and its catalog (root/sessions, beside it) for
+    # the exit summary's --session command; each run starts empty.
     tools_work = root / 'tools-work'
-    if KILO and tools_work.exists():  # the app keeps it (for --session); each run starts empty
-        shutil.rmtree(tools_work)
+    for kept in (tools_work, root / 'sessions'):
+        if kept.exists():
+            shutil.rmtree(kept)
     if args.tools or args.noctium_flow or KILO or KC:
         tools_work.mkdir(exist_ok=True)
     if args.noctium_flow:  # what noctium's `ls` listed in its sandbox home (150046.825)
@@ -1571,9 +1576,10 @@ for run in (1, 2):
                 # 23: after the hint, the approval popup (noctium runs it in its sandbox unasked).
                 ('Enter', ask, (b'$ ls', b'Thread: testi', b'Directory: ' + str(tools_work).encode(), b'Yes, run it'),
                  (b'Running commands:',)),
-                # 24: Yes, run it: the real `ls` of the session workspace (the runtime folder, the catalog,
-                # shared and tmp) and the answer with it.
-                ('Enter', b'Command output: agent-runtime', (b'Tool result [tools-call-1]: agent-runtime', b'shared\ntmp', b'What can I help with?'), (ask,)),
+                # 24: Yes, run it: the real `ls` of the session workspace (shared and tmp, as noctium's
+                # sandbox home in 150046.825; the catalog is beside the workspace) and the answer with it.
+                ('Enter', b'Command output: shared', (b'Tool result [tools-call-1]: shared', b'shared\ntmp', b'What can I help with?'),
+                 (ask, b'catalog.json', b'agent-runtime')),
                 # 25: Esc: History focus; w: the workspace intro and the repository chooser.
                 ('Escape', b'Rename:n', (b'FocusInput:i Workspace:w Rename:n Back:ESC',), (b'FocusHistory',)),
                 ('w', b'Workspace intro:', (b'no clone, no sandbox',), ()),
