@@ -923,6 +923,12 @@ def kilo_exit_summary(sock, work, result, root, launch):
         raise RuntimeError(f'--session lost the turn duration (\xb7 0ms); artifacts: {root}')
     for ext, data in zip(('txt', 'ansi', 'dump.txt', 'attrs'), state):
         (result / f'reopen.{ext}').write_bytes(data)
+    # The reopened thread has a real focus (the Input pane, as the footer says): Esc moves it to
+    # History, a second Esc leaves to the list.
+    if b'FocusHistory:ESC' not in state[0]:
+        raise RuntimeError(f'--session: the footer does not name the Input focus; artifacts: {root}')
+    tmux(sock, 'send-keys', '-t', 'probe', 'Escape')
+    wait_state(sock, work / 'dump' / 'reopen', b'Rename:n')
     tmux(sock, 'send-keys', '-t', 'probe', 'Escape')
     wait_state(sock, work / 'dump' / 'reopen', b'Quit:ESC')
     tmux(sock, 'send-keys', '-t', 'probe', 'Escape')

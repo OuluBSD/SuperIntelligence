@@ -2798,7 +2798,12 @@ public:
 		// --session <id>: open that thread directly (the exit summary prints this command).
 		if(!open_id.IsEmpty()) {
 			AgentSessionInfo info;
-			if(runtime_->GetInfo(open_id, info)) OpenSession(open_id);
+			// Opened once the window is open (Run), so the Input or History pane really gets the
+			// focus and the footer names it; here, in the constructor, SetFocus has no window yet.
+			if(runtime_->GetInfo(open_id, info)) {
+				auto guard = alive_;
+				PostCallback([this, guard, open_id] { if(guard->load()) OpenSession(open_id); });
+			}
 			else { message_ = "No thread with session id " + open_id; UpdateList(); }
 		}
 		// The working scanner moves with a UI timer; replays step it with the fake clock.
