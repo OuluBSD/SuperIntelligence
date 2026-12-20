@@ -91,7 +91,7 @@ String ThreadStateWord(const String& label, bool archived)
 {
 	if(archived) return "archived";
 	if(label == "ready") return "idle";
-	if(label == "completed") return "done";
+	if(label == "completed") return "idle"; // as in noctium after a turn (150412.713)
 	if(label == "needs review") return "review";
 	if(label == "rate limited") return "limited";
 	if(label.StartsWith("paused,")) return "waiting";
@@ -418,7 +418,7 @@ bool RunThreadListTests()
 	             "search matches substrings, includes archived threads");
 	ok &= ListExpect(BuildThreadRows(all, label, now, true, "test").GetCount() == 1,
 	             "search is case-sensitive");
-	ok &= ListExpect(ThreadStateWord("completed", false) == "done" && ThreadStateWord("paused, 2 waiting", false) == "waiting" &&
+	ok &= ListExpect(ThreadStateWord("completed", false) == "idle" && ThreadStateWord("paused, 2 waiting", false) == "waiting" &&
 	             ThreadStateWord("running", false) == "running" && ThreadStateWord("failed", false) == "failed",
 	             "status labels map to short state words");
 	SetTz(old_tz.IsEmpty() ? nullptr : ~old_tz);

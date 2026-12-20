@@ -34,11 +34,16 @@ String TokenCounterText(int64 in, int64 out)
 	return "[tokens:{in:" + FormatTokenCount(in) + " out:" + FormatTokenCount(out) + "}]";
 }
 
-void ConversationTokens(const Conversation& conversation, int64& in, int64& out)
+void ConversationTokens(const Conversation& conversation, int64& in, int64& out, bool running)
 {
 	in = out = 0;
-	for(int id : conversation.GetPath()) {
-		const ConversationMessage& m = conversation.Get(id);
+	Vector<int> path = conversation.GetPath();
+	int end = path.GetCount();
+	if(running) // noctium counts a turn when it ends (145803.858: the tool call's usage is not in yet)
+		while(end > 0 && conversation.Get(path[end - 1]).role != "user")
+			end--;
+	for(int i = 0; i < end; i++) {
+		const ConversationMessage& m = conversation.Get(path[i]);
 		if(m.role == "assistant") {
 			in += m.usage.prompt_tokens;
 			out += m.usage.completion_tokens;
@@ -68,8 +73,13 @@ TurnProgress ConversationProgress(const Conversation& conversation, bool running
 		else if(m.role == "tool")
 			p.tools++;
 	}
-	if(running)
-		p.requests++; // the request in progress
+	// The request in progress; none while the last request's tool calls wait or run
+	// (noctium 145803.858: "req:1" under the Running commands popup).
+	bool tools_waiting = path.GetCount() > last_user + 1 &&
+	                     conversation.Get(path.Top()).role == "assistant" &&
+	                     conversation.Get(path.Top()).tool_calls.GetCount();
+	if(running && !tools_waiting)
+		p.requests++;
 	return p;
 }
 
@@ -334,6 +344,17 @@ bool RunThreadViewTests()
 	TurnProgress p = ConversationProgress(c, true);
 	ok &= ViewExpect(p.requests == 2 && p.tools == 1 && p.tool_calls == 1 && p.answering,
 	             "turn progress counts requests and tools since the last user message");
+	ConversationTokens(c, in, out, true);
+	ok &= ViewExpect(in == 2234 && out == 12, "a running turn's usage counts when the turn ends");
+	{
+		Conversation w;
+		int wu = w.Add(-1, "user", "run ls").id;
+		int wa = w.Add(wu, "assistant", "").id;
+		ToolCall& wc = w.Get(wa).tool_calls.Add();
+		wc.id = "t1"; wc.name = "shell"; wc.arguments = "{}";
+		ok &= ViewExpect(ConversationProgress(w, true).requests == 1,
+		                 "no request in progress while a tool call waits for approval or runs");
+	}
 	ok &= ViewExpect(InputBarText(false, false, 0) == "What can I help with?" &&
 	             InputBarText(true, false, 0) == "Thinking(0s)..." && InputBarText(true, true, 2) == "Processing(2s)..." &&
 	             InputBarRight(true, 2, ConversationProgress(c, false)) == "[time:2s req:1 tools:1]" &&

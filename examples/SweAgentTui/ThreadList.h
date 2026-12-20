@@ -22,7 +22,7 @@ String ThreadHeaderLine(int width_cells = 104);
 String FormatThreadTime(int64 t, int64 now);
 
 // The State column: the session list's status label in noctium's short words
-// (idle, running, paused, waiting, done, failed, review), or "archived".
+// (idle, also after a completed turn, running, paused, waiting, failed, review), or "archived".
 String ThreadStateWord(const String& status_label, bool archived);
 
 struct ThreadRow : Moveable<ThreadRow> {

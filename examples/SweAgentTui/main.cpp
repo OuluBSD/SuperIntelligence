@@ -1325,7 +1325,9 @@ class SessionWindow : public TopWindow {
 			}
 			CheckToolCalls(selected_id_, ConversationProgress(snapshot, false));
 			int64 in, out;
-			ConversationTokens(snapshot, in, out);
+			AgentSessionInfo now;
+			bool running = runtime_->GetInfo(selected_id_, now) && (now.status == "running" || now.status == "queued");
+			ConversationTokens(snapshot, in, out, running);
 			String tokens = TokenCounterText(in, out);
 			if(tokens != tokens_) { tokens_ = tokens; UpdateNavigation(transcript_.HasFocus()); }
 		}
@@ -1517,13 +1519,14 @@ class SessionWindow : public TopWindow {
 		}
 		String missing = fake_ || selected_id_.IsEmpty() ? String() : MissingKeyText(info);
 		if(!missing.IsEmpty()) { ShowPopup(ThreadErrorSpec(missing)); return; } // the draft stays
-		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, ~composer_, error)) {
-			status_.SetText("Send failed: " + error); return;
-		}
-		// As in noctium, the popup shows while the sent text is still in the input pane.
+		// As in noctium (145706.421), the popup shows before the message is sent: the text is
+		// still in the input pane, the history has not got it yet and the input bar is idle.
 		if(!started_shown_ && !IsHelpDismissed(THREAD_STARTED_HELP)) {
 			started_shown_ = true;
 			ShowHelpOnce(THREAD_STARTED_HELP, ThreadStartedSpec());
+		}
+		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, ~composer_, error)) {
+			status_.SetText("Send failed: " + error); return;
 		}
 		composer_.Set(String());
 		TextCtrl::EditPos empty;

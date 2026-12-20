@@ -364,7 +364,7 @@ for run in (1, 2):
                 ('F5', b'SESSION Session 1 running VIEW bottom', (b'Prompt Session 1',), ()),
                 ('F6', b'SESSION Session 1 completed VIEW bottom', (b'History line 39',), ()),
                 ('F7', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
-                ('F4', b'Quit:ESC', (('done', 'Session 1'),), ()),
+                ('F4', b'Quit:ESC', (('idle', 'Session 1'),), ()),
                 ('F3', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
                 ('F11', b'SESSION Session 1 running VIEW away', (b'History line 14',), ()),
                 ('F6', b'SESSION Session 1 completed VIEW away', (b'History line 14',), ()),
@@ -400,13 +400,13 @@ for run in (1, 2):
                 ('F7', b'Session 1', (), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 running', (b'busy-note',), (b'Session 2 answer',)),
                 ('F6', b'SESSION Session 1 completed', (b'Session 1 answer',), (b'Session 2 answer',)),
-                ('F4', b'Quit:ESC', (('done', 'Session 1'), ('idle', 'Session 2')), (), 'Session 1'),
+                ('F4', b'Quit:ESC', (('idle', 'Session 1'), ('idle', 'Session 2')), (), 'Session 1'),
                 ('F8', b'Session 2', (), (), 'Session 2'),
                 ('F11', b'waiting', (('waiting', 'Session 2'),), (b'Session 1 answer',), 'Session 2'),
                 ('F3', b'SESSION Session 2 running', (b'Prompt Session 2',), (b'Session 1 answer',)),
                 ('F6', b'SESSION Session 2 completed', (b'Session 2 answer',), (b'Session 1 answer',)),
                 ('F9', b'SESSION Session 2 failed', (b'Trigger fake failure',), (b'Session 1 answer',)),
-                ('F4', b'Quit:ESC', (('done', 'Session 1'), ('failed', 'Session 2')), (), 'Session 2'),
+                ('F4', b'Quit:ESC', (('idle', 'Session 1'), ('failed', 'Session 2')), (), 'Session 2'),
                 ('F7', b'Session 1', (), (), 'Session 1'),
                 ('F3', b'SESSION Session 1 completed', (b'Session 1 answer',), (b'Session 2 answer',)),
             ]
@@ -477,7 +477,7 @@ for run in (1, 2):
                 ('w', b'Workspace intro:', (b'no clone, no sandbox',), ()),
                 ('Enter', b'A git repository was detected', (str(repo).encode(), b'Yes, use it', b'No, choose another'), ()),
                 ('Enter', b'Thread: renamed | workspace: ' + str(repo).encode(), (), (b'A git repository',)),
-                ('Escape', b'Quit:ESC', (('done', 'renamed'),), (b'Thread: renamed',), 'renamed'),
+                ('Escape', b'Quit:ESC', (('idle', 'renamed'),), (b'Thread: renamed',), 'renamed'),
             ]
         elif args.tools:
             name_box = b'Enter new thread name (ESC to cancel):'
@@ -504,7 +504,7 @@ for run in (1, 2):
                 ('Escape', b'The command was denied.', (b'Tool result [tools-call-2]: Error: the user denied this tool call; it was not run.',),
                  (ask, b'hello from shell 2\n')),
                 ('Escape', b'Rename:n', (), ()),
-                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Thread: tools',), 'tools'),
+                ('Escape', b'Quit:ESC', (('idle', 'tools'),), (b'Thread: tools',), 'tools'),
                 # 14: Security: Require approvals off (AgentConfig::mode yolo) applies to the thread.
                 ('c', b'Configuration:', menu, ()),
                 ('Down', b'Configuration:', (), ()),
@@ -512,7 +512,7 @@ for run in (1, 2):
                 ('Enter', b'Security:', (b'Require approvals for running shell commands [on]',), ()),
                 ('Enter', b'Require approvals for running shell commands [off]', (), ()),
                 ('Escape', b'Configuration:', menu, (b'Security:',)),
-                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Configuration:',), 'tools'),
+                ('Escape', b'Quit:ESC', (('idle', 'tools'),), (b'Configuration:',), 'tools'),
                 # 21: the thread reopens with the History focus it was left with; i: Input.
                 ('Enter', b'Rename:n', (b'The command was denied.',), (b'Thread#',)),
                 ('i', b'FocusHistory:ESC', (), ()),
@@ -520,7 +520,7 @@ for run in (1, 2):
                 # 24: no popup: the command runs at once.
                 ('C-d', b'Command output: hello from shell 3', (b'Tool result [tools-call-3]: hello from shell 3',), (ask,)),
                 ('Escape', b'Rename:n', (), ()),
-                ('Escape', b'Quit:ESC', (('done', 'tools'),), (b'Thread: tools',), 'tools'),
+                ('Escape', b'Quit:ESC', (('idle', 'tools'),), (b'Thread: tools',), 'tools'),
             ]
         elif args.config:
             name_box = b'Enter new thread name (ESC to cancel):'

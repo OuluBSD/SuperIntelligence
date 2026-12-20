@@ -16,7 +16,7 @@ String FormatTokenCount(int64 n);
 // "[tokens:{in:2.23K out:12}]"; empty while no usage is known.
 String TokenCounterText(int64 in, int64 out);
 // Sums the usage of the assistant messages on the selected branch.
-void   ConversationTokens(const Conversation& conversation, int64& in, int64& out);
+void   ConversationTokens(const Conversation& conversation, int64& in, int64& out, bool running = false);
 
 // What the current turn has done since its user message: provider requests
 // (assistant messages, plus the one in progress) and tool results.
