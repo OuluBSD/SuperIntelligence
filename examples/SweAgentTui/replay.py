@@ -31,19 +31,22 @@ parser.add_argument('--noctium-flow', action='store_true',
                     help='walk the whole noctium flow in one run at 104x54, from the welcome popup to ESC quit')
 parser.add_argument('--kilo-transcript', action='store_true',
                     help='the styled transcript (kilo look): Markdown, Thought and tool blocks, scanner, exit summary')
+parser.add_argument('--kilo-composer', action='store_true',
+                    help='the kilo composer: slash popup, /compact, Tab modes, ! shell mode, copy on select, pickers')
 parser.add_argument('--theme', choices=('noctium', 'kilo'),
                     help='run the app with this theme (truecolor); color checks read its roles from --dump-theme')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view, args.config, args.tools, args.noctium_flow, args.kilo_transcript)) > 1:
+        args.thread_view, args.config, args.tools, args.noctium_flow, args.kilo_transcript, args.kilo_composer)) > 1:
     parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view, '
-                 '--config, --tools, --noctium-flow and --kilo-transcript are separate cases')
+                 '--config, --tools, --noctium-flow, --kilo-transcript and --kilo-composer are separate cases')
 KILO = args.kilo_transcript
-WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO
+KC = args.kilo_composer
+WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO or KC
 # The noctium flow always names its theme (noctium by default); the kilo transcript kilo.
-THEME = args.theme or ('noctium' if args.noctium_flow else 'kilo' if KILO else None)
+THEME = args.theme or ('noctium' if args.noctium_flow else 'kilo' if KILO or KC else None)
 WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
@@ -57,11 +60,31 @@ ROLES = _THEME_JSON['roles']
 # "You:"/"Octium:" labels), collapsible_blocks, message_panels, scanner.
 FLAGS = _THEME_JSON.get('flags', {})
 PANELS = FLAGS.get('message_panels', False)
+# picker_panels: the vendor and model choosers are the shared picker panel (kilo); composer_panel:
+# the composer is a panel with a mode line, '/' popup, '!' shell mode and Tab through the modes.
+PICKER = FLAGS.get('picker_panels', False)
+COMPOSER = FLAGS.get('composer_panel', False)
+BACKDROP = _THEME_JSON.get('backdrop_alpha', 0)
+
+
+def picker_search_row(query, large=True):
+    # The search row of a picker panel as the plain capture shows it: the query from cell 12
+    # (large, 88 cells at x 8) or 26 (60 cells at x 22), on a row of its own.
+    return b'\n' + b' ' * (12 if large else 26) + query.encode()
+
+
+# The noctium popup texts of the vendor and model choosers as the picker panel shows them.
+_PICKED = {b'Choose an LLM vendor:': b'Connect a provider', b'OpenRouter*': '\u25cf OpenRouter'.encode(),
+           b'Choose a OpenRouter model:': b'Select model', b'openai/gpt-6.1-terra*': '\u25cf openai/gpt-6.1-terra'.encode(),
+           b'Search: 6.1-terra': picker_search_row('6.1-terra'), b'Search: luna': picker_search_row('luna')}
 
 
 def presented(marker):
     # A marker of the literal transcript (noctium: "You:"/"Octium:" labels, tool lines, visible
-    # Markdown) as the styled transcript of a message_panels theme shows the same thing.
+    # Markdown) as the styled transcript of a message_panels theme shows the same thing; a
+    # marker of the vendor and model popups as the picker panel shows it (picker_panels).
+    if PICKER and isinstance(marker, bytes) and marker in _PICKED:
+        return _PICKED[marker]
     if not PANELS or not isinstance(marker, bytes):
         return marker
     bar = '\u2503  '.encode()
@@ -81,6 +104,9 @@ def presented(marker):
 
 if KILO and not PANELS:
     parser.error('--kilo-transcript needs a theme with message panels (--theme kilo)')
+if KC and not (PANELS and PICKER and COMPOSER and FLAGS.get('toasts') and FLAGS.get('copy_on_select')):
+    parser.error('--kilo-composer needs a theme with message panels, pickers, a composer panel, toasts and '
+                 'copy on select (--theme kilo)')
 # The noctium captures are references only for the noctium theme.
 COMPARE = args.captures.is_dir() and (THEME or 'noctium') == 'noctium'
 NO_COMPARE = (f'captures not found at {args.captures}; comparison skipped' if not args.captures.is_dir() else
@@ -154,12 +180,14 @@ _VIEW = [(0, 'Thread: testi', 'header_text', 'header_bg'), (47, 'What can I help
          (53, 'Nav:', 'nav_text', 'nav_bg'), (53, 'Ctrl-d', 'nav_key', 'nav_bg')]
 FLOW_ROLE_CHECKS = [
     (0, [(24, 'Welcome to SweAgent.', 'popup_text', 'popup_bg'), (23, '┌──', 'popup_border', 'popup_bg')]),
-    (1, [(24, 'Choose an LLM vendor:', 'popup_text', 'popup_bg')]),
+    (1, [(23, 'Connect a provider', 'picker_title', 'picker_bg')] if PICKER else
+        [(24, 'Choose an LLM vendor:', 'popup_text', 'popup_bg')]),
     (6, [(27, '*****', 'input_text', 'popup_bg')]),
     (10, _LIST),
     (14, _LIST + [(1, 'testi', 'table_cursor_text', 'table_cursor_bg')]),
     (16, _VIEW),
-    (17, _VIEW + [(48, 'hello world!', 'composer_text', None)]),
+    (17, _VIEW + [(49, 'hello world!', 'composer_text', 'composer_bg') if COMPOSER else
+                  (48, 'hello world!', 'composer_text', None)]),
     (20, _VIEW + ([(2, '\u2503', 'user_bar', 'transcript_bg'), (2, 'hello world!', 'text', 'panel_bg'),
                    (5, 'Hello world! How can I help?', 'text', 'transcript_bg'), (7, '\u25a3', 'footer_mode', 'transcript_bg')]
                   if PANELS else
@@ -276,15 +304,24 @@ def config_walk(state):
     # search, Preferences, Security, back to the list.
     prefs = b'Preferences:'
     menu = CONFIG_MENU
+    # The model chooser as a picker starts on the current model (kilo 151718.272) instead of the
+    # first row, so its Up steps stay within the list; the walk picks the same model.
+    chooser = [
+        ('Enter', b'Choose a OpenRouter model:', (b'openai/gpt-6.1-terra*', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
+        ('Up', b'Choose a OpenRouter model:', (b'openai/gpt-6.1-terra', b'openai/gpt-6.1-sol'), ()),
+        ('Up', b'Choose a OpenRouter model:', (), ()),
+    ] if PICKER else [
+        ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
+        ('Up', b'x-ai/grok-4', (b'openai/gpt-6.1-terra*', b'google/gemini-3.1-pro-preview'), (b'anthropic/',)),
+        ('Up', b'x-ai/grok-4', (), ()),
+    ]
     return [
         # +0: c: Configuration; Enter: LLM config with the current values.
         ('c', b'Configuration:', menu, ()),
         ('Enter', b'LLM config:', (b'Vendor [openrouter]', b'Model [openai/gpt-6.1-terra]', b'API key [set]'), ()),
         ('Down', b'LLM config:', (), ()),
         # +3: the tall model chooser; Up wraps to the end of the list.
-        ('Enter', b'Choose a OpenRouter model:', (b'anthropic/claude-haiku-4.5', b'openai/gpt-5.3-chat'), (b'x-ai/grok-4',)),
-        ('Up', b'x-ai/grok-4', (b'openai/gpt-6.1-terra*', b'google/gemini-3.1-pro-preview'), (b'anthropic/',)),
-        ('Up', b'x-ai/grok-4', (), ()),
+    ] + chooser + [
         # +6: type-to-search: "luna" leaves the two luna models.
         ('TEXT:luna', b'Search: luna', (b'openai/gpt-5.6-luna', b'openai/gpt-6-luna'), (b'x-ai/grok-4', b'terra')),
         ('Down', b'Search: luna', (), ()),
@@ -485,11 +522,21 @@ def check_roles(name, ansi, checks):
     return report, failed
 
 
+def dimmed(color):
+    # A '#rrggbb' color under black at BACKDROP alpha, rounded as DimColor in Picker.cpp.
+    if BACKDROP <= 0 or not isinstance(color, str) or not color.startswith('#'):
+        return color
+    keep = 255 - BACKDROP
+    return '#' + ''.join('%02x' % ((int(color[i:i + 2], 16) * keep + 127) // 255) for i in (1, 3, 5))
+
+
 def foreign_colors(result):
     # Colors on any captured screen that no theme role gives (in either layer).
     allowed = {39, 49}
     for role in ROLES:
         allowed |= {role_color(role, 'fg'), role_color(role, 'bg')}
+    # Behind a picker panel the screen is dimmed: black at the theme's backdrop_alpha over a role.
+    allowed |= {dimmed(c) for c in list(allowed)}
     found = {}
     for path in sorted(result.glob('*.ansi')):
         for row in styled_cells(path.read_text(encoding='utf-8')):
@@ -778,7 +825,8 @@ def kilo_capture_compare(result):
     block('list', 12, '152353.762', '- First item', '- First item', 2, lambda eq, k: 'UNEXPLAINED')
     block('quote', 12, '152353.762', 'A quoted line', 'A quoted line', 1, lambda eq, k: 'UNEXPLAINED')
     block('footer', 12, '152353.762', '\u25a3', '\u25a3', 1,
-          lambda eq, k: "fake session: SweAgent's approval mode (Yolo) and model id where kilo shows its agent mode (Code) and model name; the duration is the fake clock's",
+          lambda eq, k: ("fake session: the agent mode (Code) as kilo, but the model id where kilo shows its model name; the duration is the fake clock's"
+                         if COMPOSER else "fake session: SweAgent's approval mode (Yolo) and model id where kilo shows its agent mode (Code) and model name; the duration is the fake clock's"),
           cap_start='     \u25a3  Code \u00b7 GPT-6 Luna \u00b7 1.9s')
     block('table', 12, '155405.648', '\u250c', '\u250c', 5, lambda eq, k: 'UNEXPLAINED')
     block('diff', 12, '155243.000', '--- demo-before', '--- demo-before', 6, lambda eq, k: 'UNEXPLAINED',
@@ -881,6 +929,303 @@ def kilo_exit_summary(sock, work, result, root, launch):
     if again != lines:
         raise RuntimeError(f'the second exit summary differs: {again!r}; artifacts: {root}')
 
+# ---- --kilo-composer: the steps, role checks and the capture comparison ----
+
+MID = '\u00b7'.encode()
+
+
+def mode_line(word):
+    # The composer's mode line: the mode word, two spaces, '·' and the model (fake sessions name
+    # no provider).
+    return f'{word}  \u00b7 fake/model'.encode()
+
+
+KC_STEPS = {}  # name -> step index, filled by kilo_composer_steps
+
+
+def kilo_composer_steps():
+    footer = lambda mode, tail='': f'\u25a3  {mode} \u00b7 fake/model{tail}'.encode()
+    named = [
+        ('list', (None, b'Quit:ESC', (b'Thread#',), ())),
+        (None, ('n', NAME_BOX, (), ())),
+        (None, ('TEXT:kilo', NAME_BOX, (b'kilo',), ())),
+        (None, ('Enter', b'Archive:a', (('idle', 'kilo'),), (NAME_BOX,), 'kilo')),
+        # The thread: the composer panel in Code mode.
+        ('code', ('Enter', b'FocusHistory:ESC', (b'Thread: kilo', mode_line('Code')), (b'Thread#',))),
+        (None, ('TEXT:hello', b'hello', (), ())),
+        # The answer reports kilo-sized usage: 21.4K in.
+        ('answer', ('C-d', b'[tokens:{in:21.40K out:120}]', (b'Hello! How can I help?', footer('Code', ' \u00b7 0ms')), ())),
+        # '/': the slash popup lists every command above the composer.
+        ('slash', ('/', b'/workspace', (b'/compact', b'/copy', b'/config', b'/exit', b'/help', b'/rename'), ())),
+        ('slash filtered', ('TEXT:com', '  \u2503  /com'.encode(), (b'/compact',), (b'/copy', b'/help', b'/workspace'))),
+        # Enter runs /compact: the divider and a footer without a duration while it runs (held).
+        ('compacting', ('Enter', footer('Compaction'), (' Compaction \u2500'.encode(), b'F6 interrupt',
+                                                     b'[tokens:{in:21.40K out:120}]'),
+                        (b'/compact', b'Next: wait', footer('Compaction', ' \u00b7')))),
+        # F6 releases the fake provider: the summary starts the new context; the counter drops.
+        ('compacted', ('F6', b'[tokens:{in:2.00K out:0}]', (b'Next: wait for the user', footer('Compaction', ' \u00b7 1m 0s')),
+                       (b'F6 interrupt',))),
+        # Tab: Ask, Debug, Orchestrator, Plan (Code wraps around later).
+        ('ask', ('Tab', mode_line('Ask'), (), (mode_line('Code'),))),
+        ('debug', ('Tab', mode_line('Debug'), (), ())),
+        ('orchestrator', ('Tab', mode_line('Orchestrator'), (), ())),
+        ('plan', ('Tab', mode_line('Plan'), (), ())),
+        # '!': shell mode (amber bar, "Shell", "esc exit shell mode").
+        ('shell', ('!', b'esc exit shell mode', ('  \u2503  Shell'.encode(),), (mode_line('Plan'),))),
+        ('shell typed', ('TEXT:seq 1 12', b'seq 1 12', (b'esc exit shell mode',), ())),
+        # Enter: the approval gate (approvals on) asks first.
+        ('approval', ('Enter', b'Run this shell command?', (b'$ seq 1 12', b'Yes, run it'), ())),
+        # Yes: the result block; no model request, the counter unchanged; back to Plan.
+        ('shell result', ('Enter', b'Click to expand', (b'$ seq 1 12', '\u2026'.encode(), footer('Plan'), mode_line('Plan'),
+                                                        b'[tokens:{in:2.00K out:0}]'),
+                          (b'Run this shell command?', b'esc exit shell mode', b'F6 interrupt', footer('Plan', ' \u00b7')))),
+        ('code again', ('Tab', mode_line('Code'), (), (mode_line('Plan'),))),
+        (None, ('Escape', b'Rename:n', (), ())),
+        # A mouse drag over the answer: inverted, copied (OSC 52), "Copied to clipboard".
+        ('selection', ('DRAG:Hello! How can I help?', b'Copied to clipboard', (), ())),
+        # The next key ends the toast (5 s on the fake clock, which moves a minute per key).
+        ('toast gone', ('F8', b'Rename:n', (b'Hello! How can I help?',), (b'Copied to clipboard',))),
+        (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Thread: kilo',), 'kilo')),
+        (None, ('c', b'Configuration:', CONFIG_MENU, ())),
+        (None, ('Enter', b'LLM config:', (b'Vendor [openrouter]', b'Model [openai/gpt-6.1-terra]'), ())),
+        (None, ('Down', b'LLM config:', (), ())),
+        # The model picker: the current model selected first, the screen dimmed behind it.
+        ('model picker', ('Enter', b'Select model', ('\u25cf openai/gpt-6.1-terra'.encode(), b'Choose enter  Cancel esc'),
+                          (b'LLM config:',))),
+        ('model search', ('TEXT:luna', picker_search_row('luna'), (b'openai/gpt-5.6-luna', b'openai/gpt-6-luna'),
+                          (b'x-ai/grok-4', b'terra'))),
+        (None, ('Escape', b'LLM config:', (b'Model [openai/gpt-6.1-terra]',), (b'Select model',))),
+        # The vendor picker: ✓ for a vendor with a key, ● for the current one.
+        ('provider picker', ('Enter', b'Connect a provider', ('\u2713 OpenAI'.encode(), '\u25cf OpenRouter'.encode()),
+                             (b'LLM config:',))),
+        (None, ('Escape', b'LLM config:', (), (b'Connect a provider',))),
+        (None, ('Escape', b'Configuration:', (), (b'LLM config:',))),
+        (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Configuration:',), 'kilo')),
+    ]
+    for i, (name, _) in enumerate(named):
+        if name:
+            KC_STEPS[name] = i
+    return [st for _, st in named]
+
+
+def kilo_composer_checks(result, root, drag):
+    failures, report = [], []
+    cells = lambda name: styled_cells((result / f'step{KC_STEPS[name]}.ansi').read_text(encoding='utf-8'))
+    text = lambda name: (result / f'step{KC_STEPS[name]}.txt').read_text().split('\n')
+    def expect(name, y, x0, x1, ink, paper, what, chars=True):
+        # Cells x0..x1 of row y carry these roles (blank cells: the paper only).
+        rows = cells(name)
+        row = rows[y] if y < len(rows) else []
+        want = role_cell(ink, paper) if ink else None
+        bad = []
+        for x in range(x0, x1 + 1):
+            c = row[x] if x < len(row) else (' ', 39, 49, False, False, False)
+            if ink and c[0] != ' ' and chars and (c[1:] != want if paper else c[1] != want[0] or c[3:] != want[2:]):
+                bad.append((x, c))  # without a paper role: the ink and the attributes
+            elif paper and c[2] != role_color(paper, 'bg'):
+                bad.append((x, c))
+        line = f'{name} row {y} cols {x0}-{x1} {what}: {ink or "-"}/{paper or "-"} ' + (
+            'match' if not bad else f'differs at col {bad[0][0]} ({bad[0][1]!r})')
+        report.append(line)
+        if bad:
+            failures.append(line)
+    # 1. The slash popup: rows 40..46 above the input bar (row 47), bars at 2 and 101.
+    t = text('slash')
+    if [l[4:14].rstrip() for l in t[40:47]] != ['/compact', '/copy', '/config', '/exit', '/help', '/rename', '/workspace']:
+        failures.append(f'slash popup rows: {t[40:47]!r}')
+    for y in range(40, 47):
+        expect('slash', y, 2, 2, 'picker_border', None, 'left bar')
+        expect('slash', y, 101, 101, 'picker_border', None, 'right bar')
+    # The dropdown's selected row: dark text, not bold (153839.186), on the amber bar.
+    expect('slash', 40, 3, 100, None, 'picker_selected_bg', 'selected /compact')
+    row = cells('slash')[40]
+    plain = [c for c in row[4:51] if c[0] != ' ' and (c[1] != role_color('picker_selected_text', 'fg') or c[3])]
+    report.append(f'slash row 40 selected /compact text: ' + ('dark, not bold: match' if not plain else f'differs {plain[0]!r}'))
+    if plain:
+        failures.append(report[-1])
+    expect('slash', 41, 3, 100, None, 'picker_bg', 'row paper')
+    expect('slash', 41, 4, 8, 'picker_text', 'picker_bg', 'name')
+    expect('slash', 41, 36, 72, 'picker_muted', 'picker_bg', 'description')
+    t = text('slash filtered')
+    if not (t[46].startswith('  \u2503 /compact') and '/copy' not in '\n'.join(t[:47])):
+        failures.append(f'filtered slash popup: {t[44:47]!r}')
+    # 2. /compact: the divider in the divider role across cells 2..101; the counter before and after.
+    t = text('compacting')
+    y = next((i for i, l in enumerate(t) if ' Compaction \u2500' in l), None)
+    if y is None:
+        failures.append('no compaction divider')
+    else:
+        rule = t[y][2:102]
+        if rule != '\u2500' * 44 + ' Compaction ' + '\u2500' * 44:
+            failures.append(f'divider text {t[y]!r}')
+        expect('compacting', y, 2, 101, 'divider', None, 'divider')
+    nav = lambda name: text(name)[HEIGHT - 1]
+    if '[tokens:{in:21.40K out:120}]' not in nav('compacting') or '[tokens:{in:2.00K out:0}]' not in nav('compacted'):
+        failures.append(f'counter: {nav("compacting")!r} -> {nav("compacted")!r}')
+    report.append(f'counter: {nav("answer").split()[-2]} before /compact, {nav("compacted").split()[-2]} after')
+    # 3. Modes: the bar (rows 48..51, cell 2) and the mode word (row 51, cell 5) in the mode's role;
+    # the panel paper; the bottom edge.
+    for name, word, role in (('code', 'Code', 'mode_code'), ('ask', 'Ask', 'mode_ask'), ('debug', 'Debug', 'mode_debug'),
+                             ('orchestrator', 'Orchestrator', 'mode_orchestrator'), ('plan', 'Plan', 'mode_plan'),
+                             ('code again', 'Code', 'mode_code'), ('shell', 'Shell', 'mode_shell')):
+        for y in range(48, 52):
+            expect(name, y, 2, 2, role, None, 'bar')
+            expect(name, y, 3, 101, None, 'composer_bg', 'panel paper')
+        expect(name, 51, 5, 4 + len(word), role, 'composer_bg', f'mode word {word}')
+        expect(name, 52, 2, 2, role, None, 'edge')
+        expect(name, 52, 3, 101, 'composer_bg', None, 'edge')
+        if text(name)[51][5:5 + len(word)] != word:
+            failures.append(f'{name}: mode line {text(name)[51]!r}')
+    expect('plan', 51, 13, 22, 'picker_text', 'composer_bg', 'model')
+    t = text('shell')
+    if not t[HEIGHT - 7].rstrip().endswith('esc exit shell mode' + 'O\u2082'):
+        failures.append(f'shell hint row {t[HEIGHT - 7]!r}')
+    expect('shell', HEIGHT - 7, 83, 85, 'picker_text', 'status_bg', 'hint key')
+    expect('shell', HEIGHT - 7, 87, 101, 'picker_muted', 'status_bg', 'hint label')
+    # 4. The shell result: ten lines, … and Click to expand; no user panel; the footer has no
+    # duration; the provider got no request (the counter did not move).
+    t = text('shell result')
+    nums = [l[5:].strip() for l in t if re.fullmatch(r'  \u2503  \d+\s*', l[:HEIGHT * 2])]
+    if nums != [str(i) for i in range(1, 11)]:
+        failures.append(f'shell result lines {nums}')
+    if any(l.startswith('  \u2503  seq 1 12') for l in t):
+        failures.append('the shell command shows as a user message')
+    if not any(l.rstrip() == '     \u25a3  Plan \u00b7 fake/model' for l in t):
+        failures.append('the shell footer is not "\u25a3  Plan \u00b7 fake/model" without a duration')
+    if nav('shell result') != nav('compacted'):
+        failures.append('the shell command changed the counter')
+    # 5. Selection and toast: the dragged cells inverted, the toast in the top-right corner,
+    # the clipboard (tmux's buffer via OSC 52).
+    x0, y, x1 = drag
+    expect('selection', y, x0, x1 - 1, 'selection_text', 'selection_bg', 'selected text')
+    expect('selection', y, x1, x1 + 2, None, None, 'after the selection')
+    for yy in (2, 3, 4):
+        expect('selection', yy, 77, 77, 'toast_bar', 'toast_bg', 'toast left bar')
+        expect('selection', yy, 101, 101, 'toast_bar', 'toast_bg', 'toast right bar')
+        expect('selection', yy, 78, 100, None, 'toast_bg', 'toast paper')
+    expect('selection', 3, 80, 98, 'toast_text', 'toast_bg', 'toast text')
+    if text('selection')[3][77:102] != '\u2503  Copied to clipboard  \u2503':
+        failures.append(f'toast row {text("selection")[3]!r}')
+    clip = (result / f'step{KC_STEPS["selection"]}.clipboard').read_bytes()
+    if clip != b'Hello! How can I help?':
+        failures.append(f'clipboard {clip!r}')
+    report.append(f'clipboard (tmux buffer from OSC 52): {clip.decode()!r}')
+    sel = cells('selection')[y]
+    after = cells('toast gone')[y]
+    if [c[1:3] for c in after[x0:x1]] != [c[1:3] for c in sel[x0:x1]]:
+        report.append('the selection stays after the toast')
+    # 6. The pickers: title, current dot on the selection bar, the backdrop dimmed.
+    t = text('model picker')
+    y = next(i for i, l in enumerate(t) if 'Select model' in l)
+    expect('model picker', y, 12, 23, 'picker_title', 'picker_bg', 'title')
+    expect('model picker', y, 89, 91, 'picker_muted', 'picker_bg', 'esc')
+    expect('model picker', y + 2, 12, 17, 'picker_muted', 'picker_bg', 'search placeholder')
+    yc = next(i for i, l in enumerate(t) if '\u25cf openai/gpt-6.1-terra' in l)
+    expect('model picker', yc, 9, 94, None, 'picker_selected_bg', 'selection bar')
+    expect('model picker', yc, 12, 31, 'picker_selected_text', 'picker_selected_bg', 'current model')
+    if t[yc][10] != '\u25cf':
+        failures.append(f'current dot not at cell 10: {t[yc]!r}')
+    nav_bg = role_color('nav_bg', 'bg')
+    dim = cells('model picker')[HEIGHT - 1][0]
+    if dim[2] != dimmed(nav_bg):
+        failures.append(f'backdrop: nav paper {dim[2]} is not {dimmed(nav_bg)} (nav_bg {nav_bg} dimmed)')
+    report.append(f'backdrop: nav paper {nav_bg} -> {dim[2]} (black at alpha {BACKDROP})')
+    t = text('model search')
+    y = next(i for i, l in enumerate(t) if l.startswith(' ' * 12 + 'luna'))
+    expect('model search', y, 12, 15, 'picker_muted', 'picker_bg', 'query')
+    t = text('provider picker')
+    y = next(i for i, l in enumerate(t) if '\u2713 OpenAI' in l)
+    expect('provider picker', y, 24, 24, 'picker_ok', 'picker_bg', 'check mark')
+    y = next(i for i, l in enumerate(t) if 'Connect a provider' in l)
+    expect('provider picker', y, 26, 43, 'picker_title', 'picker_bg', 'title')
+    (result / 'kilo-composer-checks.txt').write_text('\n'.join(report) + '\n')
+    (result / 'capture-compare.txt').write_text(kilo_composer_compare(result))
+    if failures:
+        (result / 'kilo-composer-failures.txt').write_text('\n'.join(failures) + '\n')
+        raise RuntimeError('kilo composer: ' + '; '.join(failures[:12]) + f'; artifacts: {root}')
+
+
+def kilo_composer_compare(result):
+    out = [f'# --kilo-composer --theme {THEME}: our screens against the kilo captures ({WIDTH}x{HEIGHT})', '',
+           'Cell by cell: text, fg, bg, bold, italic, underline (blank cells: paper only). Our input bar',
+           'stays at row 47, so our composer panel is one row lower than kilo\'s (ours 48-52, kilo 47-51).', '']
+    if not args.captures.is_dir():
+        return '\n'.join(out + [f'captures not found at {args.captures}; comparison skipped']) + '\n'
+    total = [0, 0]
+    ours = lambda name: styled_cells((result / f'step{KC_STEPS[name]}.ansi').read_text(encoding='utf-8'))
+    cap = lambda stamp: styled_cells(KILO_CAPTURE(stamp).read_text(encoding='utf-8', errors='replace'))
+    def block(title, name, stamp, oy, ty, count, reasons, columns=None):
+        if not KILO_CAPTURE(stamp).exists():
+            out.append(f'{title}: capture {stamp} missing'); return
+        lines, same, n = compare_rows(f'{title} ({name} vs {stamp})', ours(name), cap(stamp), oy, ty, count, reasons,
+                                      columns)
+        out.extend(lines); total[0] += same; total[1] += n
+    fake = lambda why: lambda eq, k: why if not eq else 'UNEXPLAINED style difference'
+    # Slash popup (153839.186): kilo lists its skills and matches descriptions too; the first row
+    # (/compact, selected) is compared as is, the others for their layout.
+    block('slash popup, selected row', 'slash filtered', '153839.186', 46, 37, 1,
+          lambda eq, k: "our /compact's description is ours" if not eq else
+          'kilo paints the right bar on the screen color (12,10,9), ours on the terminal default')
+    block('slash popup, other rows (layout)', 'slash', '153839.186', 41, 38, 6,
+          fake('other commands (kilo: its skills and commands)'), columns=range(0, 36))
+    block('composer with /com', 'slash filtered', '153839.186', 48, 47, 5,
+          fake('fake data: our mode is Plan only in the capture (ours: Code) and our model fake/model, no provider'))
+    # Compaction (153914.387 running, 153933.786 done).
+    block('compaction divider', 'compacting', '153914.387', next(i for i, r in enumerate(ours('compacting'))
+          if ' Compaction \u2500' in ''.join(c[0] for c in r)), 43, 1, lambda eq, k: 'UNEXPLAINED')
+    block('compaction footer (running)', 'compacting', '153914.387', next(i for i, r in enumerate(ours('compacting'))
+          if '\u25a3  Compaction' in ''.join(c[0] for c in r)), 45, 1, fake('fake data: model fake/model (kilo: GLM Flash Latest)'))
+    block('compaction footer (done)', 'compacted', '153933.786', next(i for i, r in enumerate(ours('compacted'))
+          if '\u25a3  Compaction' in ''.join(c[0] for c in r)), 
+          next((i for i, r in enumerate(cap('153933.786')) if '\u25a3  Compaction' in ''.join(c[0] for c in r)), 0), 1,
+          fake('fake data: model and the fake clock\'s duration'))
+    # Modes (152025.649 notes the colors; the composer rows of 154603.313 show Plan).
+    block('composer in Plan mode', 'plan', '154603.313', 48, 47, 5,
+          fake('fake data: model fake/model without a provider (kilo: GLM Flash Latest OpenRouter)'))
+    # Shell mode (154533.375): the composer, then the hint (kilo's hint row 52, ours the input bar).
+    block('shell mode composer', 'shell typed', '154533.375', 48, 47, 5,
+          fake('fake data: our command is seq 1 12 (kilo typed ls)'))
+    block('shell mode hint', 'shell', '154533.375', HEIGHT - 7, 52, 1,
+          lambda eq, k: 'ours: the hint in the input bar (status_bg paper) with its O\u2082 end cap; kilo: its own hint row',
+          columns=range(83, 102))
+    # The shell result (154603.313): the block and the footer without a duration.
+    t = [''.join(c[0] for c in r) for r in ours('shell result')]
+    top = next(i for i, l in enumerate(t) if '$ seq 1 12' in l) - 1
+    block('shell result block', 'shell result', '154603.313', top, 27, 17,
+          fake('fake data: seq 1 12 prints 1..12 (kilo ran ls)'))
+    block('shell result footer', 'shell result', '154603.313', top + 18, 45, 1,
+          fake('fake data: model fake/model'))
+    # Toast and selection (155503.338).
+    block('toast', 'selection', '155503.338', 2, 2, 3, lambda eq, k: 'UNEXPLAINED', columns=range(77, 102))
+    sel = ours('selection')
+    x0, y, x1 = next((x, yy, x + 22) for yy, r in enumerate(sel) for x in [''.join(c[0] for c in r).find('Hello! How')] if x >= 0)
+    kilo = cap('155503.338')
+    inv = [c[1:3] for r in kilo[30:45] for c in r if c[2] == '#fafaf9' and c[0] != ' ']
+    mine = sorted(set(c[1:3] for c in sel[y][x0:x1]))
+    out.append(f'selection: our selected cells {mine}; kilo\'s selected cells {sorted(set(inv))} '
+               f'({"match" if set(inv) == set(mine) else "differ"})')
+    # Pickers (151718.272 model, 151642.004 provider): same geometry (88x29 at 8,13; 60 wide at x 22).
+    block('model picker title and search', 'model picker', '151718.272', 13, 13, 4, lambda eq, k: 'UNEXPLAINED',
+          columns=range(8, 96))
+    block('model picker hint row', 'model picker', '151718.272', 40, 40, 2,
+          fake("SweAgent's picker keys (Choose enter, Cancel esc); kilo: Connect provider ctrl+a, Favorite ctrl+f"),
+          columns=range(8, 96))
+    block('provider picker title and search', 'provider picker', '151642.004', 22, 13, 5, lambda eq, k: 'UNEXPLAINED',
+          columns=range(22, 82))
+    out += ['', f'Total: {total[0]}/{total[1]} compared rows match cell by cell', '',
+            'Layout differences (not compared cell by cell):',
+            '- our input bar (noctium\'s, with the scanner) stays at row 47, so the composer panel is rows 48-52 and the',
+            '  hint "esc exit shell mode" sits in the input bar; kilo has a hint row under its panel (row 52).',
+            '- the slash popup matches command names only; kilo matches descriptions too and lists its skills.',
+            "- the model picker lists the vendor's models in one group; kilo groups favorites, Recent and providers.",
+            "- the provider picker lists SweAgent's four vendors without sections; kilo: Popular and Providers.",
+            '- kilo shows the context size (21.4K (2%)); ours is the noctium counter [tokens:{in:.. out:..}] in the footer',
+            '  (after /compact the input is the summary: 2.00K).',
+            '- the shell command result footer has no duration in both; ours shows the agent mode (Plan) as kilo does.',
+            '- kilo shows a toast for 5 s of wall clock; replays end it at the next key (the fake clock moves a minute per key).']
+    return '\n'.join(out) + '\n'
+
+
 for run in (1, 2):
     result = root / f'replay-{run}'
     result.mkdir()
@@ -894,13 +1239,17 @@ for run in (1, 2):
         dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config or args.tools else [])
         if args.tools:  # the tools replay shows "Running commands:" before the first approval
             dismissed.remove('running-commands')
-        if KILO:
+        if KILO or KC:
             dismissed = THREAD_VIEW_HELP + ['first-thread', 'threads']
         (home / '.sweagent' / 'sweagenttui.json').write_text(
             '{"dismissed_help":%s%s}' % (str(dismissed).replace("'", '"'), ',"show_message_times":true' if KILO else ''))
-    if args.start_flow or args.config or args.noctium_flow:
+    if args.start_flow or args.config or args.noctium_flow or KC:
         (home / 'openrouter-models.txt').write_text('\n'.join(MODELS) + '\n')
-    if args.config:
+    if KC:
+        # The provider picker's ✓: OpenAI has a (fake) key too.
+        (home / 'openai-apikey.txt').write_text(FAKE_KEY.replace('or-v1', 'oa'))
+        (home / 'openai-apikey.txt').chmod(0o600)
+    if args.config or KC:
         # The captured state: OpenRouter with a key and openai/gpt-6.1-terra. Effort and
         # approvals keep SweAgent's defaults (default, on), so the walk changes them.
         key = home / 'openrouter-apikey.txt'
@@ -914,7 +1263,7 @@ for run in (1, 2):
     tools_work = root / 'tools-work'
     if KILO and tools_work.exists():  # the app keeps it (for --session); each run starts empty
         shutil.rmtree(tools_work)
-    if args.tools or args.noctium_flow or KILO:
+    if args.tools or args.noctium_flow or KILO or KC:
         tools_work.mkdir(exist_ok=True)
     if args.noctium_flow:  # what noctium's `ls` listed in its sandbox home (150046.825)
         for name in ('shared', 'tmp'):
@@ -928,14 +1277,16 @@ for run in (1, 2):
         # match the screen of the launch it waits for.
         launch_dump = lambda n: dump / str(n) if args.start_flow else dump
         # TZ=UTC: thread times are local times of a fixed fake clock.
-        launch = lambda n: ('env TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
+        # --kilo-composer: OSC 52 on, outside tmux's passthrough (TMUX unset), so tmux's own
+        # set-clipboard takes the copied text into its buffer.
+        launch = lambda n: ('env ' + ('-u TMUX UPP_TUI_OSC52=1 ' if KC else '') + 'TERM=xterm-256color TZ=UTC UPP_TUI_STRICT_FONTS=0 HOME=' +
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') +
                   # A named theme runs in truecolor, so RGB roles reach the capture as given.
                   (' UPP_TUI_COLORS=truecolor' if THEME else '') +
-                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow or KILO else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow or KILO or KC else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
                   (' --theme ' + THEME if THEME else '') +
-                  (' --kilo-transcript-replay' if KILO else ' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
+                  (' --kilo-transcript-replay' if KILO else ' --kilo-composer-replay' if KC else ' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -957,6 +1308,8 @@ for run in (1, 2):
         tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', str(WIDTH), '-y', str(HEIGHT), 'sleep 60')
         tmux(sock, 'set-option', '-g', 'status', 'off')
         tmux(sock, 'set-option', '-g', 'window-size', 'manual')
+        if KC:
+            tmux(sock, 'set-option', '-g', 'set-clipboard', 'on')
         tmux(sock, 'new-session', '-d', '-s', 'probe', '-x', str(WIDTH), '-y', str(HEIGHT), command)
         if args.viewport:
             tmux(sock, 'pipe-pane', '-t', 'probe', 'cat > ' + shlex.quote(str(work / 'terminal.raw')))
@@ -1190,6 +1543,8 @@ for run in (1, 2):
                 ('e', b'Click to expand', (b'\xe2\x80\xa6',), (b'Click to collapse',)),
                 ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Thread: kilo',), 'kilo'),
             ]
+        elif KC:
+            steps = kilo_composer_steps()
         elif args.noctium_flow:
             # The user's order through the noctium captures, in one run of the app.
             stars = b'*' * len(FAKE_KEY)
@@ -1251,7 +1606,8 @@ for run in (1, 2):
             if key:
                 if key == 'TAB-SEND':
                     tmux(sock, 'send-keys', '-t', 'probe', 'Tab')
-                    wait_state(sock, dump, b'Composer tab inserted')
+                    # With a composer panel Tab is the next agent mode (Ask), not a tab character.
+                    wait_state(sock, dump, b'Ask ' if COMPOSER else b'Composer tab inserted')
                     tmux(sock, 'send-keys', '-t', 'probe', 'C-d')
                 elif key.startswith('RESIZE:'):
                     width, height = key.removeprefix('RESIZE:').split('x')
@@ -1261,6 +1617,20 @@ for run in (1, 2):
                         raise RuntimeError(f'resize geometry mismatch: {size!r}; artifacts: {root}')
                 elif key.startswith('TEXT:'):
                     tmux(sock, 'send-keys', '-t', 'probe', '-l', key[5:])
+                elif key.startswith('DRAG:'):
+                    # An SGR mouse drag over the text: press on its first cell, motion, release after
+                    # its last cell (1-based cells), as a terminal sends it.
+                    target = key[5:].encode()
+                    lines = state[0].split(b'\n')
+                    y = next(i for i, line in enumerate(lines) if target in line)
+                    x = len(lines[y][:lines[y].index(target)].decode())
+                    end = x + len(key[5:])
+                    click_at = (x, y, end)
+                    # One event at a time, as a hand moves: the app sees the press before the motion.
+                    for event in (f'\x1b[<0;{x + 1};{y + 1}M', f'\x1b[<32;{x + 4};{y + 1}M',
+                                  f'\x1b[<32;{end + 1};{y + 1}M', f'\x1b[<0;{end + 1};{y + 1}m'):
+                        tmux(sock, 'send-keys', '-t', 'probe', '-l', event)
+                        time.sleep(.3)
                 elif key.startswith('CLICK:'):
                     # An SGR mouse press and release on the text (1-based cells), as a terminal sends it.
                     target = key[6:].encode()
@@ -1284,6 +1654,17 @@ for run in (1, 2):
                     raise RuntimeError(f'step {step} contains unexpected text {unexpected!r}; artifacts: {root}')
             for ext, data in zip(('txt', 'ansi', 'dump.txt', 'attrs'), state):
                 (result / f'step{step}.{ext}').write_bytes(data)
+            if KC and key and key.startswith('DRAG:'):
+                # What the app copied: tmux's buffer, set from the app's OSC 52 (set-clipboard on).
+                deadline = time.monotonic() + 5
+                buffer = b''
+                while time.monotonic() < deadline:
+                    try:
+                        buffer = tmux(sock, 'show-buffer')
+                        break
+                    except subprocess.CalledProcessError:
+                        time.sleep(.1)
+                (result / f'step{step}.clipboard').write_bytes(buffer)
         if args.viewport:
             import re
             captured = [(result / f'step{n}.txt').read_text() for n in (5, 7, 8, 9)]
@@ -1589,6 +1970,8 @@ for run in (1, 2):
                 raise RuntimeError('noctium flow: ' + '; '.join(failures[:12]) + f'; artifacts: {root}')
         if KILO:
             kilo_checks(result, steps, root, click_at)
+        if KC:
+            kilo_composer_checks(result, root, click_at)
         if args.tools:
             # The settings now hold yolo (approvals off), and the thread's commands ran in its workspace.
             if not re.search(r'mode:\s*"?yolo', (home / '.sweagent' / 'settings.yaml').read_text()):
@@ -1649,7 +2032,7 @@ for run in (1, 2):
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
         tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config or args.tools or
-             args.noctium_flow else 'F10')
+             args.noctium_flow or KC else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
