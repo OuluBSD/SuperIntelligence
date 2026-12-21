@@ -101,6 +101,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	int64 accessed = 0; // last MarkAccessed() (a UI opened or left it); 0 in older catalogs
 	bool needs_review = false;
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
+	bool pinned = false;   // a UI lists it first (SetPinned); missing in older catalogs = false
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
@@ -120,7 +121,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  last_error(o.last_error),
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
-	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived),
+	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
 	  agent_mode(o.agent_mode), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
@@ -143,6 +144,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		accessed = o.accessed;
 		needs_review = o.needs_review;
 		archived = o.archived;
+		pinned = o.pinned;
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
@@ -171,6 +173,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("accessed", accessed)
 		    ("needs_review", needs_review)
 		    ("archived", archived)
+		    ("pinned", pinned)
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
@@ -315,6 +318,10 @@ public:
 	// queued session cannot be archived. Neither changes the conversation.
 	bool Archive(const String& id, String& error);
 	bool Restore(const String& id, String& error);
+	// Pins a session (AgentSessionInfo::pinned) or unpins it: a UI lists pinned sessions first.
+	// Allowed in any state, also while it runs; only the catalog entry changes (not updated or
+	// modified, so the session keeps its place in time-ordered lists).
+	bool SetPinned(const String& id, bool pinned, String& error);
 	// Renames a session. The name is trimmed; an empty name, a name longer than
 	// MAX_SESSION_NAME characters or with control characters, and an unknown id are
 	// rejected. Duplicate names are allowed. Safe while the session runs: only the

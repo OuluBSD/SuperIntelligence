@@ -5981,12 +5981,86 @@ static bool RunTest52()
 	return success;
 }
 
+static bool RunTest53()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 53: Pinned Sessions In The Catalog          ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_pin_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/pin";
+	ToolPolicyMockProvider provider;
+	auto factory = [&](const AgentSessionInfo&) -> LlmProvider* { return &provider; };
+	String alpha, beta, error;
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([] { return (int64)1000; });
+		check(runtime.Create("Alpha", config, alpha, error) && runtime.Create("Beta", config, beta, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(alpha, info) && !info.pinned, "a new session is not pinned");
+		int64 updated = info.updated, modified = info.modified;
+		runtime.SetClock([] { return (int64)2000; });
+		check(runtime.SetPinned(alpha, true, error), "pin: " + error);
+		check(runtime.GetInfo(alpha, info) && info.pinned && info.updated == updated && info.modified == modified,
+		      "pinned, and its times did not change");
+		check(runtime.SetPinned(alpha, true, error) && runtime.GetInfo(alpha, info) && info.pinned,
+		      "pinning it again changes nothing");
+		error.Clear();
+		check(!runtime.SetPinned("no-such-id", true, error) && error.GetCount(), "an unknown id is refused: " + error);
+		check(LoadFile(catalog).Find("\"pinned\":true") >= 0, "the catalog stores the flag");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo a, b;
+		check(runtime.GetInfo(alpha, a) && a.pinned && runtime.GetInfo(beta, b) && !b.pinned,
+		      "after a restart Alpha is still pinned, Beta is not");
+		check(runtime.SetPinned(alpha, false, error) && runtime.GetInfo(alpha, a) && !a.pinned, "unpin");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before the flag existed: no "pinned" key at all.
+		String text = LoadFile(catalog);
+		text.Replace("\"pinned\":false,", "");
+		text.Replace(",\"pinned\":false", "");
+		check(text.Find("pinned") < 0 && SaveFile(catalog, text), "an older catalog without the key");
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		Vector<AgentSessionInfo> list = runtime.List();
+		check(list.GetCount() == 2 && !list[0].pinned && !list[1].pinned, "loads: two sessions, neither pinned");
+		check(runtime.SetPinned(beta, true, error), "and a session of it can be pinned");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 53 PASSED (pinned sessions)\n" : "Task 53 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 53) {
+			bool success = RunTest53();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 52) {
 			bool success = RunTest52();
 			SetExitCode(success ? 0 : 1);
@@ -6215,6 +6289,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest45()) all_ok = false;
 		if(!RunTest46()) all_ok = false;
 		if(!RunTest52()) all_ok = false;
+		if(!RunTest53()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

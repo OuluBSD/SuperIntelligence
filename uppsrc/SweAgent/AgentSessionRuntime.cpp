@@ -1218,6 +1218,28 @@ bool AgentSessionRuntime::Restore(const String& id, String& error)
 	return true;
 }
 
+bool AgentSessionRuntime::SetPinned(const String& id, bool pinned, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.pinned == pinned)
+			return true;
+		session->info.pinned = pinned;
+		if(!SaveCatalogLocked()) {
+			session->info.pinned = !pinned;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
 bool AgentSessionRuntime::Rename(const String& id, const String& name, String& error)
 {
 	String clean = TrimBoth(name);
