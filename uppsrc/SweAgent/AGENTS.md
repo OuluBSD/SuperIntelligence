@@ -17,6 +17,12 @@
   `WhenApproveTool` is the tool approval gate: called before each call of a tool whose `Tool::NeedsApproval()` is true
   (shell, file_write, file_edit); false denies it. `AgentSessionRuntime` with `AgentSessionToolPolicy::APPROVED_TOOLS`
   applies the session's `approval_mode` (`AgentConfig::mode`; `Agent::ApprovalRequired`) and waits for `DecideToolApproval`.
+  Every gate applies the same `ToolApprovalPolicy` (`ApprovalPolicy.h`): `yolo` runs without asking, a tool approved
+  for the session runs without asking again, and only `AgentToolDecision::APPROVE_ONCE` / `APPROVE_FOR_SESSION` run
+  the call. `ConsoleToolApproval` (`AgentCli.h`) is SweAgentCli's gate: a console prompt (deny / approve once /
+  approve for this session); no answer (EOF, Ctrl+C, empty line) or an unknown answer denies, and without a
+  terminal (stdin not a tty) a call is denied without asking unless the mode is `yolo`. Its session approvals end
+  when `AgentConfig::session_id` changes. `SweAgentDemo test 51` covers it.
   The transcript is `Agent::conversation`, a `Conversation` (SuperIntelligence/Conversation): `config.system_prompt`
   as its system prompt, then one branch of user, assistant (reasoning, tool calls, model, usage) and tool messages;
   requests are built with `GetMessages()` (= `BuildPrompt()`), so the shared chat view can show it as is.

@@ -5548,12 +5548,209 @@ static bool RunTest43OpenRouter()
 	return success;
 }
 
+// Task70: SweAgentCli's console tool approval gate (ConsoleToolApproval), scripted answers.
+static bool RunTest51()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 51: SweAgentCli tool approvals (console)    ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_cli_approval_test_" + SessionStore::GenerateId());
+	RealizeDirectory(root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	auto file = [&](const String& name) { return AppendFileName(root, name); };
+
+	// Answers: a queue of lines; "<EOF>" = no answer (WhenReadAnswer returns false).
+	Vector<String> answers;
+	int reads = 0;
+	String written;
+	Vector<String> observations;
+	ScriptedMockProvider provider;
+	Agent agent(20);
+	agent.SetProvider(&provider);
+	agent.config.workspace_dir = root;
+	agent.config.session_id = "cli-approval-a";
+	agent.config.mode = "confirm";
+	agent.AddTool(new ShellTool);
+	agent.AddTool(new ListDirTool);
+	agent.AddTool(new FileWriteTool);
+	agent.WhenObservation = [&](const String& tool, const String& observation) {
+		observations.Add(tool + ": " + observation);
+	};
+	ConsoleToolApproval approval;
+	approval.WhenReadAnswer = [&](String& answer) {
+		reads++;
+		if(answers.IsEmpty())
+			return false;
+		answer = answers[0];
+		answers.Remove(0);
+		return answer != "<EOF>";
+	};
+	approval.WhenWrite = [&](const String& text) { written << text; };
+	approval.Install(agent);
+	check((bool)agent.WhenApproveTool, "Install sets Agent::WhenApproveTool");
+
+	auto run = [&](const Vector<ChatMessage>& script) {
+		provider.script.Clear();
+		for(const ChatMessage& m : script)
+			provider.script.Add(m);
+		provider.call_index = 0;
+		observations.Clear();
+		written.Clear();
+		agent.ExecuteTask("run the scripted tools");
+	};
+	auto denied = [&](int i) {
+		return i < observations.GetCount() && observations[i].Find(Agent::DENIED_OBSERVATION) >= 0;
+	};
+
+	// 1) confirm + terminal: deny, EOF, empty line and an unknown answer do not run;
+	//    list_dir never asks; once runs (and asks again); session runs and skips the next prompt
+	//    of the same tool; another tool still asks.
+	{
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("c1", "shell", ShellArgs("echo d > denied.txt")));
+		s.Add(MakeToolCallResponse("c2", "shell", ShellArgs("echo e > eof.txt")));
+		s.Add(MakeToolCallResponse("c3", "shell", ShellArgs("echo b > blank.txt")));
+		s.Add(MakeToolCallResponse("c4", "shell", ShellArgs("echo u > unknown.txt")));
+		s.Add(MakeToolCallResponse("c5", "list_dir", "{\"path\":\".\"}"));
+		s.Add(MakeToolCallResponse("c6", "shell", ShellArgs("echo o > once.txt")));
+		s.Add(MakeToolCallResponse("c7", "shell", ShellArgs("echo o2 > once2.txt")));
+		s.Add(MakeToolCallResponse("c8", "shell", ShellArgs("echo s1 > s1.txt")));
+		s.Add(MakeToolCallResponse("c9", "shell", ShellArgs("echo s2 > s2.txt")));
+		s.Add(MakeToolCallResponse("c10", "file_write", "{\"path\":\"w.txt\",\"content\":\"x\"}"));
+		s.Add(MakeContentResponse("done"));
+		answers.Clear();
+		for(const char *a : { "d", "<EOF>", "", "maybe", "o", "y", "s", "n" })
+			answers.Add(a);
+		reads = 0;
+		run(s);
+		check(observations.GetCount() == 10, "ten tool results (" + AsString(observations.GetCount()) + ")");
+		check(!FileExists(file("denied.txt")) && denied(0), "deny: not run, the model gets the denial");
+		check(!FileExists(file("eof.txt")) && denied(1), "no answer (EOF): not run");
+		check(!FileExists(file("blank.txt")) && denied(2), "empty answer: not run");
+		check(!FileExists(file("unknown.txt")) && denied(3), "unknown answer: not run");
+		check(observations.GetCount() > 4 && observations[4].StartsWith("list_dir: ") && !denied(4),
+		      "list_dir runs without asking");
+		check(FileExists(file("once.txt")) && FileExists(file("once2.txt")), "approve once runs (twice, asked twice)");
+		check(FileExists(file("s1.txt")) && FileExists(file("s2.txt")), "approve for session runs both shell calls");
+		check(!FileExists(file("w.txt")) && denied(9), "file_write still asks and its deny does not write");
+		check(reads == 8 && approval.Prompts() == 8 && answers.IsEmpty(),
+		      "8 prompts: s2 was not asked (reads " + AsString(reads) + ", prompts " + AsString(approval.Prompts()) + ")");
+		check(written.Find("Approval needed: shell\n  $ echo d > denied.txt\n  Directory: ") >= 0 &&
+		      written.Find("[d]eny / approve [o]nce / approve for this [s]ession (default: deny): ") >= 0,
+		      "prompt text names the tool, command, directory and choices");
+		check(written.Find("Approval needed: file_write\n  path: w.txt") >= 0, "file tool prompt shows the path");
+		check(written.Find("[approval] no answer: denied") >= 0 && written.Find("unknown answer 'maybe'") >= 0 &&
+		      written.Find("[approval] approved once") >= 0 &&
+		      written.Find("[approval] approved for this session: shell") >= 0, "outcome lines");
+	}
+	// 2) Session approvals stay with the session: same session = no prompt, a new session asks again.
+	{
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("r1", "shell", ShellArgs("echo k > kept.txt")));
+		s.Add(MakeContentResponse("kept"));
+		reads = 0;
+		run(s);
+		check(FileExists(file("kept.txt")) && reads == 0, "same session: shell still approved, no prompt");
+		agent.config.session_id = "cli-approval-b";
+		s.Clear();
+		s.Add(MakeToolCallResponse("r2", "shell", ShellArgs("echo r > reset.txt")));
+		s.Add(MakeContentResponse("reset"));
+		answers.Clear();
+		answers.Add("d");
+		run(s);
+		check(!FileExists(file("reset.txt")) && reads == 1 && denied(0), "new session: asked again (denied)");
+	}
+	// 3) yolo on a terminal: runs without asking.
+	{
+		agent.config.mode = "yolo";
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("y1", "shell", ShellArgs("echo y > yolo.txt")));
+		s.Add(MakeToolCallResponse("y2", "file_write", "{\"path\":\"yolo-w.txt\",\"content\":\"x\"}"));
+		s.Add(MakeContentResponse("yolo"));
+		reads = 0;
+		int prompts = approval.Prompts();
+		run(s);
+		check(FileExists(file("yolo.txt")) && FileExists(file("yolo-w.txt")) && reads == 0 &&
+		      approval.Prompts() == prompts && written.IsEmpty(), "yolo: shell and file_write run, no prompt");
+	}
+	// 4) No terminal: confirm denies without reading stdin; yolo runs.
+	{
+		approval.interactive = false;
+		agent.config.mode = "confirm";
+		agent.config.session_id = "cli-approval-c";
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("n1", "shell", ShellArgs("echo n > noterm.txt")));
+		s.Add(MakeContentResponse("noterm"));
+		answers.Clear();
+		answers.Add("s");
+		reads = 0;
+		run(s);
+		check(!FileExists(file("noterm.txt")) && reads == 0 && denied(0) &&
+		      written.Find("[approval] shell denied: no terminal to ask on (mode confirm") >= 0,
+		      "no terminal + confirm: denied without asking");
+		agent.config.mode = "human";
+		run(s);
+		check(!FileExists(file("noterm.txt")) && reads == 0 && denied(0), "no terminal + human: denied");
+		agent.config.mode = "yolo";
+		run(s);
+		check(FileExists(file("noterm.txt")) && reads == 0 && !denied(0) && written.IsEmpty(),
+		      "no terminal + yolo: runs");
+	}
+	// 5) Answer words.
+	{
+		AgentToolDecision d;
+		bool ok = true;
+		for(const char *a : { "d", "n", "No", "deny", " D " })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::DENY;
+		for(const char *a : { "o", "y", "YES", "once" })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::APPROVE_ONCE;
+		for(const char *a : { "s", "a", "always", "Session" })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::APPROVE_FOR_SESSION;
+		for(const char *a : { "", "maybe", "\x1b" })
+			ok &= !ConsoleToolApproval::ParseAnswer(a, d);
+		check(ok, "ParseAnswer words");
+		ToolApprovalPolicy policy;
+		check(!policy.IsPreApproved("confirm", "shell") && !policy.IsPreApproved("human", "shell") &&
+		      policy.IsPreApproved("yolo", "shell"), "shared policy: only yolo skips asking");
+		check(!policy.Decide("shell", AgentToolDecision::DENY) && !policy.IsApprovedForSession("shell") &&
+		      policy.Decide("shell", AgentToolDecision::APPROVE_ONCE) && !policy.IsApprovedForSession("shell") &&
+		      policy.Decide("shell", AgentToolDecision::APPROVE_FOR_SESSION) &&
+		      policy.IsPreApproved("confirm", "shell") && !policy.IsPreApproved("confirm", "file_edit"),
+		      "shared policy: decisions");
+	}
+	// 6) Without a gate the CLI help does not mention approvals.
+	{
+		Agent plain(2);
+		AgentCli cli;
+		cli.SetAgent(&plain);
+		bool without = cli.HandleLine("/help").Find("ask first") < 0;
+		cli.SetAgent(&agent);
+		check(without && cli.HandleLine("/help").Find("ask first") >= 0, "/help mentions approvals only with the gate");
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 51 PASSED (SweAgentCli tool approvals)\n" : "Task 51 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 51) {
+			bool success = RunTest51();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 50) {
 			bool success = RunTest50();
 			SetExitCode(success ? 0 : 1);
