@@ -840,7 +840,7 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 		if(line.fill >= 0) {
 			const ThemeRole& fill = TranscriptRole(line.fill);
 			if(!IsNull(fill.color))
-				w.DrawRect(line.fill_from * cell.cx, y - 1, max(0, line.fill_to - line.fill_from) * cell.cx, h, fill.color);
+				w.DrawRect(line.fill_from * cell.cx, y - 1, max(0, line.fill_to - line.fill_from) * cell.cx, h, fill.Ink(Null));
 		}
 		Vector<int> xs; // x of each character of this visual line, and its end
 		xs.Add(1);
@@ -856,7 +856,7 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 			int xa = xs[a - first], xb = xs[b - first];
 			if(s.paper >= 0) {
 				const ThemeRole& paper = TranscriptRole(s.paper);
-				if(!IsNull(paper.color)) w.DrawRect(xa - 1, y - 1, xb - xa, h, paper.color);
+				if(!IsNull(paper.color)) w.DrawRect(xa - 1, y - 1, xb - xa, h, paper.Ink(Null));
 			}
 			const ThemeRole& role = TranscriptRole(s.style);
 			w.DrawText(xa, y, ~fmt.text + a, role.Apply(font), role.Ink(base.Ink(SColorText())), b - a, fmt.width + a);
@@ -1469,9 +1469,7 @@ public:
 	ComposerFrame() { IgnoreMouse(); NoWantFocus(); Transparent(); }
 	// The margins and the edge: kilo paints them in the screen color (154603.313).
 	void Margin(Draw& w, Size sz) {
-		const ThemeRole& m = ActiveTheme().composer_screen;
-		if(IsNull(m.color)) PaintDefaultPaper(w, sz);
-		else w.DrawRect(sz, m.color);
+		PaintRoleBackground(w, sz, ActiveTheme().composer_screen);
 	}
 	void Set(const String& m, bool sh, const String& mo, const String& pr) {
 		if(m != mode || sh != shell || mo != model || pr != provider) { mode = m; shell = sh; model = mo; provider = pr; Refresh(); }

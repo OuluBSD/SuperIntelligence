@@ -1,6 +1,29 @@
 #include "Theme.h"
+#include <CtrlCore/CtrlCore.h>
 
 namespace Upp {
+
+Color SlotRgb(int slot)
+{
+	static const byte rgb[16][3] = {
+		{   0,   0,   0 }, { 205,   0,   0 }, {   0, 205,   0 }, { 205, 205,   0 },
+		{   0,   0, 238 }, { 205,   0, 205 }, {   0, 205, 205 }, { 229, 229, 229 },
+		{ 127, 127, 127 }, { 255,   0,   0 }, {   0, 255,   0 }, { 255, 255,   0 },
+		{  92,  92, 255 }, { 255,   0, 255 }, {   0, 255, 255 }, { 255, 255, 255 },
+	};
+	const byte *c = rgb[slot & 15];
+	return Color(c[0], c[1], c[2]);
+}
+
+Color ThemeColor(Color c)
+{
+#ifdef PLATFORM_TUI
+	return c;
+#else
+	int slot = IsNull(c) ? -1 : c.GetSpecial();
+	return slot >= 0 && slot < 16 ? SlotRgb(slot) : c;
+#endif
+}
 
 Font ThemeRole::Apply(Font f) const
 {

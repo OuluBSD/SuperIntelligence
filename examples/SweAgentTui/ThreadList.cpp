@@ -166,7 +166,7 @@ static void PaintRoleText(Draw& w, Size sz, const WString& text, const ThemeRole
 	int tw = min(sz.cx, text.GetCount() * cs.cx);
 	PaintDefaultPaper(w, sz);
 	if(!IsNull(paper.color))
-		w.DrawRect(0, 0, tw, sz.cy, paper.color);
+		w.DrawRect(0, 0, tw, sz.cy, paper.Ink(Null));
 	w.DrawText(0, 0, text, ink.Apply(Monospace()), ink.Ink(SColorText()));
 	ApplyRoleInk(w, Size(tw, sz.cy), ink);
 }

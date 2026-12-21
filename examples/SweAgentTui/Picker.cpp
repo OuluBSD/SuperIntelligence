@@ -680,6 +680,19 @@ bool RunPickerTests()
 	                   DimColor(Color(12, 10, 9), 150) == Color(5, 4, 4) && IsNull(DimColor(Null, 150)) &&
 	                   DimColor(Color::Special(3), 150) == Color::Special(3),
 	                   "the backdrop dims RGB colors as black at alpha 150; Null and palette slots stay");
+	// Palette slots (Task72): the terminal's palette in the TUI, xterm's default palette in the GUI,
+	// one mapping for every role lookup.
+	ok &= PickerExpect(SlotRgb(0) == Black() && SlotRgb(4) == Color(0, 0, 238) && SlotRgb(6) == Color(0, 205, 205) &&
+	                   SlotRgb(12) == Color(92, 92, 255) && SlotRgb(15) == White(), "xterm's default palette for slots 0..15");
+#ifdef PLATFORM_TUI
+	Color slot6 = Color::Special(6);
+#else
+	Color slot6 = SlotRgb(6);
+#endif
+	ThemeRole slot_role;
+	slot_role.color = Color::Special(6);
+	ok &= PickerExpect(ThemeColor(Color::Special(6)) == slot6 && slot_role.Ink(Red()) == slot6 && IsNull(ThemeColor(Null)) &&
+	                   ThemeColor(Color(1, 2, 3)) == Color(1, 2, 3), "a slot role paints its slot (TUI) or the slot's RGB (GUI)");
 	// The panel control: cursor movement, wrap, typing and the initial current item.
 	PickerPanel p;
 	p.SetScreen(screen);

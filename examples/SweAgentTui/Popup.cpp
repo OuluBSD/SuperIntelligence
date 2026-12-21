@@ -45,7 +45,7 @@ void PaintRoleBackground(Draw& w, Size sz, const ThemeRole& role)
 	if(IsNull(role.color))
 		PaintDefaultPaper(w, sz);
 	else
-		w.DrawRect(sz, role.color);
+		w.DrawRect(sz, role.Ink(Null));
 }
 
 void ApplyRoleInk(Draw& w, Size sz, const ThemeRole& role)

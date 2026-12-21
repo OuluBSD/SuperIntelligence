@@ -4,6 +4,13 @@
 
 namespace Upp {
 
+// The RGB of palette slot 0..15 in xterm's default palette (the TUI's ANSI16 table).
+Color SlotRgb(int slot);
+// The color a role paints with: Null stays Null. A palette slot (Color::Special(n)) stays a
+// slot in TUI builds, where the terminal's palette applies, and is SlotRgb(n) in GUI builds,
+// where Draw has no palette. Every role lookup goes through here (ThemeRole::Ink).
+Color ThemeColor(Color c);
+
 // One semantic role: a color plus text attributes. A Null color means
 // "inherit": the widget's own ink or paper (from the Chameleon skin, or the
 // terminal default) is used. A role that is Null and has no attributes leaves
@@ -15,14 +22,15 @@ struct ThemeRole {
 	bool  italic = false;
 
 	Font  Apply(Font f) const;
-	Color Ink(Color fallback) const { return IsNull(color) ? fallback : color; }
+	Color Ink(Color fallback) const { return IsNull(color) ? fallback : ThemeColor(color); }
 	bool  IsDefault() const { return IsNull(color) && !bold && !underline && !italic; }
 };
 
 // The whole theme layer: one table of semantic roles. A theme is only the
 // values of this table; code never asks which theme is active. Colors may be
 // Color::Special(n) palette slots or RGB, so the same table serves GUI and TUI
-// builds (the TUI backend maps RGB to TuiCapabilities.colors).
+// builds (the TUI backend maps RGB to TuiCapabilities.colors; ThemeColor maps the
+// slots to RGB in GUI builds).
 struct Theme {
 	ThemeRole text;            // plain transcript text (user message body)
 	ThemeRole user_label;      // "You:" source label
