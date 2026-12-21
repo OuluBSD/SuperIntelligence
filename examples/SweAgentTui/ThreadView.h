@@ -38,6 +38,25 @@ String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress
 // the first line of the turn's latest reasoning (at most `max_cells` cells of it).
 String InputBarWithReasoning(const String& bar, const String& reasoning, int max_cells = 80);
 
+// SI-TEST C6: a send (Ctrl-D, F5), /compact or a '!' command refused while a turn runs
+// leaves the draft in the input pane and shows why in the input bar. The note replaces
+// the bar's left text (the right part keeps counting) for MS of the UI clock, until the
+// turn ends or the thread is left; a later key on the fake replay clock (60 s a key)
+// ends it too. The bar keeps its status roles: no colors of its own.
+struct BusyNote {
+	enum { MS = 5000 };
+	String text;
+	int64  until = 0; // UI clock in ms
+	void   Set(const String& t, int64 now_ms) { text = t; until = now_ms + MS; }
+	void   Clear()                            { text.Clear(); until = 0; }
+	bool   Active(int64 now_ms, bool running) const { return running && !text.IsEmpty() && now_ms < until; }
+	// The bar's left text: the note while it is active, else `bar`.
+	String Bar(const String& bar, int64 now_ms, bool running) const { return Active(now_ms, running) ? text : bar; }
+};
+extern const char *BUSY_SEND_TEXT;    // "Busy: draft preserved; wait or stop with F6 before sending."
+extern const char *BUSY_RUN_TEXT;     // ... before running. ('!' shell mode)
+extern const char *BUSY_COMPACT_TEXT; // ... before /compact.
+
 // Footer hints as alternating label and key segments. History focus adds
 // Workspace:w and Rename:n. A non-empty token counter follows the hints.
 Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens);

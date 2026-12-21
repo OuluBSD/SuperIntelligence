@@ -93,6 +93,10 @@ TurnProgress ConversationProgress(const Conversation& conversation, bool running
 	return p;
 }
 
+const char *BUSY_SEND_TEXT = "Busy: draft preserved; wait or stop with F6 before sending.";
+const char *BUSY_RUN_TEXT = "Busy: draft preserved; wait or stop with F6 before running.";
+const char *BUSY_COMPACT_TEXT = "Busy: wait or stop with F6 before /compact.";
+
 String InputBarText(bool running, bool answering, int64 phase_secs)
 {
 	if(!running)
@@ -401,6 +405,21 @@ bool RunThreadViewTests()
 	             InputBarWithReasoning("Thinking(0s)...", String()) == "Thinking(0s)..." &&
 	             InputBarWithReasoning("x", String('r', 100), 10) == "x rrrrrrr...",
 	             "show-reasoning appends the first reasoning line of the turn, clipped");
+	{
+		// SI-TEST C6: the busy note shows while the turn runs, for BusyNote::MS, then the bar again.
+		BusyNote note;
+		String bar = InputBarText(true, false, 420);
+		bool none = note.Bar(bar, 1000, true) == bar;
+		note.Set(BUSY_SEND_TEXT, 1000);
+		bool shown = note.Bar(bar, 1000, true) == BUSY_SEND_TEXT && note.Bar(bar, 1000 + BusyNote::MS - 1, true) == BUSY_SEND_TEXT;
+		bool expired = note.Bar(bar, 1000 + BusyNote::MS, true) == bar;
+		bool idle = note.Bar("What can I help with?", 1001, false) == "What can I help with?";
+		bool fake_key = note.Bar(bar, 1000 + 60 * 1000, true) == bar; // the next key on the fake replay clock
+		note.Clear();
+		ok &= ViewExpect(none && shown && expired && idle && fake_key && note.Bar(bar, 1000, true) == bar &&
+		                 String(BUSY_SEND_TEXT).GetCount() + InputBarRight(true, 420, p).GetCount() + 3 < 104,
+		                 "a refused send shows the busy note in the input bar while the turn runs, for 5 s");
+	}
 	Size pane(104, 54);
 	auto at = [&](const PopupSpec& s) { Size b = PopupBoxCells(s); return Rect(Point((pane.cx - b.cx) / 2, (pane.cy - b.cy) / 2), b); };
 	ok &= ViewExpect(at(ThreadViewTipsSpec()) == RectC(14, 16, 75, 22), "thread view tips box is 75x22 at (14,16)");

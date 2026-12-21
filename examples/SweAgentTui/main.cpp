@@ -1675,6 +1675,7 @@ class SessionWindow : public TopWindow {
 	PickerPanel slash_;                           // the slash popup above the composer
 	ToastCtrl toast_;
 	int64 toast_until_ = 0;                       // ClockMs() when the toast goes
+	BusyNote busy_note_;                          // the input bar's note after a refused send
 	bool shell_mode_ = false;
 	VectorMap<String, String> job_kind_;          // by session: "compact" or "shell" while that job runs
 	VectorMap<String, String> turn_mode_;         // by group key: the agent mode its footer shows
@@ -2186,7 +2187,9 @@ class SessionWindow : public TopWindow {
 		if(running && progress.answering && answer_start_.Find(info.id) < 0) answer_start_.Add(info.id, now);
 		int64 phase = progress.answering ? answer_start_.Get(info.id, now) : start;
 		String bar = InputBarText(running, progress.answering, now - phase);
-		if(running && prefs_.show_reasoning)
+		if(busy_note_.Active(ClockMs(), running))
+			bar = busy_note_.text;
+		else if(running && prefs_.show_reasoning)
 			bar = InputBarWithReasoning(bar, progress.reasoning);
 		// The working scanner leads the bar while a turn runs (themes with the scanner flag).
 		bool scanner = running && ActiveTheme().scanner;
@@ -2303,7 +2306,7 @@ class SessionWindow : public TopWindow {
 	// /compact: one summarization request; its answer starts the next context.
 	void CompactThread() {
 		String error;
-		if(IsSessionBusy()) { status_.SetText("Busy: wait or stop with F6 before /compact."); return; }
+		if(IsSessionBusy()) { RejectBusy(BUSY_COMPACT_TEXT); return; }
 		if(!runtime_->Compact(selected_id_, error)) { ShowToast("Compact failed: " + error); return; }
 		job_kind_.GetAdd(selected_id_) = "compact";
 		RefreshConversation();
@@ -2313,11 +2316,18 @@ class SessionWindow : public TopWindow {
 	void RunShellCommand() {
 		String command = TrimBoth(~composer_), error;
 		if(command.IsEmpty()) return;
-		if(IsSessionBusy()) { status_.SetText("Busy: draft preserved; wait or stop with F6 before running."); return; }
+		if(IsSessionBusy()) { RejectBusy(BUSY_RUN_TEXT); return; }
 		if(!runtime_->RunShell(selected_id_, command, error)) { ShowToast("Shell failed: " + error); return; }
 		job_kind_.GetAdd(selected_id_) = "shell";
 		ClearComposer();
 		SetShellMode(false);
+	}
+	// A refused send or command while a turn runs (SI-TEST C6): the draft stays, the input bar
+	// says why. The diagnostic bar of the older replays shows the text as it is.
+	void RejectBusy(const char *text) {
+		if(diagnostics_) { status_.SetText(text); return; }
+		busy_note_.Set(text, ClockMs());
+		UpdateSelectedStatus();
 	}
 	// A notice in the top-right corner for 5 s (themes with toasts); else in the input bar.
 	void ShowToast(const String& text) {
@@ -2392,6 +2402,7 @@ class SessionWindow : public TopWindow {
 		details_ = false;
 		header_.Hide(); status_.Hide(); transcript_.Hide(); composer_.Hide(); history_scroll_.Hide();
 		composer_frame_.Hide(); HideSlash(); HideToast();
+		busy_note_.Clear();
 		shell_mode_ = false;
 		table_header_.Show(); table_.Show();
 		navigation_.Plain();
@@ -2525,7 +2536,7 @@ class SessionWindow : public TopWindow {
 		AgentSessionInfo info;
 		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info) &&
 		   (info.status == "running" || info.status == "queued")) {
-			status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
+			RejectBusy(BUSY_SEND_TEXT);
 			return;
 		}
 		String missing = fake_ || selected_id_.IsEmpty() ? String() : MissingKeyText(info);
@@ -2887,7 +2898,7 @@ public:
 		}
 		if(details_ && key == 'w' && transcript_.HasFocus()) { Workspace(); return true; }
 		if(details_ && key == K_CTRL_D) {
-			if(IsSessionBusy()) status_.SetText("Busy: draft preserved; wait or stop with F6 before sending.");
+			if(IsSessionBusy()) RejectBusy(BUSY_SEND_TEXT);
 			else Send();
 			return true;
 		}
@@ -2899,7 +2910,7 @@ public:
 			composer_.SetFocus(); FocusChanged(false); return true;
 		}
 		if(action == SessionKeyAction::REJECT_BUSY_INPUT) {
-			status_.SetText("Busy: draft preserved; wait or stop with F6 before sending."); return true;
+			RejectBusy(BUSY_SEND_TEXT); return true;
 		}
 		if(action == SessionKeyAction::SEND) { Send(); return true; }
 		if(action == SessionKeyAction::STOP) {
