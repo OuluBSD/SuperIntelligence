@@ -1,6 +1,37 @@
 #ifndef _SweAgent_AgentCli_h_
 #define _SweAgent_AgentCli_h_
 
+// A console frontend's tool approval gate (Agent::WhenApproveTool), with the shared
+// ToolApprovalPolicy and AgentConfig::mode semantics of AgentSessionRuntime's APPROVED_TOOLS:
+// mode "yolo" runs without asking; otherwise each call of a tool that NeedsApproval() asks
+// deny / approve once / approve for the session. No answer (EOF, interrupt, empty line) or an
+// unknown answer denies. Without a terminal (interactive = false) the call is denied without
+// asking. Session approvals end when AgentConfig::session_id changes (/new, /session).
+// Approve runs on the agent's thread; the frontend supplies the console I/O.
+class ConsoleToolApproval {
+public:
+	// Reads one answer line; false = no answer (EOF or interrupted).
+	Function<bool(String& answer)> WhenReadAnswer;
+	// Writes the prompt and the outcome.
+	Function<void(const String& text)> WhenWrite;
+	bool interactive = true;
+
+	void Install(Agent& agent);
+	bool Approve(const AgentConfig& config, const ToolCall& call, const ValueMap& args);
+	int  Prompts() const { return prompts; }
+
+	// "d"/"n"/"no"/"deny", "o"/"y"/"yes"/"once", "s"/"a"/"always"/"session"; false = not an answer.
+	static bool   ParseAnswer(const String& answer, AgentToolDecision& decision);
+	static String PromptText(const ToolCall& call, const ValueMap& args, const String& directory);
+
+private:
+	void Write(const String& text) { if(WhenWrite) WhenWrite(text); }
+
+	ToolApprovalPolicy policy;
+	String policy_session;
+	int prompts = 0;
+};
+
 class AgentCli {
 public:
 	AgentCli();

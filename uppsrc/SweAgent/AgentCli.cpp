@@ -25,6 +25,69 @@ static bool CliIsNumber(const String& s) {
 	return true;
 }
 
+void ConsoleToolApproval::Install(Agent& agent) {
+	Agent *a = &agent;
+	agent.WhenApproveTool = [this, a](const ToolCall& call, const ValueMap& args) {
+		return Approve(a->config, call, args);
+	};
+}
+
+bool ConsoleToolApproval::ParseAnswer(const String& answer, AgentToolDecision& decision) {
+	String a = ToLower(TrimBoth(answer));
+	if(a == "d" || a == "n" || a == "no" || a == "deny")
+		decision = AgentToolDecision::DENY;
+	else if(a == "o" || a == "y" || a == "yes" || a == "once")
+		decision = AgentToolDecision::APPROVE_ONCE;
+	else if(a == "s" || a == "a" || a == "always" || a == "session")
+		decision = AgentToolDecision::APPROVE_FOR_SESSION;
+	else
+		return false;
+	return true;
+}
+
+String ConsoleToolApproval::PromptText(const ToolCall& call, const ValueMap& args, const String& directory) {
+	String summary = ToolApprovalPolicy::Summary(args);
+	String what = summary.IsEmpty() ? CliTruncate(call.arguments, 300)
+	            : call.name == "shell" ? "$ " + summary : "path: " + summary;
+	return "Approval needed: " + call.name + "\n"
+	       "  " + what + "\n"
+	       "  Directory: " + directory + "\n"
+	       "Run it? [d]eny / approve [o]nce / approve for this [s]ession (default: deny): ";
+}
+
+bool ConsoleToolApproval::Approve(const AgentConfig& config, const ToolCall& call, const ValueMap& args) {
+	if(config.session_id != policy_session) {
+		policy.Clear();
+		policy_session = config.session_id;
+	}
+	if(policy.IsPreApproved(config.mode, call.name))
+		return true;
+	if(!interactive) {
+		policy.Decide(call.name, AgentToolDecision::DENY);
+		Write("[approval] " + call.name + " denied: no terminal to ask on (mode " + config.mode +
+		      "; mode yolo runs tools without asking)\n");
+		return false;
+	}
+	prompts++;
+	Write(PromptText(call, args, NormalizePath(Nvl(config.tool_dir, config.workspace_dir))));
+	String answer;
+	AgentToolDecision decision = AgentToolDecision::DENY;
+	String note;
+	if(!WhenReadAnswer || !WhenReadAnswer(answer))
+		note = "\n[approval] no answer: denied";
+	else if(TrimBoth(answer).IsEmpty())
+		note = "[approval] denied";
+	else if(!ParseAnswer(answer, decision))
+		note = "[approval] unknown answer '" + CliTruncate(TrimBoth(answer), 20) + "': denied";
+	else
+		note = decision == AgentToolDecision::DENY ? String("[approval] denied")
+		     : decision == AgentToolDecision::APPROVE_ONCE ? String("[approval] approved once")
+		     : "[approval] approved for this session: " + call.name;
+	bool run = policy.Decide(call.name, decision);
+	Write(note + "\n");
+	return run;
+}
+
 AgentCli::AgentCli() {
 	agent = nullptr;
 	should_quit = false;
@@ -583,6 +646,9 @@ String AgentCli::CmdHelp(const Vector<String>&) {
 		<< "  /theme dark | light | none     Font-color theme (dark default; NO_COLOR honored).\n"
 		<< "  /quit                          Exit.\n"
 		<< "Anything else is sent to the agent as a task.\n";
+	if(agent && agent->WhenApproveTool)
+		sb << "shell, file_write and file_edit calls ask first (deny / once / session) unless\n"
+		   << "agent.mode in ~/.sweagent/settings.yaml is yolo; without a terminal they are denied.\n";
 	return String(sb);
 }
 
