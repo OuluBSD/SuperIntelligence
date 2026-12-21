@@ -1013,6 +1013,27 @@ def kilo_composer_steps():
         (None, ('Escape', b'LLM config:', (), (b'Connect a provider',))),
         (None, ('Escape', b'Configuration:', (), (b'LLM config:',))),
         (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Configuration:',), 'kilo')),
+        # ctrl+p (Task49): the command palette of the thread list, from the command table.
+        ('palette list', ('C-p', b'Search threads', (b'Commands', b'New thread', b'Import a session', b'esc, f10'),
+                          (b'ctrl+d, f5',))),
+        (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Search threads',), 'kilo')),
+        (None, ('Enter', b'Rename:n', (b'Thread: kilo', mode_line('Code')), (b'Thread#',))),
+        # In the thread (History focus, as it was left): its commands in sections with their keys;
+        # typing filters (fuzzy); Enter runs the picked command (Tab's mode cycle: Code -> Ask).
+        ('palette thread', ('C-p', b'ctrl+d, f5', (b'Commands', b'Cycle the agent mode', b'/compact', b'Jump to the end'),
+                            (b'Search threads',))),
+        ('palette filtered', ('TEXT:mode', b' ' * 16 + b'mode', (b'Cycle the agent mode', b'Shell mode'),
+                              (b'ctrl+d, f5', b'Jump to the end'))),
+        ('palette ran', ('Enter', mode_line('Ask'), (), (b'Cycle the agent mode', mode_line('Code')))),
+        # /help is the same palette.
+        (None, ('i', b'FocusHistory:ESC', (), ())),
+        (None, ('TEXT:/help', '  \u2503  /help'.encode(), (), ())),
+        ('help palette', ('Enter', b'ctrl+d, f5', (b'Commands',), ('  \u2503  /help'.encode(),))),
+        # Esc: the palette closes; the history row it covered shows again (a lone ESC reaches
+        # the app after the terminal's escape timeout, so the marker is that row).
+        (None, ('Escape', b'Nothing is in progress.', (mode_line('Ask'),), (b'ctrl+d, f5',))),
+        (None, ('Escape', b'Rename:n', (), ())),
+        (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Thread: kilo',), 'kilo')),
     ]
     for i, (name, _) in enumerate(named):
         if name:
@@ -1150,6 +1171,41 @@ def kilo_composer_checks(result, root, drag):
     expect('provider picker', y, 24, 24, 'picker_ok', 'picker_bg', 'check mark')
     y = next(i for i, l in enumerate(t) if 'Connect a provider' in l)
     expect('provider picker', y, 26, 43, 'picker_title', 'picker_bg', 'title')
+    # 7. The command palette (Task49): a 60-cell panel at x 22; the title, the section headings,
+    # the selection bar on the first command, the keys right-aligned in the muted role.
+    for name in ('palette list', 'palette thread', 'help palette'):
+        t = text(name)
+        y = next(i for i, l in enumerate(t) if l[26:34] == 'Commands')
+        expect(name, y, 26, 33, 'picker_title', 'picker_bg', 'title')
+        expect(name, y, 75, 77, 'picker_muted', 'picker_bg', 'esc')
+        if t[y][75:78] != 'esc':
+            failures.append(f'{name}: title row {t[y]!r}')
+        expect(name, y + 2, 26, 31, 'picker_muted', 'picker_bg', 'search placeholder')
+        heading = 'Threads' if name == 'palette list' else 'Thread'
+        if t[y + 4][26:].rstrip() != heading:
+            failures.append(f'{name}: first heading {t[y + 4]!r}')
+        expect(name, y + 4, 26, 25 + len(heading), 'picker_section', 'picker_bg', 'section heading')
+        expect(name, y + 5, 23, 80, None, 'picker_selected_bg', 'selection bar')
+        expect(name, y + 5, 26, 29, 'picker_selected_text', 'picker_selected_bg', 'selected command')
+        expect(name, y + 6, 26, 30, 'picker_text', 'picker_bg', 'command')
+    t = text('palette thread')
+    y = next(i for i, l in enumerate(t) if l[26:35] == 'Interrupt')
+    if t[y].rstrip() == '' or t[y][76:78] != 'f6':
+        failures.append(f'palette thread: Interrupt row {t[y]!r}')
+    expect('palette thread', y, 76, 77, 'picker_muted', 'picker_bg', 'key f6')
+    rows = [l[26:78].rstrip() for l in t if l[22:23] == ' ' and l[26:27].strip()]
+    report.append('palette thread rows: ' + ' | '.join(r for r in rows if r))
+    t = text('palette filtered')
+    y = next(i for i, l in enumerate(t) if l[26:34] == 'Commands')
+    rows = []
+    for l in t[y:]:  # the panel's rows: up to the first two rows without text in it
+        if not l[26:78].strip() and rows and not rows[-1].strip():
+            break
+        rows.append(l[26:78])
+    if not any(r.startswith('Cycle the agent mode') and r.rstrip().endswith('tab') for r in rows) or \
+            any('ctrl+d, f5' in r for r in rows):
+        failures.append(f'palette filtered: {[r for r in rows if r.strip()]!r}')
+    report.append('palette filtered by "mode": ' + ' | '.join(r.rstrip() for r in rows if r.strip()))
     (result / 'kilo-composer-checks.txt').write_text('\n'.join(report) + '\n')
     (result / 'capture-compare.txt').write_text(kilo_composer_compare(result))
     if failures:

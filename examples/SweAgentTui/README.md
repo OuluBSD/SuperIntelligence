@@ -257,7 +257,7 @@ The role table carries five more presentation values: `picker_panels`, `composer
 
 The footer of a turn names the mode it ran in.
 
-**Slash popup.** `/` at the start of the composer opens the commands above it: `/compact`, `/copy`, `/config`, `/exit`, `/help`, `/rename <name>` and `/workspace`, with name and description columns, filtered by name as you type. Enter or Tab runs a command, or pre-fills one that takes an argument. Esc closes the popup. `/name args` with Enter or Ctrl-D runs the same commands. `/help` is a picker of the commands and keys.
+**Slash popup.** `/` at the start of the composer opens the commands above it: `/compact`, `/copy`, `/config`, `/exit`, `/help`, `/rename <name>` and `/workspace`, with name and description columns, filtered by name as you type. Enter or Tab runs a command, or pre-fills one that takes an argument. Esc closes the popup. `/name args` with Enter or Ctrl-D runs the same commands. `/help` opens the command palette (Task49).
 
 **Shell mode.** `!` on an empty composer enters shell mode: an amber bar, `Shell` and `esc exit shell mode` (Esc, or Backspace on an empty input, leaves it). Enter runs the line through `AgentSessionRuntime::RunShell` in the thread's workspace. The runtime uses the agent's `shell` tool, so the Task45 approval setting and popup apply. The command and its output are stored as local messages (`ConversationMessage::local`). They show as the tool block (`$ cmd`, 10 lines, `Click to expand`) with a footer without a duration. Local messages are never sent to the model, and the counter does not change.
 
@@ -274,7 +274,7 @@ python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --kilo-co
 `--test-picker` checks the fuzzy match, the regrouping of sections, the geometry of the provider, model and session pickers and of the dropdown, "No matches", the text rows, the selection bar, the ✓ and ● gutter, the dimming, the cursor (wrap, paging), typing into the search and the vendor and model conversions under both themes. `--test-composer-modes` checks:
 
 - the flags, the mode cycle and its roles;
-- the slash filter and popup geometry, the copied text and the help picker;
+- the slash filter and popup geometry, the copied text and `/help` as the command palette;
 - on the runtime: a turn's counter; a shell command in Plan mode that stays local, is not sent and leaves the counter as it was; a gated shell command that waits for approval and is denied; `/compact` moving the context start and resetting the counter.
 
 `SweAgentDemo test 50` checks the runtime API with a recording provider:
@@ -292,9 +292,30 @@ The `--kilo-composer` replay (104×54, kilo theme, `--kilo-composer-replay`, `UP
 5. Types `!` and `seq 1 12`, presses Enter (the approval popup) and Yes (the block, the counter unchanged).
 6. Presses Tab (Code).
 7. Drags the mouse over the answer (inverted, the toast, `tmux show-buffer` is the text), then presses F8 (the toast closes).
-8. Opens the model picker from LLM config (searches `luna`), then the provider picker, and quits.
+8. Opens the model picker from LLM config (searches `luna`), then the provider picker.
+9. Task49: ctrl+p in the thread list (the list's commands), then in the thread (its commands), types `mode` and runs "Cycle the agent mode" (Ask), opens `/help` (the same palette), and quits.
 
 It checks the roles of the popup, divider, mode bars and words, panel paper and edge, shell hint, selection, toast and pickers, and the dimmed backdrop. It writes `capture-compare.txt` against kilo captures 153839.186, 153914.387, 153933.786, 154533.375, 154603.313, 155503.338, 151718.272 and 151642.004. On 2026-12-20, 32 of 58 compared rows matched cell by cell: the divider, the toast, the selection colors, the picker titles and search rows, the shell block frame and the composer edges and margins. Every other row differs in fake data (the model name, the commands, `seq` instead of `ls`) or in the documented layout (the input bar above the panel, and the shell hint in the input bar).
+
+## Command palette (Task49)
+
+`Commands.h`/`Commands.cpp` hold the command table. It lists every command once, with:
+
+- its title, section and description;
+- up to two keys, each with the places where it works (the thread list, or the thread view with the Input pane, the History pane or neither focused);
+- its slash name;
+- the theme flags it needs (`picker_panels`, `composer_panel`, `collapsible_blocks`).
+
+`SessionWindow::HandleKey` looks keys up in this table (`FindKeyCommand`) and runs them through `RunCommand`. The slash popup (`SlashSpec`) and the palette (`CommandPaletteSpec`) are built from the same table. Some keys stay outside it: the slash popup's own keys, shell-mode editing, `/name args` lines, text keys of the composer and the test hooks of the fake replays (F9 failure, F11, F12).
+
+**ctrl+p** (themes with `picker_panels`; kilo-151500.563, 151535.730, 154117.281) opens the palette, and so does `/help`. It is the shared Picker panel (Task48), titled "Commands", and shows the commands of the current view:
+
+- thread list: Threads, App;
+- thread view: Thread, Agent, View, App.
+
+Each row has the title, the slash name as a muted detail, and the keys that work in this view, right-aligned ("ctrl+d, f5"). The first command is selected (the amber bar). Typing filters with the fuzzy subsequence match; the description is searched too. Enter runs the command where the focus was, and Esc closes the palette. In noctium, ctrl+p does nothing, as before, and the noctium screens are unchanged.
+
+`--test-commands` checks the table (no key bound twice in one place), every key the window used to hard-code (in both themes), the slash order, both palettes, the filter and the panel rows at 104×54. The `--kilo-composer` replay (step 9 above) checks the palette's roles, its keys and that it runs a command.
 
 ## GUI parity (Task72-78)
 
