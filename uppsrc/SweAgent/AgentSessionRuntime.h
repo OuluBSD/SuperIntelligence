@@ -327,6 +327,21 @@ public:
 	// (workspace_dir). An empty path removes the link. Only an idle session (not
 	// running or queued) can be linked, and the path must be an existing folder.
 	bool LinkWorkspace(const String& id, const String& path, String& error);
+	// Deletes a session: its catalog entry and its conversation file
+	// (<workspace_dir>/.sweagent/sessions/<id>.json). Only an idle session can be deleted
+	// (not running, queued, stopping, waiting for a tool approval or with a job or input
+	// about to run); a paused one can. If the file cannot be removed, the session stays in
+	// the catalog and the call fails. The session's worker ends before this returns.
+	bool Delete(const String& id, String& error);
+	// Moves a session to another workspace folder (SweAgent's form of moving a session to
+	// another project directory): its conversation file moves to <folder>/.sweagent/sessions
+	// (copied, read back, then the old file removed) and the folder becomes its workspace
+	// (workspace_dir and linked_workspace), so its tools run there from the next turn on.
+	// Only an idle session (as for Delete) can be moved; the folder must exist and must not
+	// hold another conversation file with this id. Moving to where it already is changes
+	// nothing. If the old file cannot be removed after the move, the call still succeeds
+	// and `error` names the copy that was left behind.
+	bool Move(const String& id, const String& folder, String& error);
 	// Records that a user opened or left the session (AgentSessionInfo::accessed).
 	bool MarkAccessed(const String& id, String& error);
 	// Seconds since the epoch for every timestamp the runtime writes; the default is
@@ -372,6 +387,7 @@ private:
 	void HandleBrokerClient(int fd);
 	void PruneReceiptsLocked(int64 now);
 	bool SetArchivedLocked(const String& id, bool archived, String& error);
+	bool IsBusyLocked(const RuntimeSession& session) const;
 	bool QueueMessageLocked(RuntimeSession& recipient, const String& sender, const String& text,
 	                        bool rate_limited, String& error, String* message_id = nullptr);
 };

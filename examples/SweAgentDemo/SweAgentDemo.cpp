@@ -5,6 +5,10 @@
 #include <condition_variable>
 #include <mutex>
 #include <vector>
+#ifdef PLATFORM_POSIX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace Upp;
 
@@ -5790,12 +5794,204 @@ static bool RunTest51()
 	return success;
 }
 
+// Task50 (SI): AgentSessionRuntime::Delete and Move: idle sessions only, files and catalog
+// together, a failed delete keeps the session, a move carries the conversation along.
+static bool RunTest52()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 52: Session Delete and Move                 ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_delete_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String other = AppendFileName(root, "other");
+	String taken = AppendFileName(root, "taken");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(other);
+	RealizeDirectory(taken);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	auto file = [](const String& dir, const String& id) {
+		return AppendFileName(SessionStore::GetSessionDir(dir), id + ".json");
+	};
+	auto has_text = [](AgentSessionRuntime& runtime, const String& id, const String& text) {
+		Conversation conversation;
+		if(!runtime.GetConversation(id, conversation))
+			return false;
+		for(int message_id : conversation.GetPath())
+			if(conversation.Get(message_id).content == text)
+				return true;
+		return false;
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/delete";
+	config.max_steps = 3;
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "Alpha", "Gamma", "Delta", "Locked" })
+		providers.Add(name);
+	providers.Get("Alpha").script.Add(MakeContentResponse("alpha reply"));
+	providers.Get("Gamma").script.Add(MakeContentResponse("gamma reply"));
+	providers.Get("Gamma").script.Add(MakeContentResponse("gamma after the move"));
+	HoldingMockProvider held;
+	std::atomic<int64> now{1000};
+	String alpha, beta, gamma, delta, locked, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			if(info.name == "Held")
+				return &held;
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Create("Alpha", config, alpha, error) && runtime.Create("Held", config, beta, error) &&
+		      runtime.Create("Gamma", config, gamma, error) && runtime.Create("Delta", config, delta, error),
+		      "four sessions are created");
+		check(runtime.Send(alpha, "hello", error) && WaitForRuntimeReady(runtime, alpha, providers.Get("Alpha"), 1) &&
+		      runtime.Send(gamma, "hello", error) && WaitForRuntimeReady(runtime, gamma, providers.Get("Gamma"), 1),
+		      "fake turns complete");
+		check(FileExists(file(workspace, alpha)) && FileExists(file(workspace, gamma)), "the conversations are stored");
+
+		// A running session is neither deleted nor moved; its file stays.
+		check(runtime.Send(beta, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		AgentSessionInfo info;
+		check(held.entered.load() && runtime.GetInfo(beta, info) && info.status == "running", "the held session runs");
+		error.Clear();
+		check(!runtime.Delete(beta, error) && error.Find("busy") >= 0, "a running session cannot be deleted: " + error);
+		check(runtime.GetInfo(beta, info) && FileExists(file(workspace, beta)), "the running session and its file stay");
+		error.Clear();
+		check(!runtime.Move(beta, other, error) && error.Find("busy") >= 0 && !FileExists(file(other, beta)),
+		      "a running session cannot be moved");
+
+		// Delete: the catalog entry and the file go, once; WhenChanged names it.
+		int notified = 0;
+		runtime.WhenChanged = [&](const String& id) { if(id == alpha) notified++; };
+		check(runtime.Delete(alpha, error), "an idle session is deleted");
+		check(!runtime.GetInfo(alpha, info) && !FileExists(file(workspace, alpha)), "its entry and its file are gone");
+		bool listed = false;
+		for(const AgentSessionInfo& s : runtime.List())
+			listed |= s.id == alpha;
+		check(!listed && LoadFile(catalog).Find(alpha) < 0, "it is not listed or in the catalog file");
+		check(notified == 1, "Delete notifies once");
+		runtime.WhenChanged.Clear();
+		check(!runtime.Delete(alpha, error) && !runtime.Delete("no-such-session", error), "an unknown session is rejected");
+
+		// Move: the conversation goes along; the folder is the workspace; the old file is gone.
+		now = 2000;
+		check(runtime.Move(gamma, other + "/", error) && error.IsEmpty() && runtime.GetInfo(gamma, info) &&
+		      info.workspace_dir == other && info.linked_workspace == other && info.updated == 2000,
+		      "Move sets the workspace folder and the link");
+		AgentSession stored;
+		check(SessionStore::Load(other, gamma, stored) && !FileExists(file(workspace, gamma)),
+		      "the conversation file moved");
+		check(has_text(runtime, gamma, "gamma reply"), "the conversation is kept");
+		now = 2500;
+		check(runtime.Move(gamma, other, error) && runtime.GetInfo(gamma, info) && info.updated == 2000,
+		      "moving to where it is changes nothing");
+		check(!runtime.Move(gamma, AppendFileName(root, "missing"), error) && !runtime.Move(gamma, "", error) &&
+		      runtime.GetInfo(gamma, info) && info.workspace_dir == other, "a missing folder is rejected");
+		check(!runtime.Move("no-such-session", other, error), "moving an unknown session is rejected");
+		check(runtime.Send(gamma, "again", error) && WaitForRuntimeReady(runtime, gamma, providers.Get("Gamma"), 2) &&
+		      has_text(runtime, gamma, "gamma after the move"), "a moved session runs a turn");
+		check(SessionStore::Load(other, gamma, stored) && !FileExists(file(workspace, gamma)) &&
+		      stored.conversation.GetPath().GetCount() >= 4, "its next turn is stored in the new folder");
+
+		// A folder that already holds a file with the session's id: refused, nothing changes.
+		RealizeDirectory(SessionStore::GetSessionDir(taken));
+		SaveFile(file(taken, delta), "{\"id\":\"someone else\"}");
+		error.Clear();
+		check(!runtime.Move(delta, taken, error) && error.Find("already") >= 0 && runtime.GetInfo(delta, info) &&
+		      info.workspace_dir == workspace && FileExists(file(workspace, delta)) &&
+		      LoadFile(file(taken, delta)) == "{\"id\":\"someone else\"}",
+		      "a move onto another conversation file is refused");
+
+		// A paused session can be deleted.
+		check(runtime.Pause(delta, error) && runtime.GetInfo(delta, info) && info.status == "paused" &&
+		      runtime.Delete(delta, error) && !FileExists(file(workspace, delta)), "a paused session is deleted");
+
+		// The held session, once idle, is deleted; its worker thread ends.
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(beta, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.Delete(beta, error) && !FileExists(file(workspace, beta)),
+		      "the session is deleted after its turn");
+
+#ifdef PLATFORM_POSIX
+		// The file cannot be removed (a read-only folder): the session stays, the error names the file.
+		if(getuid() != 0) {
+			check(runtime.Create("Locked", config, locked, error) && FileExists(file(workspace, locked)), "a fourth session");
+			String dir = SessionStore::GetSessionDir(workspace);
+			chmod(dir, 0555);
+			error.Clear();
+			check(!runtime.Delete(locked, error) && error.Find(file(workspace, locked)) >= 0 &&
+			      runtime.GetInfo(locked, info) && FileExists(file(workspace, locked)) &&
+			      LoadFile(catalog).Find(locked) >= 0,
+			      "a failed delete keeps the session and its file: " + error);
+			chmod(dir, 0755);
+			check(runtime.Delete(locked, error) && !FileExists(file(workspace, locked)), "it is deleted when it can be");
+		}
+#endif
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) -> LlmProvider* { return &providers.Get("Gamma"); },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		Vector<AgentSessionInfo> list = runtime.List();
+		check(list.GetCount() == 1 && runtime.GetInfo(gamma, info) && info.workspace_dir == other &&
+		      info.linked_workspace == other && has_text(runtime, gamma, "gamma after the move"),
+		      "after a reload: only the moved session, in its new folder, with its conversation");
+		runtime.Shutdown();
+	}
+	{
+		// A tool call waiting for approval: the session is busy.
+		String approvals = AppendFileName(root, "approvals.json");
+		ToolPolicyMockProvider tool;
+		tool.script.Add(MakeToolCallResponse("wait-1", "shell", ShellArgs("echo w > waited.txt")));
+		tool.script.Add(MakeContentResponse("denied"));
+		AgentSessionRuntime runtime(approvals, [&](const AgentSessionInfo&) -> LlmProvider* { return &tool; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		String id;
+		AgentToolApproval approval;
+		check(runtime.Create("Waiting", config, id, error) && runtime.Send(id, "run", error) &&
+		      WaitForToolApproval(runtime, id, approval), "a shell call waits for approval");
+		error.Clear();
+		check(!runtime.Delete(id, error) && error.Find("busy") >= 0 && FileExists(file(workspace, id)),
+		      "a session waiting for an approval cannot be deleted");
+		check(!runtime.Move(id, other, error), "nor moved");
+		check(runtime.DecideToolApproval(id, "wait-1", AgentToolDecision::DENY, error) &&
+		      WaitForRuntimeReady(runtime, id, tool, 2) && runtime.Delete(id, error) && !FileExists(file(workspace, id)) &&
+		      !FileExists(AppendFileName(workspace, "waited.txt")),
+		      "after the decision it is deleted");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 52 PASSED (session delete and move)\n" : "Task 52 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 52) {
+			bool success = RunTest52();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 51) {
 			bool success = RunTest51();
 			SetExitCode(success ? 0 : 1);
@@ -6018,6 +6214,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest44()) all_ok = false;
 		if(!RunTest45()) all_ok = false;
 		if(!RunTest46()) all_ok = false;
+		if(!RunTest52()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

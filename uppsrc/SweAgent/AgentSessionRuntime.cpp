@@ -1311,6 +1311,143 @@ bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, St
 	return true;
 }
 
+bool AgentSessionRuntime::IsBusyLocked(const RuntimeSession& session) const
+{
+	const String& status = session.info.status;
+	return status == "running" || status == "queued" || status == "stopping" ||
+	       session.agent.running.load() || session.approval_waiting || session.job.load() != JOB_NONE ||
+	       (!session.paused.load() && session.agent.HasQueuedInput());
+}
+
+static String SessionFilePath(const String& workspace_dir, const String& id)
+{
+	return AppendFileName(SessionStore::GetSessionDir(workspace_dir), id + ".json");
+}
+
+bool AgentSessionRuntime::Delete(const String& id, String& error)
+{
+	std::unique_ptr<RuntimeSession> removed;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		size_t at = 0;
+		while(at < sessions_.size() && sessions_[at]->info.id != id)
+			at++;
+		if(at == sessions_.size()) {
+			error = "unknown agent session";
+			return false;
+		}
+		RuntimeSession& session = *sessions_[at];
+		if(IsBusyLocked(session)) {
+			error = "the thread is busy; stop it before deleting it";
+			return false;
+		}
+		String file = SessionFilePath(session.info.workspace_dir, id);
+		removed = std::move(sessions_[at]);
+		sessions_.erase(sessions_.begin() + at);
+		if(!SaveCatalogLocked()) {
+			sessions_.insert(sessions_.begin() + at, std::move(removed));
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		// The worker cannot start a turn now: it needs this lock and finds the session paused.
+		if(FileExists(file) && !FileDelete(file)) {
+			sessions_.insert(sessions_.begin() + at, std::move(removed));
+			SaveCatalogLocked();
+			error = "could not delete the conversation file " + file;
+			return false;
+		}
+		removed->shutdown.store(true);
+		removed->paused.store(true);
+	}
+	{
+		std::lock_guard<std::mutex> wait_lock(removed->wait_mutex);
+	}
+	removed->approval_wake.notify_all();
+	removed->wake.notify_one();
+	if(removed->worker.joinable())
+		removed->worker.join();
+	removed.reset();
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Move(const String& id, const String& path, String& error)
+{
+	String folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
+	while(folder.GetCount() > 1 && folder.EndsWith("/"))
+		folder.Trim(folder.GetCount() - 1);
+	if(TrimBoth(path).IsEmpty() || !DirectoryExists(folder)) {
+		error = "the workspace must be an existing folder";
+		return false;
+	}
+	String left_behind;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		AgentSessionInfo& info = session->info;
+		bool same_storage = NormalizePath(info.workspace_dir) == folder;
+		if(same_storage && (info.linked_workspace.IsEmpty() || info.linked_workspace == folder))
+			return true;
+		if(IsBusyLocked(*session)) {
+			error = "the thread is busy; stop it before moving it";
+			return false;
+		}
+		String from = SessionFilePath(info.workspace_dir, id), to = SessionFilePath(folder, id);
+		bool copied = false;
+		if(!same_storage) {
+			if(FileExists(to)) {
+				error = "the folder already has a conversation file with this thread's id: " + to;
+				return false;
+			}
+			if(FileExists(from)) {
+				AgentSession check;
+				if(!RealizeDirectory(GetFileFolder(to)) || !FileCopy(from, to) ||
+				   !SessionStore::Load(folder, id, check)) {
+					FileDelete(to);
+					error = "could not copy the conversation to " + to;
+					return false;
+				}
+				copied = true;
+			}
+		}
+		String old_dir = info.workspace_dir, old_link = info.linked_workspace;
+		int64 old_updated = info.updated;
+		info.workspace_dir = folder;
+		info.linked_workspace = folder;
+		info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			info.workspace_dir = old_dir;
+			info.linked_workspace = old_link;
+			info.updated = old_updated;
+			if(copied)
+				FileDelete(to);
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		session->agent.config.workspace_dir = folder;
+		session->agent.config.tool_dir = folder;
+		if(copied && !FileDelete(from))
+			left_behind = from;
+	}
+	error.Clear();
+	if(left_behind.GetCount())
+		error = "moved; the old conversation file could not be removed: " + left_behind;
+	Notify(id);
+	return true;
+}
+
 bool AgentSessionRuntime::MarkAccessed(const String& id, String& error)
 {
 	{
