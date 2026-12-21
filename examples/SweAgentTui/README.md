@@ -295,3 +295,17 @@ The `--kilo-composer` replay (104×54, kilo theme, `--kilo-composer-replay`, `UP
 8. Opens the model picker from LLM config (searches `luna`), then the provider picker, and quits.
 
 It checks the roles of the popup, divider, mode bars and words, panel paper and edge, shell hint, selection, toast and pickers, and the dimmed backdrop. It writes `capture-compare.txt` against kilo captures 153839.186, 153914.387, 153933.786, 154533.375, 154603.313, 155503.338, 151718.272 and 151642.004. On 2026-12-20, 32 of 58 compared rows matched cell by cell: the divider, the toast, the selection colors, the picker titles and search rows, the shell block frame and the composer edges and margins. Every other row differs in fake data (the model name, the commands, `seq` instead of `ls`) or in the documented layout (the input bar above the panel, and the shell hint in the input bar).
+
+## GUI parity (Task72-78)
+
+The `+GUI` build paints the same roles at the same places as the TUI. Where the two backends differ, the difference is in one shared place:
+
+- Palette slots: a role color `Color::Special(n)` goes through `ThemeColor` (`ThemeRole::Ink`). TUI builds keep the slot, so the terminal's palette applies; GUI builds paint `SlotRgb(n)`, xterm's default palette (the TUI's ANSI16 table). `--dump-theme` still shows `slot:<n>`.
+- Default paper: a Null paper shows the terminal's default paper in TUI builds and the `screen_bg` role in GUI builds (`PaintDefaultPaper`, the GUI picker backdrop). Noctium leaves it Null (the Chameleon paper); kilo sets its screen color, so the kilo thread list and the start-flow backdrop are dark in the GUI as in the TUI.
+- Styled transcript width: the rows are built for at most two more columns than fit in the History pane (`TuiDocEdit::TextColumns`), so no row wraps where a scroll bar is wider than a cell.
+- Scroll indicator: the History pane's scroll bar is one cell wide in both builds; the scroll overlay covers it (in the GUI with the `transcript_bg` paper and the `text` ink), and the mouse still drags the bar under it.
+- Bars and blocks: `DrawCellText` draws `┃ ╹ ▀ ▄ █` as filled rectangles of their cells in GUI builds, so panel bars, the composer edge, toast bars and the scroll thumb join as in a terminal.
+- The first character of a plain transcript line is restored after DocEdit's left border only in TUI builds, where that border is a whole cell.
+- The fake replay clock ignores pure modifier keys (`IsModifierKey`), which the GUI sends as keys of their own, so a GUI walk shows the same times as the TUI.
+
+Checks: `--test-picker` (slot mapping, `screen_bg`), `--test-sessions` (modifier keys), and an on-screen walk of both builds on a private Xvnc display (`~/tmp/sweagent-build-logs/task71/walk-gui.sh`).

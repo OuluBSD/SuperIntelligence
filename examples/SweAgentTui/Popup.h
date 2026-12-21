@@ -11,7 +11,7 @@ Size CellSize();
 
 // Paper for a Null background role: in TUI, the terminal's own default paper
 // (cells are cleared in the TUI cell buffer, since DrawRect(Null) is
-// transparent); in GUI, the skin's paper color.
+// transparent); in GUI, the theme's screen_bg (Null: the skin's paper color).
 void PaintDefaultPaper(Draw& w, Size sz);
 void PaintRoleBackground(Draw& w, Size sz, const ThemeRole& role);
 
