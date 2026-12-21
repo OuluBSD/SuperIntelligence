@@ -1249,12 +1249,14 @@ bool AgentSessionRuntime::Rename(const String& id, const String& name, String& e
 		if(session->info.name == clean)
 			return true;
 		String old_name = session->info.name;
-		int64 old_updated = session->info.updated;
+		int64 old_updated = session->info.updated, old_modified = session->info.modified;
 		session->info.name = clean;
-		session->info.updated = Now();
+		// A rename is a change the user made to the thread: Last Modified follows it (SI-TEST C5).
+		session->info.updated = session->info.modified = Now();
 		if(!SaveCatalogLocked()) {
 			session->info.name = old_name;
 			session->info.updated = old_updated;
+			session->info.modified = old_modified;
 			error = "failed to persist agent catalog";
 			return false;
 		}

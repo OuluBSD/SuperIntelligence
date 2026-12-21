@@ -97,7 +97,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	int shell_timeout_secs = 45;
 	int64 created = 0;
 	int64 updated = 0;  // any catalog change, including status changes
-	int64 modified = 0; // the conversation or its queue changed; 0 in catalogs written before it
+	int64 modified = 0; // the conversation, its queue or its name changed; 0 in catalogs written before it
 	int64 accessed = 0; // last MarkAccessed() (a UI opened or left it); 0 in older catalogs
 	bool needs_review = false;
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
@@ -319,6 +319,7 @@ public:
 	// MAX_SESSION_NAME characters or with control characters, and an unknown id are
 	// rejected. Duplicate names are allowed. Safe while the session runs: only the
 	// catalog entry changes, not the conversation, workspace, provider or tools.
+	// A new name sets updated and modified (Last Modified); the same name changes nothing.
 	enum { MAX_SESSION_NAME = 128 };
 	bool Rename(const String& id, const String& name, String& error);
 	// Links the session to a folder (for example a git repository): its tools run

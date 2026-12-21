@@ -4690,8 +4690,12 @@ static bool RunTest47()
 		now = 2000;
 		AgentSessionInfo info;
 		check(runtime.Rename(a, "  Renamed thread  ", error) && runtime.GetInfo(a, info) &&
-		      info.name == "Renamed thread" && info.updated == 2000 && info.created == 1000,
-		      "Rename trims the name and sets updated");
+		      info.name == "Renamed thread" && info.updated == 2000 && info.modified == 2000 && info.created == 1000,
+		      "Rename trims the name and sets updated and modified (Last Modified)");
+		now = 2500;
+		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) &&
+		      info.updated == 2000 && info.modified == 2000,
+		      "renaming to the same name keeps the times");
 		check(notified == 1, "Rename notifies once");
 		Conversation conversation;
 		bool kept = runtime.GetConversation(a, conversation);
@@ -4709,8 +4713,9 @@ static bool RunTest47()
 		check(!runtime.Rename(a, "two\nlines", error), "a name with a control character is rejected");
 		check(!runtime.Rename("no-such-session", "Name", error), "an unknown session is rejected");
 		check(runtime.Rename(b, "Renamed thread", error), "duplicate names are allowed");
-		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) && info.name == "Renamed thread",
-		      "renaming back works");
+		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) && info.name == "Renamed thread" &&
+		      info.modified == 2500,
+		      "renaming back works and sets modified");
 
 		// Workspace link.
 		check(runtime.GetInfo(a, info) && info.linked_workspace.IsEmpty(), "a new session has no linked workspace");
@@ -4747,8 +4752,9 @@ static bool RunTest47()
 		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
 		                            AgentSessionToolPolicy::NO_TOOLS);
 		AgentSessionInfo info;
-		check(runtime.GetInfo(a, info) && info.name == "Renamed thread" && info.linked_workspace == repo,
-		      "the name and the linked workspace survive a catalog reload");
+		check(runtime.GetInfo(a, info) && info.name == "Renamed thread" && info.linked_workspace == repo &&
+		      info.modified == 2500,
+		      "the name, its modified time and the linked workspace survive a catalog reload");
 		check(ParseJSON(LoadFile(catalog))["sessions"][0]["linked_workspace"] == repo,
 		      "linked_workspace is written to the catalog");
 		runtime.Shutdown();
@@ -4795,9 +4801,12 @@ static bool RunTest47()
 		AgentSessionInfo info;
 		check(runtime.GetInfo("old-session", info) && info.linked_workspace.IsEmpty() && info.name == "Old",
 		      "an old catalog loads with no linked workspace");
+		check(info.modified == 0, "an old catalog entry has no modified time");
 		check(runtime.Rename("old-session", "New", error) &&
-		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["name"] == "New",
-		      "a rename of an old catalog entry is written");
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["name"] == "New" &&
+		      runtime.GetInfo("old-session", info) && info.modified > 0 &&
+		      (int64)ParseJSON(LoadFile(old_catalog))["sessions"][0]["modified"] == info.modified,
+		      "a rename of an old catalog entry is written with its modified time");
 		runtime.Shutdown();
 	}
 	DeleteFolderDeep(root);
