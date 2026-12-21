@@ -2,6 +2,7 @@
 #define _SweAgentTui_ThreadList_h_
 #include <SweAgent/SweAgent.h>
 #include "Popup.h"
+#include "Picker.h"
 
 namespace Upp {
 
@@ -89,7 +90,32 @@ PopupSpec SearchThreadsSpec();
 PopupSpec FirstThreadSpec();
 PopupSpec ConfigurationSpec();
 
+// ---- Session list actions (Task50): delete, move, the sessions picker ----
+
+// 'd': "Delete thread "<name>"?" with "Yes, delete it" and "No, keep it (ESC)", No focused.
+PopupSpec DeleteThreadSpec(const String& name);
+// 'm': the workspace folders to move a thread to: `current` (its workspace) first, then the other
+// existing folders of `all` (each thread's workspace), `repo` and `cwd`, sorted, each once.
+Vector<String> MoveTargets(const Vector<AgentSessionInfo>& all, const String& current, const String& repo,
+                           const String& cwd);
+// The folders as rows, the current one with "*" (a picker theme marks it), then "Another folder...".
+PopupSpec MoveThreadSpec(const String& name, const Vector<String>& targets);
+PopupSpec MoveFolderSpec(); // "Enter the path of a folder (ESC to cancel):"
+// A thread's workspace as the user sees it: the linked folder, else where it is stored.
+String ThreadWorkspace(const AgentSessionInfo& info);
+
+// The day heading of the sessions picker: "Today", "Yesterday", "Dec 17", "2025-12-17".
+String SessionDayLabel(int64 t, int64 now);
+// The sessions picker (themes with picker_panels; kilo's ctrl+x l, 154008.419): the threads that
+// are not archived, newest first, under their day; "●" on `current` (the open thread); the
+// selection on `focus`; "running" after a busy one. Item values index `all`. Actions: ctrl+d
+// deletes (a second ctrl+d confirms), ctrl+r renames.
+enum { SESSION_DELETE = 1, SESSION_RENAME = 2 };
+PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
+                              int64 now);
+
 bool RunThreadListTests();
+bool RunSessionActionTests();
 
 }
 

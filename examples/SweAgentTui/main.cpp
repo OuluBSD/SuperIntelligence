@@ -2325,6 +2325,7 @@ class SessionWindow : public TopWindow {
 			return true;
 		}
 		case CMD_WORKSPACE: Workspace(); return true;
+		case CMD_MOVE: MoveThread(details_ ? selected_id_ : table_.SelectedId()); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
@@ -2343,9 +2344,11 @@ class SessionWindow : public TopWindow {
 		case CMD_NEW_THREAD: if(!search_) NewThread(); return true;
 		case CMD_QUICK_THREAD: CreateSession(); return true;
 		case CMD_OPEN: OpenSession(); return true;
+		case CMD_SESSIONS: ShowSessions(); return true;
 		case CMD_SEARCH: if(!search_) SearchThreads(); return true;
 		case CMD_ARCHIVE: SetArchived(true); return true;
 		case CMD_UNARCHIVE: SetArchived(false); return true;
+		case CMD_DELETE: DeleteThread(table_.SelectedId(), true); return true;
 		case CMD_PREV: MoveCursor(-1); return true;
 		case CMD_NEXT: MoveCursor(1); return true;
 		case CMD_IMPORT: ImportSession(); return true;
@@ -2367,6 +2370,81 @@ class SessionWindow : public TopWindow {
 		if(focus) focus->SetFocus();
 		else if(details_) composer_.SetFocus();
 		if(r.item >= 0) RunCommand(r.value);
+	}
+	// Task50, 'd' (or ctrl+d twice in the sessions picker): the runtime refuses a busy thread, and
+	// keeps the thread if its file cannot be removed; both are shown in an error popup.
+	bool DeleteThread(const String& id, bool ask) {
+		AgentSessionInfo info;
+		if(id.IsEmpty() || !runtime_->GetInfo(id, info)) return false;
+		if(ask && ShowPopup(DeleteThreadSpec(info.name)).choice != 0) return false;
+		String error;
+		if(!runtime_->Delete(id, error)) { ShowPopup(ThreadErrorSpec("Delete failed: " + error)); return false; }
+		drafts_.RemoveKey(id); view_positions_.RemoveKey(id); view_follow_.RemoveKey(id);
+		if(last_opened_ == id) last_opened_.Clear();
+		if(details_ && selected_id_ == id) { selected_id_.Clear(); ShowList(); }
+		else if(!details_) UpdateList();
+		return true;
+	}
+	// Task50, 'm': move the thread to another workspace folder (AgentSessionRuntime::Move): the
+	// known folders, or one typed in.
+	void MoveThread(const String& id) {
+		AgentSessionInfo info;
+		if(id.IsEmpty() || !runtime_->GetInfo(id, info)) return;
+		String cwd = GetCurrentDirectory();
+		Vector<String> targets = MoveTargets(runtime_->List(), ThreadWorkspace(info), FindGitRoot(cwd), cwd);
+		PopupResult r = ShowPopup(MoveThreadSpec(info.name, targets));
+		if(r.choice < 0) return;
+		String folder;
+		if(r.choice < targets.GetCount()) folder = targets[r.choice];
+		else {
+			PopupResult path = ShowPopup(MoveFolderSpec());
+			folder = TrimBoth(path.input);
+			if(path.choice < 0 || folder.IsEmpty()) return;
+		}
+		String error;
+		if(!runtime_->Move(id, folder, error)) { ShowPopup(ThreadErrorSpec("Move failed: " + error)); return; }
+		if(error.GetCount()) ShowPopup(ThreadErrorSpec(error)); // moved, an old copy was left behind
+		if(runtime_->GetInfo(id, info)) {
+			if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+			ShowToast("Moved to " + ThreadWorkspace(info));
+		}
+		if(!details_) UpdateList(id);
+	}
+	// Task50, 'l' (themes with picker_panels; kilo's ctrl+x l): the threads as a picker. Enter
+	// opens one; ctrl+d (twice) deletes, ctrl+r renames, and the picker comes back.
+	void ShowSessions() {
+		HideSlash();
+		String focus = details_ ? selected_id_ : table_.SelectedId();
+		for(;;) {
+			Vector<AgentSessionInfo> all = runtime_->List();
+			Ptr<Ctrl> was = GetFocusCtrl();
+			popup_open_ = true;
+			PickerResult r = RunPicker(SessionsPickerSpec(all, details_ ? selected_id_ : String(), focus, Now()));
+			popup_open_ = false;
+			if(was && was->IsVisible()) was->SetFocus();
+			if(r.item < 0 || r.value < 0 || r.value >= all.GetCount()) return;
+			String id = all[r.value].id;
+			if(r.action == SESSION_DELETE) {
+				DeleteThread(id, false);
+				if(!details_ && table_.IsCursor()) focus = table_.SelectedId();
+				continue;
+			}
+			if(r.action == SESSION_RENAME) {
+				PopupResult name = ShowPopup(RenameThreadSpec(all[r.value].name));
+				String error;
+				if(name.choice >= 0 && TrimBoth(name.input) != all[r.value].name) {
+					if(!runtime_->Rename(id, name.input, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
+					else if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(TrimBoth(name.input), all[r.value].linked_workspace));
+				}
+				if(!details_) UpdateList(id);
+				focus = id;
+				continue;
+			}
+			if(details_ && selected_id_ == id) return;
+			if(details_) ShowList();
+			OpenSession(id);
+			return;
+		}
 	}
 	// /compact: one summarization request; its answer starts the next context.
 	void CompactThread() {
@@ -3271,6 +3349,10 @@ GUI_APP_MAIN
 		SetExitCode(RunCommandTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-session-actions") >= 0) {
+		SetExitCode(RunSessionActionTests() ? 0 : 1);
+		return;
+	}
 	if(FindArgument(arguments, "--test-picker") >= 0) {
 		SetExitCode(RunPickerTests() ? 0 : 1);
 		return;
@@ -3342,13 +3424,16 @@ GUI_APP_MAIN
 	// --kilo-composer-replay: the kilo composer with a fake provider (a short answer of 21.4K
 	// tokens; /compact's summary held until F6), approvals on for '!' shell commands.
 	bool composer_replay = FindArgument(arguments, "--kilo-composer-replay") >= 0;
+	// --session-actions-replay (Task50): the --sessions-replay fake provider in the workspace the
+	// caller names (SWEAGENT_WORKSPACE), so its move popup lists the same folders in every run.
+	bool actions_replay = FindArgument(arguments, "--session-actions-replay") >= 0;
 	bool tools_replay = FindArgument(arguments, "--tools-replay") >= 0 || noctium_flow_replay;
 	// --start-flow-replay: the normal start flow (in whatever HOME the caller
 	// gives), then the fake-provider session list instead of live sessions.
 	bool start_flow_replay = FindArgument(arguments, "--start-flow-replay") >= 0 || noctium_flow_replay;
 	bool sessions_replay = FindArgument(arguments, "--sessions-replay") >= 0 || viewport_replay || markdown_replay ||
 	                       start_flow_replay || thread_view_replay || tools_replay || kilo_replay ||
-	                       composer_replay;
+	                       composer_replay || actions_replay;
 	bool start_flow = (start_flow_replay || !sessions_replay) && FindArgument(arguments, "--no-start-flow") < 0;
 	bool replay = FindArgument(arguments, "--replay") >= 0;
 	bool smoke = FindArgument(arguments, "--smoke") >= 0 || replay;
@@ -3361,7 +3446,7 @@ GUI_APP_MAIN
 		// use the folder it gives in SWEAGENT_WORKSPACE.
 		// A replay keeps a workspace the caller names (and its catalog, see ReplayCatalog), so the exit
 		// summary's command reopens the thread; a temporary one is removed when the app exits.
-		bool named_work = sessions_replay && (tools_replay || kilo_replay || composer_replay) &&
+		bool named_work = sessions_replay && (tools_replay || kilo_replay || composer_replay || actions_replay) &&
 		                  GetEnv("SWEAGENT_WORKSPACE").GetCount();
 		String work = sessions_replay ? (named_work ? GetEnv("SWEAGENT_WORKSPACE") : NewTestWorkspace())
 		                              : GetEnv("SWEAGENT_WORKSPACE");
@@ -3380,7 +3465,7 @@ GUI_APP_MAIN
 			String env, command;
 			// A replay reopens with its own switch (its fake provider and clock) and workspace.
 			static const char *replay_switches[] = {
-				"--kilo-transcript-replay", "--kilo-composer-replay", "--noctium-flow-replay", "--tools-replay",
+				"--kilo-transcript-replay", "--kilo-composer-replay", "--session-actions-replay", "--noctium-flow-replay", "--tools-replay",
 				"--thread-view-replay", "--start-flow-replay", "--markdown-replay", "--viewport-replay", "--sessions-replay",
 			};
 			if(sessions_replay)

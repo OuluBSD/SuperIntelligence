@@ -42,12 +42,18 @@ static const CommandDef COMMANDS[] = {
 	  { { K_F2, "f2", CW_LIST }, {} }, nullptr, false, 0, true },
 	{ CMD_OPEN, "Open the thread", "Threads", "The selected thread",
 	  { { K_ENTER, "enter", CW_LIST }, { K_F3, "f3", CW_LIST } }, nullptr, false, 0, true },
+	{ CMD_SESSIONS, "Switch thread", "Threads", "The thread list as a picker: open, delete, rename",
+	  { { 'l', "l", CW_LIST | CW_HISTORY }, {} }, nullptr, false, CN_PICKERS, true },
 	{ CMD_SEARCH, "Search threads", "Threads", "Filter the list by name",
 	  { { '/', "/", CW_LIST }, {} }, nullptr, false, 0, true },
 	{ CMD_ARCHIVE, "Archive", "Threads", "Archive the selected thread",
 	  { { 'a', "a", CW_LIST }, {} }, nullptr, false, 0, true },
 	{ CMD_UNARCHIVE, "Unarchive", "Threads", "Restore the selected thread",
 	  { { 'u', "u", CW_LIST }, {} }, nullptr, false, 0, true },
+	{ CMD_DELETE, "Delete", "Threads", "Delete the selected thread and its conversation",
+	  { { 'd', "d", CW_LIST }, {} }, nullptr, false, 0, true },
+	{ CMD_MOVE, "Move the thread", "Threads", "Move it to another workspace folder",
+	  { { 'm', "m", CW_LIST | CW_HISTORY }, {} }, nullptr, false, 0, true },
 	{ CMD_PREV, "Previous thread", "Threads", "Move the selection up",
 	  { { K_F7, "f7", CW_LIST }, {} }, nullptr, false, 0, true },
 	{ CMD_NEXT, "Next thread", "Threads", "Move the selection down",
@@ -219,6 +225,12 @@ bool RunCommandTests()
 		{ '!', CW_INPUT, &noctium, -1, "noctium: ! is text" }, { 'e', CW_HISTORY, &noctium, -1, "noctium: no blocks" },
 		{ K_CTRL_P, CW_LIST, &noctium, -1, "noctium: no palette" }, { K_F6, CW_LIST, &noctium, -1, "f6 in the list" },
 		{ K_F4, CW_LIST, &noctium, -1, "f4 in the list" }, { 'w', CW_LIST, &noctium, -1, "w in the list" },
+		// Task50: delete and move in the list (both themes), move in the History pane, the
+		// sessions picker only with picker panels.
+		{ 'd', CW_LIST, &noctium, CMD_DELETE, "d: delete" }, { 'm', CW_LIST, &noctium, CMD_MOVE, "m in the list" },
+		{ 'm', CW_HISTORY, &kilo, CMD_MOVE, "m in the History pane" }, { 'l', CW_LIST, &kilo, CMD_SESSIONS, "kilo: l" },
+		{ 'l', CW_HISTORY, &kilo, CMD_SESSIONS, "kilo: l in the History pane" }, { 'l', CW_LIST, &noctium, -1, "noctium: no l" },
+		{ 'd', CW_HISTORY, &noctium, -1, "d in the History pane" }, { 'm', CW_INPUT, &kilo, -1, "m in the Input pane is text" },
 	};
 	for(auto& k : keys) {
 		int id = FindKeyCommand(k.key, k.where, *k.theme);
@@ -240,18 +252,20 @@ bool RunCommandTests()
 		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
 		"#View|Focus the input [i, shift+tab]|Focus the history [esc]|Open or close a block [e]|Page up [f7]|"
 		"Jump to the end [f8]|-|"
+		"#Threads|Switch thread [l]|Move the thread [m]|-|"
 		"#App|Configuration|Quit [f10]|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
 	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty(),
 	                    "the slash name is the detail of a slash command");
 	PickerSpec list = CommandPaletteSpec(CW_LIST, kilo);
 	String want_list =
-		"#Threads|New thread [n]|New thread, default name [f2]|Open the thread [enter, f3]|Search threads [/]|"
-		"Archive [a]|Unarchive [u]|Previous thread [f7]|Next thread [f8]|Import a session [f9]|-|"
+		"#Threads|New thread [n]|New thread, default name [f2]|Open the thread [enter, f3]|Switch thread [l]|"
+		"Search threads [/]|Archive [a]|Unarchive [u]|Delete [d]|Move the thread [m]|Previous thread [f7]|"
+		"Next thread [f8]|Import a session [f9]|-|"
 		"#App|Configuration [c]|Quit [esc, f10]|";
 	ok &= CommandExpect(PaletteShape(list, String()) == want_list, "list palette: " + PaletteShape(list, String()));
-	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 3,
-	                    "noctium: no mode, shell or block commands");
+	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 4,
+	                    "noctium: no mode, shell, block or sessions picker commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
 	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"),
 	                    "\"mode\": " + PaletteShape(thread, "mode"));

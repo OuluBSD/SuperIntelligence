@@ -340,6 +340,105 @@ PopupSpec ConfigurationSpec()
 	return s;
 }
 
+// ---- Session list actions (Task50) ----
+
+PopupSpec DeleteThreadSpec(const String& name)
+{
+	PopupSpec s;
+	s.id = "delete-thread";
+	s.message = "Delete thread \"" + name + "\"?\n"
+	            "\n"
+	            "Its conversation is deleted for good.";
+	s.rows << "Yes, delete it" << "No, keep it (ESC)";
+	s.focus = 1;
+	return s;
+}
+
+String ThreadWorkspace(const AgentSessionInfo& info)
+{
+	return info.linked_workspace.GetCount() ? info.linked_workspace : info.workspace_dir;
+}
+
+Vector<String> MoveTargets(const Vector<AgentSessionInfo>& all, const String& current, const String& repo,
+                           const String& cwd)
+{
+	Index<String> seen;
+	Vector<String> others;
+	auto add = [&](const String& folder) {
+		String f = folder.GetCount() ? NormalizePath(folder) : String();
+		if(f.IsEmpty() || f == NormalizePath(current) || seen.Find(f) >= 0 || !DirectoryExists(f)) return;
+		seen.Add(f);
+		others.Add(f);
+	};
+	for(const AgentSessionInfo& info : all)
+		add(ThreadWorkspace(info));
+	add(repo);
+	add(cwd);
+	Sort(others);
+	Vector<String> out;
+	if(current.GetCount()) out.Add(NormalizePath(current));
+	out.Append(others);
+	return out;
+}
+
+PopupSpec MoveThreadSpec(const String& name, const Vector<String>& targets)
+{
+	PopupSpec s;
+	s.id = "move";
+	s.message = "Move thread \"" + name + "\" to the workspace folder:";
+	for(int i = 0; i < targets.GetCount(); i++)
+		s.rows.Add(i ? targets[i] : targets[i] + "*");
+	s.rows.Add("Another folder...");
+	s.tall = true;
+	return s;
+}
+
+PopupSpec MoveFolderSpec()
+{
+	PopupSpec s;
+	s.id = "move-folder";
+	s.message = "Enter the path of a folder (ESC to cancel):";
+	s.input = true;
+	s.masked = false;
+	s.spare_rows = 1;
+	s.min_width = 60;
+	return s;
+}
+
+String SessionDayLabel(int64 t, int64 now)
+{
+	String text = FormatThreadTime(t, now); // "<day> hh:mmxm"
+	int sp = text.ReverseFind(' ');
+	return sp > 0 ? text.Left(sp) : text;
+}
+
+PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
+                              int64 now)
+{
+	PickerSpec s;
+	s.id = "sessions";
+	s.title = "Threads";
+	s.large = true;
+	Vector<int> order;
+	for(int i = 0; i < all.GetCount(); i++)
+		if(!all[i].archived) order.Add(i);
+	auto when = [&](int i) { return all[i].modified > 0 ? all[i].modified : all[i].updated; };
+	StableSort(order, [&](int a, int b) { return when(a) > when(b); });
+	for(int i : order) {
+		const AgentSessionInfo& info = all[i];
+		bool busy = info.status == "running" || info.status == "queued";
+		PickerItem& it = s.items.Add(PickerItem(info.name, busy ? String("running") : String(),
+		                                        SessionDayLabel(when(i), now)));
+		it.current = info.id == current;
+		it.value = i;
+		if(info.id == focus) s.focus = s.items.GetCount() - 1;
+	}
+	s.hints << "delete" << "ctrl+d" << "rename" << "ctrl+r";
+	s.actions.Add(PickerAction(K_CTRL_D, SESSION_DELETE, "Press ctrl+d again to confirm"));
+	s.actions.Add(PickerAction(K_CTRL_R, SESSION_RENAME));
+	return s;
+}
+
 // ---- tests (run from --test-sessions) ----
 
 static bool ListExpect(bool condition, const char *message)
@@ -431,6 +530,96 @@ bool RunThreadListTests()
 	ok &= ListExpect(at(ConfigurationSpec()) == RectC(37, 23, 30, 8), "configuration popup is 30x8 at (37,23)");
 	if(ok)
 		Cout() << "THREAD_LIST_TEST_PASS\n";
+	return ok;
+}
+
+// --test-session-actions (Task50): the delete and move popups, the move targets, the sessions
+// picker and its kilo form; the runtime side is SweAgentDemo test 52.
+bool RunSessionActionTests()
+{
+	bool ok = true;
+	String old_tz = GetEnv("TZ");
+	SetTz("UTC");
+	const int64 now = 1797692040; // 2026-12-19 14:54:00 UTC
+	ok &= ListExpect(SessionDayLabel(now, now) == "Today" && SessionDayLabel(now - 86400, now) == "Yesterday" &&
+	                 SessionDayLabel(now - 2 * 86400, now) == "Dec 17" &&
+	                 SessionDayLabel(now - 400LL * 86400, now) == "2025-11-14" && SessionDayLabel(0, now).IsEmpty(),
+	                 "day labels: Today, Yesterday, Dec 17, 2025-11-14");
+	// The delete question: No is focused, so Enter right after 'd' keeps the thread.
+	PopupSpec del = DeleteThreadSpec("alpha");
+	ok &= ListExpect(del.message == "Delete thread \"alpha\"?\n\nIts conversation is deleted for good." &&
+	                 del.rows.GetCount() == 2 && del.rows[0] == "Yes, delete it" && del.focus == 1,
+	                 "delete popup: the question, Yes and No, No focused");
+	Size pane(104, 54);
+	Size box = PopupBoxCells(del);
+	ok &= ListExpect(box.cx < pane.cx && box.cy == 2 + 3 + 1 + 2, "the delete popup fits: message, blank, two rows");
+	// Move targets: the thread's workspace first; every other existing folder once, sorted.
+	String root = AppendFileName(GetTempPath(), "sweagenttui-move-targets-" + AsString(Random()));
+	String a = AppendFileName(root, "a"), b = AppendFileName(root, "b"), c = AppendFileName(root, "c");
+	RealizeDirectory(a); RealizeDirectory(b); RealizeDirectory(c);
+	Vector<AgentSessionInfo> all;
+	const char *names[] = { "alpha", "beta", "gamma", "delta" };
+	for(int i = 0; i < 4; i++) {
+		AgentSessionInfo& info = all.Add();
+		info.id = AsString(i);
+		info.name = names[i];
+		info.status = "ready";
+		info.workspace_dir = b;
+		info.created = info.modified = info.updated = now - 10 * i;
+	}
+	all[1].linked_workspace = c;
+	all[2].workspace_dir = AppendFileName(root, "missing");
+	Vector<String> targets = MoveTargets(all, b, a, b);
+	ok &= ListExpect(targets.GetCount() == 3 && targets[0] == b && targets[1] == a && targets[2] == c,
+	                 "move targets: the current folder, then the others sorted, missing folders left out");
+	ok &= ListExpect(ThreadWorkspace(all[1]) == c && ThreadWorkspace(all[0]) == b, "a linked folder is the workspace");
+	PopupSpec move = MoveThreadSpec("alpha", targets);
+	ok &= ListExpect(move.id == "move" && move.rows.GetCount() == 4 && move.rows[0] == b + "*" && move.rows[1] == a &&
+	                 move.rows[3] == "Another folder...", "move popup rows: current with *, then Another folder...");
+	DeleteFolderDeep(root);
+	// The sessions picker: newest first under its day, archived ones left out, the open thread
+	// marked, the focus on the selected one, a running one says so; ctrl+d and ctrl+r act.
+	all[1].modified = now - 86400;
+	all[3].archived = true;
+	all[2].status = "running";
+	PickerSpec sp = SessionsPickerSpec(all, "2", "1", now);
+	String shape;
+	for(const PickerRow& r : PickerRows(sp, String()))
+		shape << (r.IsItem() ? sp.items[r.item].label + (sp.items[r.item].current ? "*" : "") +
+		                       (sp.items[r.item].detail.GetCount() ? "(" + sp.items[r.item].detail + ")" : String())
+		                     : r.heading.GetCount() ? "#" + r.heading : String("-")) << "|";
+	ok &= ListExpect(shape == "#Today|alpha|gamma*(running)|-|#Yesterday|beta|", "sessions picker rows: " + shape);
+	ok &= ListExpect(sp.title == "Threads" && sp.large && sp.items[sp.focus].label == "beta" &&
+	                 sp.items[sp.focus].value == 1 && sp.actions.GetCount() == 2 &&
+	                 sp.actions[0].key == K_CTRL_D && sp.actions[0].code == SESSION_DELETE &&
+	                 sp.actions[0].confirm == "Press ctrl+d again to confirm" &&
+	                 sp.actions[1].key == K_CTRL_R && sp.actions[1].confirm.IsEmpty(),
+	                 "sessions picker: title, focus, values index the catalog, ctrl+d confirms, ctrl+r at once");
+	PickerState st;
+	st.cursor = 0;
+	Vector<String> text = PickerText(sp, st, pane);
+	ok &= ListExpect(text.GetCount() >= 12 && text[1] == "    Threads" + String(' ', 70) + "esc" && text[5] == "    Today" &&
+	                 text[6] == "    alpha" && text[7].StartsWith("  \xe2\x97\x8f gamma running") &&
+	                 text[text.GetCount() - 2] == "    delete ctrl+d  rename ctrl+r",
+	                 "sessions picker text: " + (text.GetCount() >= 8 ? text[1] + "|" + text[6] + "|" + text[7] : String()));
+	// The move popup as kilo's "Move session" picker: Current, Other, then Another folder.
+	String theme = ActiveThemeName();
+	PickerSpec mp;
+	SelectTheme("noctium");
+	ok &= ListExpect(!PopupAsPicker(move, mp), "noctium: the move popup stays a popup box");
+	SelectTheme("kilo");
+	ok &= ListExpect(PopupAsPicker(move, mp) && mp.title == "Move thread" && mp.items.GetCount() == 4 &&
+	                 mp.items[0].current && mp.items[0].label == b && mp.items[0].section == "Current" &&
+	                 mp.items[1].section == "Other" && mp.items[3].section.IsEmpty() && mp.items[3].value == 3,
+	                 "kilo: the move popup is a picker with Current and Other");
+	shape.Clear();
+	for(const PickerRow& r : PickerRows(mp, String()))
+		shape << (r.IsItem() ? String("item") : r.heading.GetCount() ? "#" + r.heading : String("-")) << "|";
+	ok &= ListExpect(shape == "#Current|item|-|#Other|item|item|-|item|", "move picker rows: " + shape);
+	SelectTheme(theme);
+	SetTz(old_tz.IsEmpty() ? nullptr : ~old_tz);
+	if(ok)
+		Cout() << "SESSION_ACTIONS_TEST_PASS\n";
 	return ok;
 }
 
