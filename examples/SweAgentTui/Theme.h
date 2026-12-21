@@ -12,9 +12,10 @@ Color SlotRgb(int slot);
 Color ThemeColor(Color c);
 
 // One semantic role: a color plus text attributes. A Null color means
-// "inherit": the widget's own ink or paper (from the Chameleon skin, or the
-// terminal default) is used. A role that is Null and has no attributes leaves
-// the widget's default painting untouched.
+// "inherit": the widget's own ink (from the Chameleon skin, or the terminal
+// default) and the default paper (Theme::screen_bg in GUI builds, the terminal's
+// in TUI builds) are used. A role that is Null and has no attributes leaves the
+// widget's default painting untouched.
 struct ThemeRole {
 	Color color = Null;
 	bool  bold = false;
@@ -32,6 +33,8 @@ struct ThemeRole {
 // builds (the TUI backend maps RGB to TuiCapabilities.colors; ThemeColor maps the
 // slots to RGB in GUI builds).
 struct Theme {
+	ThemeRole screen_bg;       // the default paper that Null paper roles show: in GUI builds this
+	                           // role (Null = the Chameleon paper), in TUI builds the terminal's own
 	ThemeRole text;            // plain transcript text (user message body)
 	ThemeRole user_label;      // "You:" source label
 	ThemeRole assistant_label; // assistant source label
@@ -44,7 +47,7 @@ struct Theme {
 	ThemeRole nav_bg;          // bottom navigation bar paper
 	ThemeRole nav_text;        // navigation labels
 	ThemeRole nav_key;         // navigation shortcut keys
-	ThemeRole popup_bg;        // popup box paper (Null = terminal default paper)
+	ThemeRole popup_bg;        // popup box paper (Null = the default paper, screen_bg)
 	ThemeRole popup_border;    // popup box border lines
 	ThemeRole popup_text;      // popup message text and unfocused rows
 	ThemeRole focus_bg;        // focused popup row, paper
@@ -52,14 +55,14 @@ struct Theme {
 	ThemeRole input_text;      // popup input field text (masked key)
 	ThemeRole table_header_bg;   // thread table column header, paper (behind its text)
 	ThemeRole table_header_text; // thread table column header, text
-	ThemeRole table_bg;          // thread table rows, paper (Null = terminal default)
+	ThemeRole table_bg;          // thread table rows, paper (Null = the default paper)
 	ThemeRole table_text;        // thread table rows, text
 	ThemeRole table_cursor_bg;   // selected thread row, paper (behind its text)
 	ThemeRole table_cursor_text; // selected thread row, text
 	ThemeRole composer_text;     // text typed in the thread view's Input pane (Null = terminal default ink)
 
 	// Transcript look (used where the flags below turn it on).
-	ThemeRole transcript_bg;     // transcript paper (Null = terminal default)
+	ThemeRole transcript_bg;     // transcript paper (Null = the default paper)
 	ThemeRole panel_bg;          // user message panel and tool block paper
 	ThemeRole user_bar;          // left bar of a user message panel
 	ThemeRole tool_bar;          // left bar of a tool block

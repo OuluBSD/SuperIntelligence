@@ -36,7 +36,7 @@ void PaintDefaultPaper(Draw& w, Size sz)
 			}
 	}
 #else
-	w.DrawRect(sz, SColorPaper());
+	w.DrawRect(sz, ActiveTheme().screen_bg.Ink(SColorPaper()));
 #endif
 }
 

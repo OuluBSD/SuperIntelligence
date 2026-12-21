@@ -59,6 +59,7 @@ static const Array<NamedTheme>& Themes()
 			NamedTheme& n = t.Add();
 			n.name = "noctium";
 			Theme& m = n.theme;
+			m.screen_bg       = R(Null);
 			m.text            = R(Null);
 			m.user_label      = R(Null, false, true);
 			m.assistant_label = R(P(4), false, true);
@@ -96,6 +97,7 @@ static const Array<NamedTheme>& Themes()
 			NamedTheme& n = t.Add();
 			n.name = "kilo";
 			Theme& m = n.theme;
+			m.screen_bg       = R(screen);
 			m.text            = R(text);
 			m.user_label      = R(muted, true);
 			m.assistant_label = R(amber, true);
@@ -224,7 +226,7 @@ bool SelectTheme(const String& name)
 void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole&)> fn)
 {
 #define ROLE(r) fn(#r, t.r)
-	ROLE(text); ROLE(user_label); ROLE(assistant_label); ROLE(assistant_text); ROLE(code_text);
+	ROLE(screen_bg); ROLE(text); ROLE(user_label); ROLE(assistant_label); ROLE(assistant_text); ROLE(code_text);
 	ROLE(header_bg); ROLE(header_text); ROLE(status_bg); ROLE(status_text);
 	ROLE(nav_bg); ROLE(nav_text); ROLE(nav_key);
 	ROLE(popup_bg); ROLE(popup_border); ROLE(popup_text); ROLE(focus_bg); ROLE(focus_text); ROLE(input_text);

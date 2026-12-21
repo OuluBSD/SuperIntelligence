@@ -451,7 +451,7 @@ void PickerPanel::Paint(Draw& w)
 		}
 #endif
 		if(!done)
-			w.DrawRect(sz, DimColor(SColorPaper(), ActiveTheme().backdrop_alpha));
+			w.DrawRect(sz, DimColor(ActiveTheme().screen_bg.Ink(SColorPaper()), ActiveTheme().backdrop_alpha));
 	}
 	for(const PickerLine& l : PickerLines(spec_, state_, screen_, anchor_)) {
 		int y = (l.y - origin_.y) * cs.cy;
@@ -722,7 +722,10 @@ bool RunPickerTests()
 	PickerSpec vp, mp;
 	SelectTheme("noctium");
 	ok &= PickerExpect(!PopupAsPicker(vendor, vp) && !PopupAsPicker(chooser, mp), "noctium keeps its popup boxes");
+	ok &= PickerExpect(IsNull(ActiveTheme().screen_bg.color), "noctium: Null papers keep the Chameleon paper in the GUI");
 	SelectTheme("kilo");
+	ok &= PickerExpect(ActiveTheme().screen_bg.Ink(Null) == Color(12, 10, 9) && IsNull(ActiveTheme().table_bg.color),
+	                   "kilo: Null papers (the thread rows) show the dark screen paper in the GUI (Task74)");
 	Vector<bool> ready;
 	ready << false << false << true << true;
 	ok &= PickerExpect(PopupAsPicker(vendor, vp, ready) && PopupAsPicker(chooser, mp), "kilo: picker_panels");
