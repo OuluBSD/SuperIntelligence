@@ -776,12 +776,34 @@ public:
 		if(follow) SetCursor(GetLength());
 		else { SetCursor(min<int64>(old.cursor, GetLength())); sb.Set(old.sby); }
 	}
+	// The editor's own paper: the role paper or the default paper (TerminalDefaultPaper),
+	// else DocEdit's paper color.
+	void PaintPaper(Draw& w)
+	{
+		if(!default_paper_)
+			w.DrawRect(GetSize(), color[IsShowEnabled() && !IsReadOnly() ? PAPER_NORMAL : PAPER_READONLY]);
+		else if(paper_role_)
+			PaintRoleBackground(w, GetSize(), *paper_role_);
+		else
+			PaintDefaultPaper(w, GetSize());
+	}
+	// Before text that is already drawn is drawn again in a role: in GUI builds the paper of `r`
+	// again, so each glyph shows once (glyphs drawn twice look heavier). A TUI cell drawn again
+	// replaces the old one, so TUI builds paint nothing here.
+	void ClearForRedraw(Draw& w, const Rect& r)
+	{
+#ifndef PLATFORM_TUI
+		w.Clip(r);
+		PaintPaper(w);
+		w.End();
+#else
+		(void)w; (void)r;
+#endif
+	}
 	void Paint(Draw& w) override
 	{
-		if(default_paper_) {
-			if(paper_role_) PaintRoleBackground(w, GetSize(), *paper_role_);
-			else PaintDefaultPaper(w, GetSize());
-		}
+		if(default_paper_)
+			PaintPaper(w);
 		DocEdit::Paint(w);
 		int y = 1 - int(sb);
 		int pos = 0;
@@ -806,6 +828,7 @@ public:
 					Color ink = p >= sell && p < selh ? color[INK_SELECTED] :
 					            IsShowEnabled() ? color[INK_NORMAL] : color[INK_DISABLED];
 					if(transcript_style_ && !role.IsDefault() && !(p < selh && p + count > sell)) {
+						ClearForRedraw(w, Rect(0, y, GetSize().cx, y + fmt.fi.GetHeight()));
 						w.DrawText(1, y, ~fmt.text + first, role.Apply(font), role.Ink(ink),
 						           count, fmt.width + first);
 					}
@@ -851,6 +874,7 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 		if(selected && !copy_on_select_)
 			continue;
 		Rect row(0, y - 1, GetSize().cx, y - 1 + h);
+		ClearForRedraw(w, Rect(0, y, GetSize().cx, y + h)); // DocEdit's own text of this row
 		if(line.fill >= 0) {
 			const ThemeRole& fill = TranscriptRole(line.fill);
 			if(!IsNull(fill.color))
@@ -861,7 +885,25 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 		for(int k = 0; k < count; k++) xs.Add(xs.Top() + fmt.width[first + k]);
 		const ThemeRole& base = TranscriptRole(line.style);
 		if(count > 0) {
-			DrawCellText(w, 1, y, ~fmt.text + first, count, base.Apply(font), base.Ink(SColorText()), fmt.width + first, Point(0, y - 1));
+			auto base_text = [&](int a, int b) { // characters a..b of the row in the base role
+				if(a < b)
+					DrawCellText(w, xs[a - first], y, ~fmt.text + a, b - a, base.Apply(font), base.Ink(SColorText()),
+					             fmt.width + a, Point(xs[a - first] - 1, y - 1));
+			};
+#ifdef PLATFORM_TUI
+			base_text(first, first + count); // a span drawn later replaces its cells
+#else
+			// A glyph drawn twice looks heavier: the span characters are drawn by their span only
+			// (the spans of a row are in order and do not overlap).
+			int from = first;
+			for(const StyledSpan& s : line.spans) {
+				int a = max(s.from, first), b = min(s.from + s.count, first + count);
+				if(a >= b) continue;
+				base_text(from, a);
+				from = max(from, b);
+			}
+			base_text(from, first + count);
+#endif
 			ApplyRoleInk(w, Rect(0, y - 1, xs.Top(), y - 1 + h), base);
 		}
 		for(const StyledSpan& s : line.spans) {

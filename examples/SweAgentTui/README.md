@@ -306,6 +306,7 @@ The `+GUI` build paints the same roles at the same places as the TUI. Where the 
 - Scroll indicator: the History pane's scroll bar is one cell wide in both builds; the scroll overlay covers it (in the GUI with the `transcript_bg` paper and the `text` ink), and the mouse still drags the bar under it.
 - Bars and blocks: `DrawCellText` draws `┃ ╹ ▀ ▄ █` as filled rectangles of their cells in GUI builds, so panel bars, the composer edge, toast bars and the scroll thumb join as in a terminal.
 - The first character of a plain transcript line is restored after DocEdit's left border only in TUI builds, where that border is a whole cell.
+- A transcript line in a role (the noctium `Octium:`/assistant text, `You:`, the styled rows) is drawn over DocEdit's own text. A TUI cell drawn again replaces the old one; GUI builds paint the row's paper again first (`TuiDocEdit::ClearForRedraw`) and draw the base ink only outside the spans, so each glyph is drawn once (follow-up of Task77).
 - The fake replay clock ignores pure modifier keys (`IsModifierKey`), which the GUI sends as keys of their own, so a GUI walk shows the same times as the TUI.
 
 Checks: `--test-picker` (slot mapping, `screen_bg`), `--test-sessions` (modifier keys), and an on-screen walk of both builds on a private Xvnc display (`~/tmp/sweagent-build-logs/task71/walk-gui.sh`).
