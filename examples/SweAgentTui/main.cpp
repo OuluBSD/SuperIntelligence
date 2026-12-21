@@ -16,6 +16,7 @@
 #include "Transcript.h"
 #include "ExitSummary.h"
 #include "Picker.h"
+#include "Commands.h"
 
 using namespace Upp;
 
@@ -980,30 +981,12 @@ struct SessionDraft : Moveable<SessionDraft> {
 	bool            composer_focus = true;
 };
 
-enum class SessionKeyAction {
-	NONE,
-	SEND,
-	REJECT_BUSY_INPUT,
-	STOP,
-	FOCUS_TRANSCRIPT,
-	FOCUS_COMPOSER,
-};
-
 // A pure modifier key (Shift, Ctrl, Alt down or up, with any modifier flags): the GUI sends them
 // as keys of their own, a terminal does not.
 static bool IsModifierKey(dword key)
 {
 	dword k = key & ~(K_KEYUP | K_SHIFT | K_CTRL | K_ALT);
 	return k == K_SHIFT_KEY || k == K_CTRL_KEY || k == K_ALT_KEY;
-}
-
-static SessionKeyAction ResolveSessionKey(bool details, bool busy, dword key)
-{
-	if(!details) return SessionKeyAction::NONE;
-	if(key == K_SHIFT_TAB) return SessionKeyAction::FOCUS_COMPOSER;
-	if(key == K_F5) return busy ? SessionKeyAction::REJECT_BUSY_INPUT : SessionKeyAction::SEND;
-	if(key == K_F6) return busy ? SessionKeyAction::STOP : SessionKeyAction::NONE;
-	return SessionKeyAction::NONE;
 }
 
 static SessionDraft CaptureSessionDraft(TuiDocEdit& composer)
@@ -1048,13 +1031,10 @@ static bool RunComposerWorkflowTests()
 	ok &= Check(resize_kept_draft && ~edit == "alpha\nbeta" &&
 	            edit.GetEditPos().cursor == saved.edit_pos.cursor,
 	            "draft restoration preserves multiline text and cursor across resize and re-entry");
-	ok &= Check(ResolveSessionKey(true, false, K_F5) == SessionKeyAction::SEND &&
-	            ResolveSessionKey(true, true, K_F5) == SessionKeyAction::REJECT_BUSY_INPUT &&
-	            ResolveSessionKey(true, true, K_F6) == SessionKeyAction::STOP &&
-	            ResolveSessionKey(true, false, K_TAB) == SessionKeyAction::NONE &&
-	            ResolveSessionKey(true, false, K_SHIFT_TAB) == SessionKeyAction::FOCUS_COMPOSER &&
-	            ResolveSessionKey(false, false, K_F5) == SessionKeyAction::NONE,
-	            "session key sequence maps send, stop, focus and explicit busy-input rejection");
+	const Theme& theme = ActiveTheme();
+	ok &= Check(FindKeyCommand(K_F5, CW_INPUT, theme) == CMD_SEND && FindKeyCommand(K_F6, CW_HISTORY, theme) == CMD_STOP &&
+	            FindKeyCommand(K_SHIFT_TAB, CW_HISTORY, theme) == CMD_FOCUS_INPUT && FindKeyCommand(K_F5, CW_LIST, theme) < 0,
+	            "the command table maps send, stop and focus in a thread and not in the list");
 	ok &= Check(IsModifierKey(K_CTRL_KEY | K_CTRL) && IsModifierKey(K_SHIFT_KEY | K_SHIFT) && IsModifierKey(K_ALT_KEY) &&
 	            IsModifierKey(K_CTRL_KEY | K_KEYUP) && !IsModifierKey(K_CTRL_D) && !IsModifierKey('!') && !IsModifierKey(K_F6),
 	            "the fake clock skips pure modifier keys (Task78)");
@@ -1435,61 +1415,6 @@ static const ThemeRole& ModeRole(const String& mode, bool shell)
 	if(mode == "orchestrator") return t.mode_orchestrator;
 	if(mode == "plan") return t.mode_plan;
 	return t.mode_code;
-}
-
-struct SlashCommand {
-	const char *name;
-	const char *description;
-	bool        args; // Enter pre-fills "/name " for the argument
-};
-
-static const SlashCommand SLASH_COMMANDS[] = {
-	{ "/compact",   "Summarize the conversation; the summary starts a new context", false },
-	{ "/copy",      "Copy the last answer to the clipboard", false },
-	{ "/config",    "Vendor, model, preferences and security", false },
-	{ "/exit",      "Back to the thread list", false },
-	{ "/help",      "Commands and keys", false },
-	{ "/rename",    "Rename this thread", true },
-	{ "/workspace", "Link this thread to a git repository", false },
-};
-
-static PickerSpec SlashSpec()
-{
-	PickerSpec s;
-	s.id = "slash";
-	s.dropdown = true;
-	s.search = false;
-	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
-		s.items.Add(PickerItem(SLASH_COMMANDS[i].name, SLASH_COMMANDS[i].description)).value = i;
-	return s;
-}
-
-static int FindSlashCommand(const String& name)
-{
-	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
-		if(name == SLASH_COMMANDS[i].name) return i;
-	return -1;
-}
-
-static PickerSpec HelpPickerSpec()
-{
-	PickerSpec s;
-	s.id = "help";
-	s.title = "Help";
-	for(int i = 0; i < __countof(SLASH_COMMANDS); i++)
-		s.items.Add(PickerItem(SLASH_COMMANDS[i].name, SLASH_COMMANDS[i].description, "Commands")).value = i;
-	struct { const char *label, *key; } keys[] = {
-		{ "Cycle the agent mode (Code, Ask, Debug, Orchestrator, Plan)", "tab" }, { "Shell mode", "!" },
-		{ "Send", "ctrl+d" }, { "Interrupt", "f6" }, { "History focus, back", "esc" },
-		{ "Open or close a block", "e" }, { "Rename", "n" }, { "Workspace", "w" },
-	};
-	for(auto& k : keys) {
-		PickerItem& it = s.items.Add(PickerItem(k.label, String(), "Keys"));
-		it.shortcut = k.key;
-		it.value = -1;
-	}
-	s.hints << "Run" << "enter" << "Close" << "esc";
-	return s;
 }
 
 // Copied transcript text without the panel bars and the indentation of the styled rows.
@@ -2334,51 +2259,114 @@ class SessionWindow : public TopWindow {
 	}
 	// Enter on a command: a command with an argument is pre-filled ("/rename "), others run.
 	void PickSlash(int item) {
-		if(item < 0 || item >= __countof(SLASH_COMMANDS)) return;
+		const PickerSpec& spec = slash_.GetSpec();
+		if(item < 0 || item >= spec.items.GetCount()) return;
 		HideSlash();
-		const SlashCommand& cmd = SLASH_COMMANDS[item];
+		const CommandDef& cmd = GetCommand(spec.items[item].value);
 		if(cmd.args) {
-			String text = String(cmd.name) + " ";
+			String text = String(cmd.slash) + " ";
 			composer_.Set(text);
 			composer_.SetCursor(composer_.GetLength());
 			return;
 		}
 		ClearComposer();
-		RunSlash(item, String());
+		RunCommand(cmd.id);
 	}
 	// "/name args" typed out: run it (Enter, Ctrl-D).
 	bool RunCommandLine() {
 		String text = TrimBoth(~composer_);
 		if(!ActiveTheme().composer_panel || !text.StartsWith("/")) return false;
 		int sp = text.FindFirstOf(" \t\n");
-		int item = FindSlashCommand(sp < 0 ? text : text.Left(sp));
-		if(item < 0) return false;
+		int id = FindSlashCommand(sp < 0 ? text : text.Left(sp));
+		if(id < 0) return false;
 		HideSlash();
 		ClearComposer();
-		RunSlash(item, sp < 0 ? String() : TrimBoth(text.Mid(sp)));
+		RunCommand(id, 0, sp < 0 ? String() : TrimBoth(text.Mid(sp)));
 		return true;
 	}
-	void RunSlash(int item, const String& args) {
-		String name = SLASH_COMMANDS[item].name, error;
-		if(name == "/compact") CompactThread();
-		else if(name == "/copy") CopyLastAnswer();
-		else if(name == "/config") { String id = selected_id_; Configure(); OpenSession(id); }
-		else if(name == "/exit") ShowList();
-		else if(name == "/help") ShowHelp();
-		else if(name == "/rename") {
+	// Where a key was pressed (CommandWhere): the list, or the focused pane of the thread view.
+	int KeyWhere() const {
+		if(!details_) return CW_LIST;
+		return composer_.HasFocus() ? CW_INPUT : transcript_.HasFocus() ? CW_HISTORY : CW_OTHER;
+	}
+	// Runs a command of the table (Commands.h): from its key (`key`), the palette or the slash
+	// popup (key 0). False: the key does nothing here and goes on to the focused ctrl.
+	bool RunCommand(int id, dword key = 0, const String& args = String()) {
+		String error;
+		switch(id) {
+		case CMD_SEND:
+			if(IsSessionBusy()) RejectBusy(BUSY_SEND_TEXT);
+			else Send();
+			return true;
+		case CMD_STOP:
+			if(!IsSessionBusy()) return false;
+			if(fake_) {
+				AgentSessionInfo info;
+				if(runtime_->GetInfo(selected_id_, info)) {
+					int i = fake_by_name_.Find(info.id);
+					if(i >= 0) { fake_by_name_[i]->hold.store(false); fake_by_name_[i]->hold_compact.store(false); }
+				}
+			}
+			else if(!runtime_->Pause(selected_id_, error)) status_.SetText("Stop failed: " + error);
+			return true;
+		case CMD_COMPACT: CompactThread(); return true;
+		case CMD_COPY: CopyLastAnswer(); return true;
+		case CMD_CONFIG:
+			if(details_) { String id = selected_id_; Configure(); OpenSession(id); }
+			else Configure();
+			return true;
+		case CMD_BACK: ShowList(); return true;
+		case CMD_PALETTE: ShowPalette(); return true;
+		case CMD_RENAME: {
 			AgentSessionInfo info;
 			if(args.IsEmpty()) RenameThread();
 			else if(!runtime_->Rename(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
 			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+			return true;
 		}
-		else if(name == "/workspace") Workspace();
+		case CMD_WORKSPACE: Workspace(); return true;
+		case CMD_MODE: CycleMode(); return true;
+		case CMD_SHELL:
+			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
+			if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
+			SetShellMode(true);
+			return true;
+		case CMD_FOCUS_INPUT: composer_.SetFocus(); FocusChanged(false); return true;
+		case CMD_FOCUS_HISTORY: transcript_.SetFocus(); FocusChanged(true); return true;
+		case CMD_BLOCK: {
+			String block = transcript_.ToggleNearCursor();
+			if(block.GetCount()) ToggleBlock(block);
+			return true;
+		}
+		case CMD_PAGE_UP: transcript_.PageUpView(); UpdateSelectedStatus(); return true;
+		case CMD_END: transcript_.EndView(); UpdateSelectedStatus(); return true;
+		case CMD_NEW_THREAD: if(!search_) NewThread(); return true;
+		case CMD_QUICK_THREAD: CreateSession(); return true;
+		case CMD_OPEN: OpenSession(); return true;
+		case CMD_SEARCH: if(!search_) SearchThreads(); return true;
+		case CMD_ARCHIVE: SetArchived(true); return true;
+		case CMD_UNARCHIVE: SetArchived(false); return true;
+		case CMD_PREV: MoveCursor(-1); return true;
+		case CMD_NEXT: MoveCursor(1); return true;
+		case CMD_IMPORT: ImportSession(); return true;
+		case CMD_QUIT:
+			if(key == K_ESCAPE && search_) { search_ = false; query_.Clear(); UpdateList(); }
+			else Break();
+			return true;
+		}
+		return false;
 	}
-	void ShowHelp() {
+	// ctrl+p, /help (themes with picker_panels): every command of this view with its keys; the
+	// picked one runs where the focus was.
+	void ShowPalette() {
+		HideSlash();
+		Ptr<Ctrl> focus = GetFocusCtrl();
 		popup_open_ = true;
-		PickerResult r = RunPicker(HelpPickerSpec());
+		PickerResult r = RunPicker(CommandPaletteSpec(details_ ? CW_THREAD : CW_LIST, ActiveTheme()));
 		popup_open_ = false;
-		composer_.SetFocus();
-		if(r.item >= 0 && r.value >= 0 && !SLASH_COMMANDS[r.value].args) RunSlash(r.value, String());
+		if(focus) focus->SetFocus();
+		else if(details_) composer_.SetFocus();
+		if(r.item >= 0) RunCommand(r.value);
 	}
 	// /compact: one summarization request; its answer starts the next context.
 	void CompactThread() {
@@ -2914,42 +2902,27 @@ public:
 		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
-		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode,
-		// "/name args" on Enter, Tab through the agent modes.
-		if(details_ && ActiveTheme().composer_panel) {
-			if(composer_.HasFocus()) {
-				if(slash_.IsVisible()) {
-					if(key == K_UP || key == K_DOWN || key == K_ENTER || key == K_ESCAPE || key == K_PAGEUP || key == K_PAGEDOWN)
-						return slash_.Key(key, 1);
-					if(key == K_TAB) return slash_.Key(K_ENTER, 1);
-				}
-				if(shell_mode_) {
-					if(key == K_ESCAPE) { SetShellMode(false); return true; }
-					if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
-					if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
-				}
-				else if(key == '!' && String(~composer_).IsEmpty()) { SetShellMode(true); return true; }
-				if((key == K_ENTER || key == K_CTRL_D) && RunCommandLine()) return true;
-				auto guard = alive_; // after the composer has the key
-				PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
+		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and
+		// "/name args" on Enter take their keys before the command table.
+		if(details_ && ActiveTheme().composer_panel && composer_.HasFocus()) {
+			if(slash_.IsVisible()) {
+				if(key == K_UP || key == K_DOWN || key == K_ENTER || key == K_ESCAPE || key == K_PAGEUP || key == K_PAGEDOWN)
+					return slash_.Key(key, 1);
+				if(key == K_TAB) return slash_.Key(K_ENTER, 1);
 			}
-			if(key == K_TAB) { CycleMode(); return true; }
-		}
-		if(!details_) {
-			if(key != K_F10) message_.Clear();
-			switch(key) {
-			case 'n': if(!search_) NewThread(); return true;
-			case '/': if(!search_) SearchThreads(); return true;
-			case 'a': SetArchived(true); return true;
-			case 'u': SetArchived(false); return true;
-			case 'c': Configure(); return true;
-			case K_ENTER: OpenSession(); return true;
-			case K_ESCAPE:
-				if(search_) { search_ = false; query_.Clear(); UpdateList(); }
-				else Break();
-				return true;
+			if(shell_mode_) {
+				if(key == K_ESCAPE) { SetShellMode(false); return true; }
+				if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
+				if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
 			}
+			if((key == K_ENTER || key == K_CTRL_D) && RunCommandLine()) return true;
+			auto guard = alive_; // after the composer has the key
+			PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
 		}
+		if(!details_ && key != K_F10) message_.Clear();
+		// The command table (Commands.h): every command key of the list and the thread view.
+		int command = FindKeyCommand(key, KeyWhere(), ActiveTheme());
+		if(command >= 0 && RunCommand(command, key)) return true;
 		if(details_ && key == K_TAB && composer_.HasFocus()) {
 			composer_.RemoveSelection();
 			int pos = composer_.GetCursor();
@@ -2959,58 +2932,6 @@ public:
 				status_.SetText("Composer tab inserted");
 			return true;
 		}
-		if(details_ && key == K_ESCAPE) {
-			if(composer_.HasFocus()) { transcript_.SetFocus(); FocusChanged(true); }
-			else ShowList();
-			return true;
-		}
-		if(details_ && key == 'i' && transcript_.HasFocus()) {
-			composer_.SetFocus(); FocusChanged(false); return true;
-		}
-		if(details_ && key == 'n' && transcript_.HasFocus()) { RenameThread(); return true; }
-		// 'e' opens or closes the block at (or above) the History cursor (collapsible blocks).
-		if(details_ && key == 'e' && transcript_.HasFocus() && ActiveTheme().collapsible_blocks) {
-			String block = transcript_.ToggleNearCursor();
-			if(block.GetCount()) ToggleBlock(block);
-			return true;
-		}
-		if(details_ && key == 'w' && transcript_.HasFocus()) { Workspace(); return true; }
-		if(details_ && key == K_CTRL_D) {
-			if(IsSessionBusy()) RejectBusy(BUSY_SEND_TEXT);
-			else Send();
-			return true;
-		}
-		SessionKeyAction action = ResolveSessionKey(details_, IsSessionBusy(), key);
-		if(action == SessionKeyAction::FOCUS_TRANSCRIPT) {
-			transcript_.SetFocus(); FocusChanged(true); return true;
-		}
-		if(action == SessionKeyAction::FOCUS_COMPOSER) {
-			composer_.SetFocus(); FocusChanged(false); return true;
-		}
-		if(action == SessionKeyAction::REJECT_BUSY_INPUT) {
-			RejectBusy(BUSY_SEND_TEXT); return true;
-		}
-		if(action == SessionKeyAction::SEND) { Send(); return true; }
-		if(action == SessionKeyAction::STOP) {
-			if(fake_) {
-				AgentSessionInfo info;
-				if(runtime_->GetInfo(selected_id_, info)) {
-					int i = fake_by_name_.Find(info.id);
-					if(i >= 0) { fake_by_name_[i]->hold.store(false); fake_by_name_[i]->hold_compact.store(false); }
-				}
-			}
-			else {
-				String error;
-				if(!runtime_->Pause(selected_id_, error)) status_.SetText("Stop failed: " + error);
-			}
-			return true;
-		}
-		if(key == K_F10) { Break(); return true; }
-		if(!details_ && key == K_F2) { CreateSession(); return true; }
-		if(!details_ && key == K_F3) { OpenSession(); return true; }
-		if(!details_ && key == K_F7) { MoveCursor(-1); return true; }
-		if(!details_ && key == K_F8) { MoveCursor(1); return true; }
-		if(!details_ && key == K_F9) { ImportSession(); return true; }
 		if(!details_ && fake_ && key == K_F11) {
 			AgentSessionInfo info;
 			if(runtime_->GetInfo(table_.SelectedId(), info)) {
@@ -3020,12 +2941,6 @@ public:
 					UpdateList();
 				}
 			}
-			return true;
-		}
-		if(details_ && key == K_F4) { ShowList(); return true; }
-		if(details_ && (key == K_F7 || key == K_F8)) {
-			if(key == K_F7) transcript_.PageUpView(); else transcript_.EndView();
-			UpdateSelectedStatus();
 			return true;
 		}
 		if(details_ && fake_ && key == K_F9) {
@@ -3245,7 +3160,7 @@ static bool RunComposerModeTests()
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
 	ok &= Check(FindSlashCommand("/compact") >= 0 && FindSlashCommand("/help") >= 0 && FindSlashCommand("/nope") < 0 &&
-	            SLASH_COMMANDS[FindSlashCommand("/rename")].args && !SLASH_COMMANDS[FindSlashCommand("/compact")].args,
+	            GetCommand(FindSlashCommand("/rename")).args && !GetCommand(FindSlashCommand("/compact")).args,
 	            "/rename is pre-filled for its argument; the others run");
 	Size screen(104, 54);
 	PickerState st;
@@ -3257,8 +3172,8 @@ static bool RunComposerModeTests()
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&
 	            CopiedText(ToUnicode("lo! How", CHARSET_UTF8)) == "lo! How", "copied text loses the panel bars and indentation");
-	ok &= Check(HelpPickerSpec().items.GetCount() == 15 && HelpPickerSpec().items[7].section == "Keys" &&
-	            HelpPickerSpec().items[7].shortcut == "tab", "/help: the commands and the keys in two sections");
+	ok &= Check(FindSlashCommand("/help") == CMD_PALETTE && CommandPaletteSpec(CW_THREAD, t).title == "Commands",
+	            "/help: the command palette (ctrl+p) with every command and its keys");
 	// The runtime with the composer replay's provider.
 	String workspace = NewTestWorkspace();
 	RealizeDirectory(workspace);
@@ -3350,6 +3265,10 @@ GUI_APP_MAIN
 	}
 	if(FindArgument(arguments, "--test-composer-modes") >= 0) {
 		SetExitCode(RunComposerModeTests() ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test-commands") >= 0) {
+		SetExitCode(RunCommandTests() ? 0 : 1);
 		return;
 	}
 	if(FindArgument(arguments, "--test-picker") >= 0) {

@@ -28,7 +28,9 @@ file
 	ExitSummary.cpp,
 	ExitSummary.h,
 	Picker.cpp,
-	Picker.h;
+	Picker.h,
+	Commands.cpp,
+	Commands.h;
 
 mainconfig
 	"TUI" = "GUI TUI";
