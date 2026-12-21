@@ -760,6 +760,13 @@ public:
 	// no limit (1 << 20) before the first layout.
 	int TextColumns() const { return cx > 0 ? cx / max(1, CellSize().cx) : 1 << 20; }
 	void PageUpView() { sb.PrevPage(); }
+	// The scroll bar one cell wide, as the TUI skin makes it, so that the scroll overlay covers
+	// it in GUI builds too (and the mouse still drags it under the overlay).
+	void CellScrollBar() {
+		static ScrollBar::Style style = ScrollBar::StyleDefault();
+		style.barsize = style.thumbwidth = CellSize().cx;
+		sb.SetStyle(style);
+	}
 	void EndView() { sb.End(); }
 	void RestoreView(const EditPos& pos) { SetCursor(min<int64>(pos.cursor, GetLength())); sb.Set(pos.sby); }
 	void ReplaceSnapshot(const String& text, bool force_bottom = false) {
@@ -896,6 +903,11 @@ public:
 		Size cs = CellSize();
 		int height = GetSize().cy / cs.cy;
 		if(height <= 0) return;
+#ifndef PLATFORM_TUI
+		// Over the transcript's one-cell scroll bar: the transcript paper, the glyphs in the text role.
+		const Theme& t = ActiveTheme();
+		PaintRoleBackground(w, GetSize(), t.transcript_bg);
+#endif
 		int track = max(1, height - 2), steps = max(1, track - 1);
 		int thumb = 1 + (int64)edit_->ScrollPosition() * steps / edit_->ScrollMaximum();
 		for(int y = 0; y < height; y++) {
@@ -909,7 +921,7 @@ public:
 			cell.chr = chr;
 			TheTuiScreen().Fill(RectC(xcell, ycell, 1, 1), cell);
 #else
-			w.DrawText(0, y * cs.cy, WString(chr, 1), Monospace(), SColorText());
+			w.DrawText(0, y * cs.cy, WString(chr, 1), Monospace(), t.text.Ink(SColorText()));
 #endif
 		}
 	}
@@ -2753,6 +2765,7 @@ public:
 			slash_.NoWantFocus();
 		}
 		transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
+		transcript_.CellScrollBar(); // under history_scroll_
 		Add(table_header_); Add(table_);
 		table_.WhenSel = [this] { UpdateListFooter(); };
 		table_.WhenLeftDouble = [this] { if(!details_) OpenSession(); };
