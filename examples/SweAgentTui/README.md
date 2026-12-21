@@ -311,11 +311,37 @@ It checks the roles of the popup, divider, mode bars and words, panel paper and 
 **ctrl+p** (themes with `picker_panels`; kilo-151500.563, 151535.730, 154117.281) opens the palette, and so does `/help`. It is the shared Picker panel (Task48), titled "Commands", and shows the commands of the current view:
 
 - thread list: Threads, App;
-- thread view: Thread, Agent, View, App.
+- thread view: Thread, Agent, View, Threads (Switch thread, Move the thread), App.
 
 Each row has the title, the slash name as a muted detail, and the keys that work in this view, right-aligned ("ctrl+d, f5"). The first command is selected (the amber bar). Typing filters with the fuzzy subsequence match; the description is searched too. Enter runs the command where the focus was, and Esc closes the palette. In noctium, ctrl+p does nothing, as before, and the noctium screens are unchanged.
 
 `--test-commands` checks the table (no key bound twice in one place), every key the window used to hard-code (in both themes), the slash order, both palettes, the filter and the panel rows at 104×54. The `--kilo-composer` replay (step 9 above) checks the palette's roles, its keys and that it runs a command.
+
+## Session list actions (Task50)
+
+Next to `a`/`u` (archive, Task42) and `n`/`/rename` (rename, Task43), the thread list can delete and move threads. All three keys are in the command table, so the palette lists them.
+
+- **`d`** (thread list, both themes) asks `Delete thread "<name>"?` ("Its conversation is deleted for good.") with "Yes, delete it" and "No, keep it (ESC)". No is focused, so Enter right after `d` keeps the thread. Yes calls `AgentSessionRuntime::Delete`, which removes the catalog entry and the conversation file (`<workspace>/.sweagent/sessions/<id>.json`) and ends the session's worker. A busy thread (running, queued, stopping, waiting for a tool approval, or with a job or input about to run) is refused. If the file cannot be removed, the thread stays in the catalog. Either way a "Delete failed: ..." popup gives the reason.
+- **`m`** (thread list, and the History pane of a thread) moves the thread to another workspace folder. This is SweAgent's form of kilo's "Move session" (dialog-move-session). Kilo moves a session to another directory of its project. SweAgent has one global catalog and no project directories, so the closest safe version is to move the thread's storage and workspace. The chooser lists the thread's own folder first (`*`, or the dot under "Current" in the kilo picker), then every other existing workspace of the catalog, the git root and the current directory, and finally "Another folder..." to type a path. `AgentSessionRuntime::Move` copies the conversation file to `<folder>/.sweagent/sessions`, reads it back, and makes the folder the thread's `workspace_dir` and `linked_workspace`, so its tools run there and the title shows it. Only then does it remove the old file. Like delete, it is refused while the thread is busy. It is also refused if the folder already holds a conversation file with the same id. Per-workspace data of the old folder (memory notes, cron, profiles) stays where it is.
+- **`l`** (themes with `picker_panels`; kilo's ctrl+x l, capture kilo-154008.419) shows the threads as a picker titled "Threads". Threads that are not archived are listed newest first under their day ("Today", "Yesterday", "Dec 17"). The open thread has the dot, and a busy one shows "running". The hint row reads "delete ctrl+d  rename ctrl+r". Enter opens a thread. The first ctrl+d replaces the row with "Press ctrl+d again to confirm" on the `picker_danger` bar (a new role: kilo's error red; noctium has no pickers). A second ctrl+d deletes the thread; a cursor move or any other key cancels. ctrl+r renames at once. After an action the picker comes back. These keys are `PickerAction`s of the shared Picker (Task48). Kilo's pin/unpin (ctrl+f) and all-worktrees (ctrl+a) are not done, and the ctrl+x leader chord does not exist yet.
+
+`SweAgentDemo test 52` covers the runtime side: refusals while running or waiting for an approval, the file and catalog after delete and move, a failed delete (read-only folder), a move onto an existing file, and a reload. `--test-session-actions` checks the popups, the move targets, the picker rows and actions, and the kilo move picker. `--test-picker` checks the confirm mark, and `--test-commands` checks the new keys and palettes. The replay below uses `--session-actions-replay`: the fake provider in the workspace named by `SWEAGENT_WORKSPACE`, so that the move chooser lists the same folders in both runs.
+
+```
+python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --session-actions
+python3 examples/SweAgentTui/replay.py /tmp/kilo/SweAgentTui-tui-owned --session-actions --theme kilo
+```
+
+The replay creates alpha, beta and gamma, then runs beta (held). It then checks the following:
+
+- `d` and `m` on beta are refused while it runs;
+- ESC and No keep gamma, and Yes deletes it;
+- alpha moves to the repository and then to a typed folder;
+- in noctium `l` does nothing;
+- in kilo, `l`, ctrl+d twice (alpha deleted), ctrl+d twice on the running beta (refused), ctrl+r (renamed), Enter (opened), `l` in its History pane;
+- after F6, `d` deletes the last thread.
+
+After the run it checks the catalog and the conversation files of every folder, the picker title and the confirm bar roles, and the screens for colors that are not theme roles. The rename box is left out of that last check: its selected name uses EditString's own highlight, which is not yet a theme role (as in the thread view's rename). The noctium screens of the other replays are unchanged, and the noctium footer hints still name only Archive (the hint row is Task63).
 
 ## GUI parity (Task72-78)
 

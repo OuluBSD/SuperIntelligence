@@ -33,20 +33,27 @@ parser.add_argument('--kilo-transcript', action='store_true',
                     help='the styled transcript (kilo look): Markdown, Thought and tool blocks, scanner, exit summary')
 parser.add_argument('--kilo-composer', action='store_true',
                     help='the kilo composer: slash popup, /compact, Tab modes, ! shell mode, copy on select, pickers')
+parser.add_argument('--session-actions', action='store_true',
+                    help='the thread list actions at 104x54: delete (confirm, refused while running), move to another '
+                         'workspace folder; with picker panels (kilo) the threads picker: ctrl+d twice, ctrl+r, open')
 parser.add_argument('--theme', choices=('noctium', 'kilo'),
                     help='run the app with this theme (truecolor); color checks read its roles from --dump-theme')
 parser.add_argument('--captures', type=Path, default=Path.home() / 'noctium-captures',
                     help='noctium reference captures for --start-flow (skipped if missing)')
 args = parser.parse_args()
 if sum((args.sessions, args.viewport, args.markdown, args.negative, args.start_flow, args.thread_list,
-        args.thread_view, args.config, args.tools, args.noctium_flow, args.kilo_transcript, args.kilo_composer)) > 1:
+        args.thread_view, args.config, args.tools, args.noctium_flow, args.kilo_transcript, args.kilo_composer,
+        args.session_actions)) > 1:
     parser.error('--sessions, --viewport, --markdown, --negative, --start-flow, --thread-list, --thread-view, '
-                 '--config, --tools, --noctium-flow, --kilo-transcript and --kilo-composer are separate cases')
+                 '--config, --tools, --noctium-flow, --kilo-transcript, --kilo-composer and --session-actions '
+                 'are separate cases')
 KILO = args.kilo_transcript
 KC = args.kilo_composer
-WIDE = args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO or KC
+SA = args.session_actions
+WIDE = (args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO or
+        KC or SA)
 # The noctium flow always names its theme (noctium by default); the kilo transcript kilo.
-THEME = args.theme or ('noctium' if args.noctium_flow else 'kilo' if KILO or KC else None)
+THEME = args.theme or ('noctium' if args.noctium_flow or SA else 'kilo' if KILO or KC else None)
 WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'
@@ -133,7 +140,7 @@ root = Path(tempfile.mkdtemp(prefix='sweagent-tui-replay-'))
 # The thread view replay starts in a git repository that both runs share, so the
 # detected path (and the linked workspace in the title) is the same in both trees.
 repo = root / 'repo'
-if args.thread_view or args.noctium_flow:
+if args.thread_view or args.noctium_flow or SA:
     repo.mkdir()
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
 # The model ids of noctium's OpenRouter chooser (150536.201, 150620.467), used as the
@@ -530,8 +537,8 @@ def dimmed(color):
     return '#' + ''.join('%02x' % ((int(color[i:i + 2], 16) * keep + 127) // 255) for i in (1, 3, 5))
 
 
-def foreign_colors(result):
-    # Colors on any captured screen that no theme role gives (in either layer).
+def foreign_colors(result, skip=()):
+    # Colors on any captured screen that no theme role gives (in either layer); `skip`: file names left out.
     allowed = {39, 49}
     for role in ROLES:
         allowed |= {role_color(role, 'fg'), role_color(role, 'bg')}
@@ -539,6 +546,8 @@ def foreign_colors(result):
     allowed |= {dimmed(c) for c in list(allowed)}
     found = {}
     for path in sorted(result.glob('*.ansi')):
+        if path.name in skip:
+            continue
         for row in styled_cells(path.read_text(encoding='utf-8')):
             for cell in row:
                 for color in cell[1:3]:
@@ -607,7 +616,7 @@ def tmux(sock, *args):
     return subprocess.check_output(['tmux', '-L', sock, *args], stderr=subprocess.PIPE)
 
 
-def wait_state(sock, dump, marker, selected=None):
+def wait_state(sock, dump, marker, selected=None, avoid=()):
     deadline = time.monotonic() + 15
     last = None
     stable = 0
@@ -622,7 +631,7 @@ def wait_state(sock, dump, marker, selected=None):
             time.sleep(.1)
             continue
         state = (screen, ansi, text, attrs)
-        if (marker in screen and marker in text and state == last and
+        if (marker in screen and marker in text and state == last and not any(a in screen for a in avoid) and
                 (selected is None or selected_name(ansi) == selected)):
             stable += 1
             if stable >= 3:
@@ -1041,6 +1050,163 @@ def kilo_composer_steps():
     return [st for _, st in named]
 
 
+# ---- --session-actions (Task50): delete, move and the threads picker ----
+
+SA_ROLE_STEP = {}
+
+
+def session_actions_steps():
+    work, here, away = str(root / 'tools-work').encode(), str(repo).encode(), str(root / 'elsewhere').encode()
+    # The current folder of the move chooser: "*" after it (popup box) or the dot (picker).
+    cur = lambda path: '\u25cf '.encode() + path if PICKER else path + b'*'
+    ask = lambda name: b'Delete thread "' + name + b'"?'
+    busy = b'the thread is busy; stop it before '
+    # A row of the picker (its text from cell 12), not the dimmed thread list behind it.
+    item = lambda text: b'\n' + b' ' * 12 + text
+    steps = [
+        (None, b'Quit:ESC', (b'Thread#',), ()),
+        ('n', NAME_BOX, (), ()),
+        ('TEXT:alpha', NAME_BOX, (b'alpha',), ()),
+        ('Enter', b'Archive:a', (('idle', 'alpha'),), (NAME_BOX,), 'alpha'),
+        ('n', NAME_BOX, (), ()),
+        ('TEXT:beta', NAME_BOX, (b'beta',), ()),
+        ('Enter', b'Archive:a', (('idle', 'alpha'), ('idle', 'beta')), (NAME_BOX,), 'beta'),
+        ('n', NAME_BOX, (), ()),
+        ('TEXT:gamma', NAME_BOX, (b'gamma',), ()),
+        ('Enter', b'Archive:a', (('idle', 'gamma'),), (NAME_BOX,), 'gamma'),
+        # beta runs: its prompt is held by the fake provider until F6.
+        ('F7', b'Archive:a', (), (), 'beta'),
+        ('Enter', b'SESSION beta ready', (b'Prompt beta',), (b'Thread#',)),
+        ('C-d', b'SESSION beta running', (), ()),
+        ('F4', b'Quit:ESC', (('running', 'beta'),), (b'SESSION beta',), 'beta'),
+        # d: the question, No focused; Yes: the runtime refuses a running thread, which stays.
+        ('d', ask(b'beta'), (b'Yes, delete it', b'No, keep it (ESC)', b'Its conversation is deleted for good.'), ()),
+        ('Up', ask(b'beta'), (), ()),
+        ('Enter', b'Delete failed: ' + busy + b'deleting it', (), (ask(b'beta'),)),
+        ('Enter', b'Quit:ESC', (('running', 'beta'),), (b'Delete failed',), 'beta'),
+        # m: the workspace folders (its own first); another one: refused while it runs.
+        ('m', b'Move thread', (cur(work), here, b'Another folder...'), ()),
+        ('Down', b'Move thread', (), ()),
+        ('Enter', b'Move failed: ' + busy + b'moving it', (), (b'Another folder...',)),
+        ('Enter', b'Quit:ESC', (('running', 'beta'),), (b'Move failed',), 'beta'),
+        # gamma: ESC and Enter on No keep it; Yes deletes it and the selection moves up.
+        ('F8', b'Archive:a', (), (), 'gamma'),
+        ('d', ask(b'gamma'), (), ()),
+        ('Escape', b'Quit:ESC', (('idle', 'gamma'),), (ask(b'gamma'),), 'gamma'),
+        ('d', ask(b'gamma'), (), ()),
+        ('Enter', b'Quit:ESC', (('idle', 'gamma'),), (ask(b'gamma'),), 'gamma'),
+        ('d', ask(b'gamma'), (), ()),
+        ('Up', ask(b'gamma'), (), ()),
+        ('Enter', b'Quit:ESC', (('idle', 'alpha'), ('running', 'beta')), (b'gamma',), 'beta'),
+        # alpha: to the repository, then to a folder typed in; then its chooser starts there.
+        ('F7', b'Archive:a', (), (), 'alpha'),
+        ('m', b'Move thread', (cur(work), here), ()),
+        ('Down', b'Move thread', (), ()),
+        ('Enter', b'Quit:ESC', (('idle', 'alpha'),), (b'Move thread',), 'alpha'),
+        ('m', b'Move thread', (cur(here), work, b'Another folder...'), ()),
+        ('Down', b'Move thread', (), ()),
+        ('Down', b'Move thread', (), ()),
+        ('Enter', b'Enter the path of a folder (ESC to cancel):', (), (b'Move thread',)),
+        ('TEXT:' + away.decode(), away, (), ()),
+        ('Enter', b'Quit:ESC', (('idle', 'alpha'),), (b'Enter the path',), 'alpha'),
+        ('m', b'Move thread', (cur(away), here, work), ()),
+        ('Escape', b'Quit:ESC', (('idle', 'alpha'),), (b'Move thread',), 'alpha'),
+    ]
+    if PICKER:
+        SA_ROLE_STEP['confirm'] = len(steps) + 1
+        SA_ROLE_STEP['picker'] = len(steps)
+        SA_ROLE_STEP['rename'] = len(steps) + 6
+        steps += [
+            # l: the threads picker, newest first (beta), the selection on the list's thread (alpha).
+            ('l', b'delete ctrl+d  rename ctrl+r', (b'Threads', b'Today', b'beta running', item(b'alpha')), ()),
+            # ctrl+d marks it, a second ctrl+d deletes it; the picker comes back without it.
+            ('C-d', b'Press ctrl+d again to confirm', (b'beta running',), (item(b'alpha'),)),
+            ('C-d', b'delete ctrl+d', (b'beta running',), (item(b'alpha'), b'Press ctrl+d again')),
+            # beta runs: marked, then refused, and still listed.
+            ('C-d', b'Press ctrl+d again to confirm', (), (b'beta running',)),
+            ('C-d', b'Delete failed: ' + busy + b'deleting it', (), (b'Press ctrl+d again',)),
+            ('Enter', b'beta running', (b'delete ctrl+d',), (b'Delete failed',)),
+            # ctrl+r renames it at once; the picker comes back with the new name.
+            ('C-r', NAME_BOX, (b'beta',), (b'delete ctrl+d',)),  # SA_ROLE_STEP['rename']
+            ('TEXT:renamed', NAME_BOX, (b'renamed',), ()),
+            ('Enter', b'renamed running', (b'delete ctrl+d',), (NAME_BOX,)),
+            # Enter opens it; in its History pane l shows the picker with the dot on it.
+            ('Enter', b'Thread: renamed | workspace: (not configured)', (b'Prompt beta',), (b'delete ctrl+d',)),
+            ('BTab', b'Focus: composer', (), ()),
+            ('Escape', b'Focus: transcript', (), ()),
+            ('l', b'delete ctrl+d', ('\u25cf renamed running'.encode(),), ()),
+            ('Escape', b'Thread: renamed', (), (b'delete ctrl+d',)),
+            ('F6', b'SESSION renamed completed', (), ()),
+            ('F4', b'Quit:ESC', (('idle', 'renamed'),), (b'SESSION renamed',), 'renamed'),
+            ('d', ask(b'renamed'), (), ()),
+            ('Up', ask(b'renamed'), (), ()),
+            ('Enter', b'Quit:ESC', (b'Thread#',), (b'renamed', ask(b'renamed'))),
+        ]
+    else:
+        steps += [
+            # Without picker panels l does nothing.
+            ('l', b'Quit:ESC', (('idle', 'alpha'),), (b'delete ctrl+d', b'Threads'), 'alpha'),
+            ('F8', b'Archive:a', (), (), 'beta'),
+            ('Enter', b'SESSION beta running', (), (b'Thread#',)),
+            ('F6', b'SESSION beta completed', (), ()),
+            ('F4', b'Quit:ESC', (('idle', 'beta'),), (b'SESSION beta',), 'beta'),
+            ('d', ask(b'beta'), (), ()),
+            ('Up', ask(b'beta'), (), ()),
+            ('Enter', b'Quit:ESC', (('idle', 'alpha'),), (b'beta',), 'alpha'),
+        ]
+    return steps
+
+
+def session_actions_checks(result, steps):
+    # The catalog and the conversation files after the run; the picker roles (kilo).
+    failures, report = [], []
+    catalog = json.loads((root / 'sessions' / 'catalog.json').read_text())
+    sessions = catalog.get('sessions', [])
+    files = lambda folder: sorted(p.name for p in (folder / '.sweagent' / 'sessions').glob('*.json')) \
+        if (folder / '.sweagent' / 'sessions').is_dir() else []
+    away = root / 'elsewhere'
+    if PICKER:
+        want = []
+    else:
+        want = [('alpha', str(away), str(away))]
+    got = [(s['name'], s['workspace_dir'], s.get('linked_workspace', '')) for s in sessions]
+    if got != want:
+        failures.append(f'catalog sessions {got}, expected {want}')
+    left = {'tools-work': files(root / 'tools-work'), 'repo': files(repo), 'elsewhere': files(away)}
+    if PICKER:
+        ok_files = not any(left.values())
+    else:
+        alpha_id = sessions[0]['id'] if sessions else None
+        ok_files = not left['tools-work'] and not left['repo'] and left['elsewhere'] == [f'{alpha_id}.json']
+    if not ok_files:
+        failures.append(f'conversation files left: {left}')
+    report.append(f'catalog after the run: {[(n, w.replace(str(root), "ROOT"), l.replace(str(root), "ROOT")) for n, w, l in got]}')
+    report.append('conversation files: ' + ', '.join(f'{k}: {len(v)}' for k, v in left.items()))
+    if PICKER:
+        row_of = lambda step, text: next(i for i, line in enumerate((result / f'step{step}.txt').read_text().splitlines())
+                                         if text in line)
+        y = row_of(SA_ROLE_STEP['confirm'], 'Press ctrl+d again to confirm')
+        lines, failed = check_roles('confirm', (result / f'step{SA_ROLE_STEP["confirm"]}.ansi').read_bytes(),
+                                    [(y, 'Press ctrl+d again to confirm', 'picker_selected_text', 'picker_danger')])
+        report += lines
+        failures += failed
+        y = row_of(SA_ROLE_STEP['picker'], 'Threads')
+        lines, failed = check_roles('picker', (result / f'step{SA_ROLE_STEP["picker"]}.ansi').read_bytes(),
+                                    [(y, 'Threads', 'picker_title', 'picker_bg')])
+        report += lines
+        failures += failed
+    # The rename box opens with the name selected; the popup input's selection is EditString's own
+    # highlight, not a theme role (as in the thread view's rename): a known gap, left out here.
+    skip = (f'step{SA_ROLE_STEP["rename"]}.ansi',) if PICKER else ()
+    foreign = foreign_colors(result, skip)
+    report.append('colors that are not theme roles: ' + (', '.join(f'{k} ({v})' for k, v in foreign.items()) or 'none') +
+                  (f' (not checked: {skip[0]}, the rename box with its selected name)' if skip else ''))
+    failures += [f'color {k} in {v} is not a theme role' for k, v in foreign.items()]
+    (result / 'session-actions-checks.txt').write_text('\n'.join(report) + '\n')
+    if failures:
+        raise RuntimeError('session actions: ' + '; '.join(failures) + f'; artifacts: {root}')
+
+
 def kilo_composer_checks(result, root, drag):
     failures, report = [], []
     cells = lambda name: styled_cells((result / f'step{KC_STEPS[name]}.ansi').read_text(encoding='utf-8'))
@@ -1307,7 +1473,7 @@ for run in (1, 2):
         dismissed = THREAD_VIEW_HELP + (['first-thread', 'threads'] if args.config or args.tools else [])
         if args.tools:  # the tools replay shows "Running commands:" before the first approval
             dismissed.remove('running-commands')
-        if KILO or KC:
+        if KILO or KC or SA:
             dismissed = THREAD_VIEW_HELP + ['first-thread', 'threads']
         (home / '.sweagent' / 'sweagenttui.json').write_text(
             '{"dismissed_help":%s%s}' % (str(dismissed).replace("'", '"'), ',"show_message_times":true' if KILO else ''))
@@ -1330,11 +1496,13 @@ for run in (1, 2):
     # popup shows it). The app keeps it and its catalog (root/sessions, beside it) for
     # the exit summary's --session command; each run starts empty.
     tools_work = root / 'tools-work'
-    for kept in (tools_work, root / 'sessions'):
+    for kept in (tools_work, root / 'sessions', root / 'elsewhere', repo / '.sweagent'):
         if kept.exists():
             shutil.rmtree(kept)
-    if args.tools or args.noctium_flow or KILO or KC:
+    if args.tools or args.noctium_flow or KILO or KC or SA:
         tools_work.mkdir(exist_ok=True)
+    if SA:  # the move target typed in
+        (root / 'elsewhere').mkdir()
     if args.noctium_flow:  # what noctium's `ls` listed in its sandbox home (150046.825)
         for name in ('shared', 'tmp'):
             (tools_work / name).mkdir(exist_ok=True)
@@ -1353,10 +1521,10 @@ for run in (1, 2):
                   shlex.quote(str(home)) + (' SWEAGENT_STYLE_NEGATIVE=1' if args.negative else '') +
                   # A named theme runs in truecolor, so RGB roles reach the capture as given.
                   (' UPP_TUI_COLORS=truecolor' if THEME else '') +
-                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow or KILO or KC else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
+                  (' SWEAGENT_WORKSPACE=' + shlex.quote(str(tools_work)) if args.tools or args.noctium_flow or KILO or KC or SA else '') + ' UPP_TUI_DUMP_INTERVAL=50 UPP_TUI_DUMP_DIR=' +
                   shlex.quote(str(launch_dump(n))) + ' ' + shlex.quote(str(binary)) +
                   (' --theme ' + THEME if THEME else '') +
-                  (' --kilo-transcript-replay' if KILO else ' --kilo-composer-replay' if KC else ' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
+                  (' --kilo-transcript-replay' if KILO else ' --kilo-composer-replay' if KC else ' --session-actions-replay' if SA else ' --noctium-flow-replay' if args.noctium_flow else ' --start-flow-replay' if args.start_flow else ' --tools-replay' if args.tools else ' --thread-view-replay' if args.thread_view else ' --markdown-replay' if args.markdown or args.negative else ' --viewport-replay' if args.viewport else ' --sessions-replay' if args.sessions or args.thread_list or args.config else ' --replay'))
         if args.start_flow:
             # First start (no key), then a start with the stored key (help only),
             # then a start after "Don't show again" (session list directly).
@@ -1373,7 +1541,7 @@ for run in (1, 2):
                        ' ]; do sleep 0.1; done; clear; sh ' + shlex.quote(str(work / 'reopen.sh')) + '; printf "%s\\n" "$?" >' +
                        shlex.quote(str(work / 'exit-code2')) + '; sleep 60')
         else:
-            command = ('cd ' + shlex.quote(str(repo if args.thread_view or args.noctium_flow else work)) + ' && ' + launch(1) +
+            command = ('cd ' + shlex.quote(str(repo if args.thread_view or args.noctium_flow or SA else work)) + ' && ' + launch(1) +
                        '; printf "%s\\n" "$?" >' + shlex.quote(str(work / 'exit-code')))
         tmux(sock, 'new-session', '-d', '-s', 'keeper', '-x', str(WIDTH), '-y', str(HEIGHT), 'sleep 60')
         tmux(sock, 'set-option', '-g', 'status', 'off')
@@ -1656,6 +1824,8 @@ for run in (1, 2):
                 ('Enter', b'Exit Search:ESC', (('idle', 'testi'),), (b'New:n', SEARCH_BOX), 'testi'),
                 ('Escape', b'Quit:ESC', (('idle', 'testi'),), (b'Exit Search',), 'testi'),
             ]
+        elif SA:
+            steps = session_actions_steps()
         elif args.config:
             steps = [
                 (None, b'Quit:ESC', (b'Thread#',), ()),
@@ -1713,7 +1883,10 @@ for run in (1, 2):
                 else:
                     tmux(sock, 'send-keys', '-t', 'probe', key)
             marker, required, absent = presented(marker), [presented(x) for x in required], [presented(x) for x in absent]
-            state = wait_state(sock, launch_dump(current), marker, selected[0] if selected else None)
+            # --session-actions: a state is taken only once the texts that must be gone are gone
+            # (a picker that comes back after an action shows the same marker as before it).
+            state = wait_state(sock, launch_dump(current), marker, selected[0] if selected else None,
+                               avoid=absent if SA else ())
             for expected in required:
                 if isinstance(expected, tuple):
                     if not row_has(state[0], *expected):
@@ -2103,7 +2276,7 @@ for run in (1, 2):
                 raise RuntimeError(f'stream/snapshot final answer was duplicated or lost; artifacts: {root}')
         # The thread list quits with ESC, as in noctium (F10 is an alias).
         tmux(sock, 'send-keys', '-t', 'probe', 'Escape' if args.thread_list or args.thread_view or args.config or args.tools or
-             args.noctium_flow or KC else 'F10')
+             args.noctium_flow or KC or SA else 'F10')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and not (work / 'exit-code').exists():
             time.sleep(.1)
@@ -2122,6 +2295,8 @@ for run in (1, 2):
             (result / 'teardown.txt').write_text('queued callback did not run after close\n')
         if KILO:
             kilo_exit_summary(sock, work, result, root, launch)
+        if SA:
+            session_actions_checks(result, steps)
         (result / 'exit.txt').write_text('0\n')
     finally:
         subprocess.run(['tmux', '-L', sock, 'kill-server'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
