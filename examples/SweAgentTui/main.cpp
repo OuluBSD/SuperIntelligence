@@ -809,13 +809,17 @@ public:
 						w.DrawText(1, y, ~fmt.text + first, role.Apply(font), role.Ink(ink),
 						           count, fmt.width + first);
 					}
+#ifdef PLATFORM_TUI
 					else {
+						// DocEdit's one-pixel left border is the whole first cell in the TUI: put the
+						// first character back (a GUI border pixel leaves it alone).
 						if(p >= sell && p < selh) {
 							Size cell = CellSize();
 							w.DrawRect(0, y - 1, cell.cx, cell.cy, color[PAPER_SELECTED]);
 						}
 						w.DrawText(1, y, ~fmt.text + first, font, ink, 1, fmt.width + first);
 					}
+#endif
 					// A Null role ink is the terminal's default ink, as in noctium (SGR 39).
 					if(transcript_style_ && !(p < selh && p + count > sell))
 						ApplyRoleInk(w, Rect(0, y - 1, GetSize().cx, y - 1 + fmt.fi.GetHeight()), role);
