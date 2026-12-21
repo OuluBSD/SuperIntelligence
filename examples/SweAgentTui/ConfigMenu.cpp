@@ -463,6 +463,25 @@ bool RunConfigTests()
 	             "Thread view default focus (input/history) [input]|Text wrapping in frames [word]|"
 	             "New user experience (help modals)|Back" && At(prefs, pane) == RectC(23, 21, 58, 12),
 	             "Preferences rows and box as captured (150656)");
+	{
+		// SI-TEST C4: Home and End jump to the first and the last row of a menu that does not scroll.
+		PopupBox box(prefs);
+		int start = box.FocusedRow();
+		box.Key(K_END, 1);
+		int end = box.FocusedRow();
+		box.Key(K_HOME, 1);
+		int home = box.FocusedRow();
+		box.Key(K_DOWN, 1); box.Key(K_DOWN, 1); box.Key(K_END, 1); box.Key(K_DOWN, 1);
+		int wrapped = box.FocusedRow();
+		ok &= ConfigExpect(start == 0 && end == prefs.rows.GetCount() - 1 && home == 0 && wrapped == 0,
+		             "Preferences: End focuses Back, Home the first row, Down from Back wraps to the first row");
+		PopupBox chooser_box(chooser);
+		chooser_box.Key(K_END, 1);
+		int last = chooser_box.FocusedRow();
+		chooser_box.Key(K_HOME, 1);
+		ok &= ConfigExpect(last == chooser.rows.GetCount() - 1 && chooser_box.FocusedRow() == 0,
+		             "the tall model chooser: End and Home still reach the last and the first model");
+	}
 	PopupSpec question = SummarizeQuestionSpec(config, false);
 	Vector<String> qlines = PopupMessageLines(question, pane);
 	ok &= ConfigExpect(At(question, pane) == RectC(2, 2, 100, 50) && question.focus == 1 && qlines.GetCount() == 2 &&

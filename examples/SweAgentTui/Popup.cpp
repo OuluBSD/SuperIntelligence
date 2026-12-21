@@ -337,13 +337,17 @@ bool PopupBox::Key(dword key, int count)
 		Move(key == K_UP ? -1 : 1);
 		return true;
 	}
+	// Home and End jump to the first and the last row of every list (menus too, SI-TEST C4);
+	// PgUp/PgDn move by pages in a list that scrolls.
+	if(!spec_.input && (key == K_HOME || key == K_END)) {
+		Move(key == K_HOME ? -items_.GetCount() : items_.GetCount(), false);
+		return true;
+	}
 	if(!spec_.input && rows_.GetCount() < spec_.rows.GetCount()) {
 		int page = max(1, rows_.GetCount() - 1);
 		switch(key) {
 		case K_PAGEUP:   Move(-page, false); return true;
 		case K_PAGEDOWN: Move(page, false); return true;
-		case K_HOME:     Move(-items_.GetCount(), false); return true;
-		case K_END:      Move(items_.GetCount(), false); return true;
 		}
 	}
 	if(spec_.search && !spec_.input) {
@@ -366,6 +370,11 @@ bool PopupBox::Key(dword key, int count)
 		return true;
 	}
 	return TopWindow::Key(key, count);
+}
+
+int PopupBox::FocusedRow() const
+{
+	return spec_.input || cursor_ < 0 || cursor_ >= items_.GetCount() ? -1 : items_[cursor_];
 }
 
 PopupResult PopupBox::Run()

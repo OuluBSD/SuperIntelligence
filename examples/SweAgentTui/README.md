@@ -136,7 +136,7 @@ Builds for this task used `umk` directly with BazaarCore's `staged/uppsrc` and `
 
 ## Configuration (Task44)
 
-`c` in the thread list opens noctium's configuration menus (`ConfigMenu.h`, captures 150456 .. 150843), all built from the start-flow `PopupBox`. Each submenu returns to its first row after an action and Back (or ESC) goes up one level, as captured. Every change is saved at once.
+`c` in the thread list opens noctium's configuration menus (`ConfigMenu.h`, captures 150456 .. 150843), all built from the start-flow `PopupBox`. Each submenu returns to its first row after an action and Back (or ESC) goes up one level, as captured. Up/Down move between the rows (wrapping) and Home/End jump to the first and the last row in every menu and list popup (SI-TEST C4; `--test-config` checks it on Preferences). Every change is saved at once.
 
 - **Configuration**: LLM config, Preferences, Security, Back.
 - **LLM config**: `Vendor [openrouter]`, `Model [<id>]`, `API key [set]` (or `[not set]`; the key is never shown), Back.

@@ -34,7 +34,7 @@ struct PopupSpec {
 	String         initial;        // starting text of the input row, selected so typing replaces it
 	int            focus = 0;      // row focused first (noctium focuses the current value of a yes/no question)
 	// A long list scrolls: the box is at most the screen height - 2 (noctium's model chooser).
-	// Up on the first row wraps to the last; PgUp/PgDn/Home/End move by pages.
+	// Up on the first row wraps to the last; PgUp/PgDn move by pages (Home/End: first/last row, in every list).
 	bool           tall = false;
 	// Typing filters the rows (case-insensitive substring); the query is shown in the
 	// blank row below the message, Backspace edits it and ESC clears it before cancelling.
@@ -69,7 +69,8 @@ Vector<String> PopupMessageLines(const PopupSpec& spec, Size screen = Size(0, 0)
 Vector<int> FilterPopupRows(const Vector<String>& rows, const String& query);
 
 // A modal, frameless TopWindow with a bordered box. ESC cancels, Up/Down move
-// between rows, Enter (or Space) picks the focused row or accepts the input.
+// between rows, Home/End jump to the first/last row, Enter (or Space) picks the
+// focused row or accepts the input.
 // Colors come only from the theme's popup and focus roles.
 class PopupBox : public TopWindow {
 	struct Text : Label {
@@ -106,6 +107,7 @@ public:
 	void Paint(Draw& w) override;
 	bool Key(dword key, int count) override;
 	PopupResult Run();
+	int  FocusedRow() const; // spec row of the focused item; -1 when none (an input box, no match)
 };
 
 // A full-screen backdrop for popups shown before the main window exists. In
