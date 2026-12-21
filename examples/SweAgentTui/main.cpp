@@ -756,6 +756,9 @@ public:
 	int ScrollPosition() const { return sb.Get(); }
 	int ScrollMaximum() const { return max(0, sb.GetTotal() - sb.GetPage()); }
 	int ScrollPage() const { return sb.GetPage(); }
+	// Whole cells that fit on one row before DocEdit wraps it (its width less the scroll bar);
+	// no limit (1 << 20) before the first layout.
+	int TextColumns() const { return cx > 0 ? cx / max(1, CellSize().cx) : 1 << 20; }
 	void PageUpView() { sb.PrevPage(); }
 	void EndView() { sb.End(); }
 	void RestoreView(const EditPos& pos) { SetCursor(min<int64>(pos.cursor, GetLength())); sb.Set(pos.sby); }
@@ -2136,17 +2139,23 @@ class SessionWindow : public TopWindow {
 				runtime_->GetInfo(selected_id_, info);
 				bool running = info.status == "running" || info.status == "queued";
 				// The window's columns: the rows end two cells before the right edge, as kilo's,
-				// which leaves the scrollbar its own column.
-				int cols = cell.cx > 0 ? max(10, GetSize().cx / cell.cx) : 80;
-				TranscriptBuilder b = BuildStyledTranscript(snapshot, info, running, override_id, streamed,
-				                                            override_id < 0 ? remainder : String(), cols);
-				if(info.status == "error" && !info.last_error.IsEmpty())
-					b.Error("Error: " + ReadableTurnError(info.last_error));
-				String text = b.Text();
-				if(initial || text != rendered_text_) {
-					transcript_.SetStyledLines(pick(b.lines));
-					transcript_.ReplaceSnapshot(text, initial);
-					rendered_text_ = text;
+				// which leaves the scrollbar its own column. At most two more than fit in the
+				// History pane, so no row wraps where the scroll bar is wider than a cell (GUI);
+				// built again once if the new text shows or hides that scroll bar.
+				auto columns = [&] { return cell.cx > 0 ? max(10, min(GetSize().cx / cell.cx, transcript_.TextColumns() + 2)) : 80; };
+				for(int pass = 0, cols = columns(); pass < 2; pass++) {
+					TranscriptBuilder b = BuildStyledTranscript(snapshot, info, running, override_id, streamed,
+					                                            override_id < 0 ? remainder : String(), cols);
+					if(info.status == "error" && !info.last_error.IsEmpty())
+						b.Error("Error: " + ReadableTurnError(info.last_error));
+					String text = b.Text();
+					if(initial || text != rendered_text_) {
+						transcript_.SetStyledLines(pick(b.lines));
+						transcript_.ReplaceSnapshot(text, initial);
+						rendered_text_ = text;
+					}
+					if(columns() == cols) break;
+					cols = columns();
 				}
 			}
 			else {
