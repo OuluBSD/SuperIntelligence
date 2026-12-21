@@ -947,6 +947,14 @@ enum class SessionKeyAction {
 	FOCUS_COMPOSER,
 };
 
+// A pure modifier key (Shift, Ctrl, Alt down or up, with any modifier flags): the GUI sends them
+// as keys of their own, a terminal does not.
+static bool IsModifierKey(dword key)
+{
+	dword k = key & ~(K_KEYUP | K_SHIFT | K_CTRL | K_ALT);
+	return k == K_SHIFT_KEY || k == K_CTRL_KEY || k == K_ALT_KEY;
+}
+
 static SessionKeyAction ResolveSessionKey(bool details, bool busy, dword key)
 {
 	if(!details) return SessionKeyAction::NONE;
@@ -1005,6 +1013,9 @@ static bool RunComposerWorkflowTests()
 	            ResolveSessionKey(true, false, K_SHIFT_TAB) == SessionKeyAction::FOCUS_COMPOSER &&
 	            ResolveSessionKey(false, false, K_F5) == SessionKeyAction::NONE,
 	            "session key sequence maps send, stop, focus and explicit busy-input rejection");
+	ok &= Check(IsModifierKey(K_CTRL_KEY | K_CTRL) && IsModifierKey(K_SHIFT_KEY | K_SHIFT) && IsModifierKey(K_ALT_KEY) &&
+	            IsModifierKey(K_CTRL_KEY | K_KEYUP) && !IsModifierKey(K_CTRL_D) && !IsModifierKey('!') && !IsModifierKey(K_F6),
+	            "the fake clock skips pure modifier keys (Task78)");
 	return ok;
 }
 
@@ -2859,7 +2870,7 @@ public:
 	}
 	bool HandleKey(dword key) {
 		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
-		if(fake_) s_fake_now += 60;
+		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode,
 		// "/name args" on Enter, Tab through the agent modes.
