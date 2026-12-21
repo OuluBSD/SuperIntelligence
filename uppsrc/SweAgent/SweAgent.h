@@ -30,6 +30,7 @@ NAMESPACE_UPP
 #include "Provider.h"
 #include "AuthStore.h"
 #include "Agent.h"
+#include "ApprovalPolicy.h"
 #include "AgentSessionRuntime.h"
 #include "TeamRunner.h"
 #include "AgentCli.h"

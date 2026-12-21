@@ -33,7 +33,7 @@ struct AgentSessionRuntime::RuntimeSession {
 	bool approval_waiting = false;
 	int approval_decision = -1; // AgentToolDecision, -1 = none yet
 	AgentToolApproval approval;
-	Index<String> approved_tools; // APPROVE_FOR_SESSION, by tool name
+	ToolApprovalPolicy approval_policy; // APPROVE_FOR_SESSION, by tool name
 	// A compaction or a user's shell command waiting for the worker; guarded by the runtime's mutex_.
 	std::atomic<int> job{0};      // JOB_NONE, JOB_COMPACT, JOB_SHELL
 	String job_text;              // the shell command, or the compaction instructions
@@ -1018,17 +1018,13 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
 			return false;
-		if(!Agent::ApprovalRequired(raw->info.approval_mode) || raw->approved_tools.Find(call.name) >= 0)
+		if(raw->approval_policy.IsPreApproved(raw->info.approval_mode, call.name))
 			return true;
 		request.session_id = raw->info.id;
 		request.request_id = call.id;
 		request.tool = call.name;
 		request.arguments = call.arguments;
-		for(const char *key : { "command", "cmd", "path", "file" })
-			if(IsString(args[key]) && !IsNull(args[key])) {
-				request.summary = args[key];
-				break;
-			}
+		request.summary = ToolApprovalPolicy::Summary(args);
 		request.directory = Nvl(raw->info.linked_workspace, raw->info.workspace_dir);
 		request.created = Now();
 		raw->approval = request;
@@ -1038,24 +1034,24 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 	Notify(request.session_id);
 	if(WhenToolApproval)
 		WhenToolApproval(request);
-	int decision;
+	bool run;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
 		raw->approval_wake.wait(lock, [&] {
 			return raw->approval_decision >= 0 || shutting_down_ || raw->shutdown.load() ||
 			       raw->agent.cancel_requested.load();
 		});
-		decision = raw->approval_decision;
+		int decision = raw->approval_decision;
 		if(raw->agent.cancel_requested.load() || shutting_down_ || raw->shutdown.load())
 			decision = (int)AgentToolDecision::DENY;
 		raw->approval_waiting = false;
 		raw->approval_decision = -1;
 		raw->approval = AgentToolApproval();
-		if(decision == (int)AgentToolDecision::APPROVE_FOR_SESSION)
-			raw->approved_tools.FindAdd(call.name);
+		run = raw->approval_policy.Decide(call.name, decision < 0 ? AgentToolDecision::DENY
+		                                                          : (AgentToolDecision)decision);
 	}
 	Notify(request.session_id);
-	return decision == (int)AgentToolDecision::APPROVE_ONCE || decision == (int)AgentToolDecision::APPROVE_FOR_SESSION;
+	return run;
 }
 
 void AgentSessionRuntime::RunSession(RuntimeSession* session)

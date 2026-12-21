@@ -42,6 +42,8 @@ file
 	Provider.cpp,
 	Agent.h,
 	Agent.cpp,
+	ApprovalPolicy.h,
+	ApprovalPolicy.cpp,
 	AgentSessionRuntime.h,
 	AgentSessionRuntime.cpp,
 	TeamRunner.h,

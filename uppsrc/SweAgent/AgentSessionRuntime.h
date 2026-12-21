@@ -230,8 +230,6 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 	int64 created = 0;
 };
 
-enum class AgentToolDecision { DENY, APPROVE_ONCE, APPROVE_FOR_SESSION };
-
 // TEXT_AND_REASONING_DELTAS also streams the visible reasoning (REASONING_DELTA events, in the same
 // per-turn sequence as the text deltas).
 enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS, TEXT_AND_REASONING_DELTAS };
