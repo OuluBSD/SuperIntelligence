@@ -130,6 +130,7 @@ const ThemeRole& PickerThemeRole(int role)
 	case PK_SELECTED_PLAIN: return t.picker_selected_text;
 	case PK_OK:             return t.picker_ok;
 	case PK_BORDER:         return t.picker_border;
+	case PK_DANGER:         return t.picker_danger;
 	default:                return t.picker_text;
 	}
 }
@@ -193,13 +194,14 @@ Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state,
 		}
 		const PickerItem& it = spec.items[r.item];
 		bool sel = r.item == state.cursor;
+		bool confirm = r.item == state.confirm;
 		PickerLine bar;
 		PickerLine& l = sel ? lines.Add(bar) : row(y);
 		if(sel) {
 			l.y = y;
 			l.fill_x = b.left + 1;
 			l.fill_cx = b.Width() - 2;
-			l.fill_role = PK_SELECTED_BG;
+			l.fill_role = confirm ? PK_DANGER : PK_SELECTED_BG;
 		}
 		int text = sel ? PK_SELECTED_TEXT : PK_TEXT, muted = sel ? PK_SELECTED_TEXT : PK_MUTED;
 		// The left gutter: "●" on the current item, else "✓" on a ready one (151642.004).
@@ -210,10 +212,10 @@ Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state,
 		int x = left;
 		WString shortcut = W(it.shortcut);
 		int end = right - (shortcut.GetCount() ? CellsOf(shortcut) + 2 : 0);
-		WString label = Clip(W(it.label), max(0, end - x));
+		WString label = Clip(W(confirm ? state.confirm_text : it.label), max(0, end - x));
 		l.runs.Add(Run(x, label, text));
 		x += CellsOf(label);
-		if(it.detail.GetCount() && x + 1 < end) {
+		if(it.detail.GetCount() && x + 1 < end && !confirm) {
 			WString detail = Clip(W(it.detail), end - x - 1);
 			l.runs.Add(Run(x + 1, detail, muted));
 		}
@@ -302,8 +304,18 @@ void PickerPanel::Set(const PickerSpec& spec)
 	Refresh();
 }
 
+void PickerPanel::ClearConfirm()
+{
+	if(state_.confirm < 0) return;
+	state_.confirm = -1;
+	state_.confirm_text.Clear();
+	confirm_key_ = 0;
+	Refresh();
+}
+
 void PickerPanel::Rebuild(bool keep_cursor)
 {
+	ClearConfirm();
 	rows_ = PickerRows(spec_, state_.query);
 	bool found = false;
 	for(const PickerRow& r : rows_) found |= r.IsItem() && r.item == state_.cursor;
@@ -344,6 +356,7 @@ void PickerPanel::Move(int delta, bool wrap)
 	for(const PickerRow& r : rows_)
 		if(r.IsItem()) items.Add(r.item);
 	if(items.IsEmpty()) return;
+	ClearConfirm();
 	int pos = max(0, FindIndex(items, state_.cursor));
 	int n = items.GetCount();
 	pos = wrap ? ((pos + delta) % n + n) % n : minmax(pos + delta, 0, n - 1);
@@ -373,6 +386,26 @@ void PickerPanel::CaptureBackdrop()
 bool PickerPanel::Key(dword key, int count)
 {
 	int page = max(1, PickerLayout(spec_, rows_.GetCount(), screen_, anchor_).list_rows - 1);
+	// Key releases and pure modifier keys (the GUI sends both) neither act nor drop a mark.
+	dword bare = key & ~(K_KEYUP | K_SHIFT | K_CTRL | K_ALT);
+	if((key & K_KEYUP) || bare == K_SHIFT_KEY || bare == K_CTRL_KEY || bare == K_ALT_KEY)
+		return !spec_.dropdown;
+	for(const PickerAction& a : spec_.actions)
+		if(a.key && a.key == key) {
+			if(state_.cursor < 0) return true;
+			if(a.confirm.GetCount() && !(state_.confirm == state_.cursor && confirm_key_ == key)) {
+				state_.confirm = state_.cursor;
+				state_.confirm_text = a.confirm;
+				confirm_key_ = key;
+				Refresh();
+				return true;
+			}
+			int item = state_.cursor;
+			ClearConfirm();
+			WhenAction(a.code, item);
+			return true;
+		}
+	ClearConfirm();
 	switch(key) {
 	case K_UP:       Move(-1); return true;
 	case K_DOWN:     Move(1); return true;
@@ -496,8 +529,9 @@ PickerResult RunPicker(const PickerSpec& spec)
 #endif
 	win.panel.CaptureBackdrop();
 	win.SetRect(0, 0, screen.cx * cs.cx, screen.cy * cs.cy);
-	int picked = -1;
+	int picked = -1, action = 0;
 	win.panel.WhenPick = [&](int item) { picked = item; win.Break(IDOK); };
+	win.panel.WhenAction = [&](int code, int item) { picked = item; action = code; win.Break(IDOK); };
 	win.panel.WhenCancel = [&] { win.Break(IDCANCEL); };
 	win.ActiveFocus(win.panel);
 	win.Execute();
@@ -505,16 +539,34 @@ PickerResult RunPicker(const PickerSpec& spec)
 	if(picked >= 0 && picked < spec.items.GetCount()) {
 		result.item = picked;
 		result.value = spec.items[picked].value;
+		result.action = action;
 	}
 	return result;
 }
 
 bool PopupAsPicker(const PopupSpec& popup, PickerSpec& picker, const Vector<bool>& ready)
 {
-	if(!ActiveTheme().picker_panels || (popup.id != "vendor" && popup.id != "model"))
+	if(!ActiveTheme().picker_panels || (popup.id != "vendor" && popup.id != "model" && popup.id != "move"))
 		return false;
 	picker = PickerSpec();
 	picker.id = popup.id;
+	if(popup.id == "move") {
+		// Task50, kilo's "Move session" (dialog-move-session): the folders under "Current" and
+		// "Other", the current one marked; rows that are no folder ("Another folder...") last.
+		picker.title = "Move thread";
+		picker.large = true;
+		for(int i = 0; i < popup.rows.GetCount(); i++) {
+			String label = popup.rows[i];
+			bool current = label.EndsWith("*");
+			if(current) label.Trim(label.GetCount() - 1);
+			bool folder = label.StartsWith("/") || label.StartsWith("~");
+			PickerItem& it = picker.items.Add(PickerItem(label, String(), current ? "Current" : folder ? "Other" : ""));
+			it.current = current;
+			it.value = i;
+		}
+		picker.hints << "Move" << "enter" << "Cancel" << "esc";
+		return true;
+	}
 	bool model = popup.id == "model";
 	// "Choose a OpenRouter model:" names the vendor of the models.
 	String vendor;
@@ -709,6 +761,40 @@ bool RunPickerTests()
 	p.WhenPick = [&](int i) { picked = i; };
 	p.Key(K_ENTER, 1);
 	ok &= PickerExpect(picked == p.GetCursorItem() && picked >= 0, "Enter picks the selected item");
+	// Actions (Task50): the first ctrl+d marks the item (its confirm text on the danger bar), the
+	// second acts; a move or another key drops the mark; key releases and modifiers do not.
+	PickerSpec acts = sessions;
+	acts.items.Add(PickerItem("Other thread", String(), "Today"));
+	acts.actions.Add(PickerAction(K_CTRL_D, 1, "Press ctrl+d again to confirm"));
+	acts.actions.Add(PickerAction(K_CTRL_R, 2));
+	PickerPanel ap;
+	ap.SetScreen(screen);
+	ap.Set(acts);
+	int code = -1, item = -1;
+	ap.WhenAction = [&](int c, int i) { code = c; item = i; };
+	ap.Key(K_CTRL_D, 1);
+	ap.Key(K_CTRL_D | K_KEYUP, 1);
+	ap.Key(K_CTRL_KEY | K_KEYUP, 1);
+	text = PickerText(acts, ap.GetState(), screen);
+	bool danger = false;
+	for(const PickerLine& l : PickerLines(acts, ap.GetState(), screen))
+		danger |= l.fill_role == PK_DANGER && l.y == 28 && l.fill_x == 9 && l.fill_cx == 86;
+	ok &= PickerExpect(code < 0 && ap.GetState().confirm == 0 && text.GetCount() == 11 &&
+	                   text[6] == "  \xe2\x97\x8f Press ctrl+d again to confirm" && danger,
+	                   "the first ctrl+d marks the item: its confirm text on the picker_danger bar");
+	ap.Key(K_CTRL_D, 1);
+	ok &= PickerExpect(code == 1 && item == 0 && ap.GetState().confirm < 0, "the second ctrl+d acts on it");
+	code = -1;
+	ap.Key(K_CTRL_D, 1);
+	ap.Key(K_DOWN, 1);
+	ap.Key(K_CTRL_D, 1);
+	ok &= PickerExpect(code < 0 && ap.GetState().confirm == 1 && ap.GetCursorItem() == 1,
+	                   "a cursor move drops the mark; ctrl+d marks the next item");
+	ap.Key('q', 1);
+	ap.Key(K_BACKSPACE, 1);
+	ok &= PickerExpect(code < 0 && ap.GetState().confirm < 0, "another key drops the mark");
+	ap.Key(K_CTRL_R, 1);
+	ok &= PickerExpect(code == 2 && item == ap.GetCursorItem(), "an action without a confirm text acts at once");
 	// The provider and model choosers become pickers only where the role table says so.
 	String theme = ActiveThemeName();
 	PopupSpec vendor;

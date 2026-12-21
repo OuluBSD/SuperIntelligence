@@ -110,6 +110,8 @@ struct Theme {
 	ThemeRole picker_selected_text; // the selection bar, text (and the current-item dot on it)
 	ThemeRole picker_ok;            // "✓" before a ready item (a provider with a key)
 	ThemeRole picker_border;        // the side bars of the slash popup
+	ThemeRole picker_danger;        // the selection bar of an item waiting for a confirming key
+	                                // ("Press ctrl+d again to confirm"), paper
 
 	// Composer panel (themes with composer_panel): the bar and the mode word share the mode's role.
 	ThemeRole composer_bg;       // panel paper (and the ink of its bottom edge)

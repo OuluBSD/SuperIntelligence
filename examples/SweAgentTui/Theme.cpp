@@ -170,6 +170,7 @@ static const Array<NamedTheme>& Themes()
 			m.picker_selected_text = R(screen, true);
 			m.picker_ok            = R(green);
 			m.picker_border        = R(Color(68, 64, 59));
+			m.picker_danger        = R(Color(255, 100, 103)); // kilo's error color (diff_del_text)
 			m.composer_bg          = R(raised);
 			m.composer_screen      = R(screen);
 			m.composer_variant     = R(dark_yellow, true);
@@ -241,7 +242,7 @@ void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole
 	ROLE(scanner_head); ROLE(scanner_tail1); ROLE(scanner_tail2); ROLE(scanner_tail3); ROLE(scanner_tail4);
 	ROLE(scanner_idle); ROLE(exit_logo); ROLE(exit_text); ROLE(exit_muted);
 	ROLE(picker_bg); ROLE(picker_title); ROLE(picker_text); ROLE(picker_muted); ROLE(picker_section);
-	ROLE(picker_selected_bg); ROLE(picker_selected_text); ROLE(picker_ok); ROLE(picker_border);
+	ROLE(picker_selected_bg); ROLE(picker_selected_text); ROLE(picker_ok); ROLE(picker_border); ROLE(picker_danger);
 	ROLE(composer_bg); ROLE(composer_screen); ROLE(composer_variant); ROLE(mode_code); ROLE(mode_ask); ROLE(mode_debug);
 	ROLE(mode_orchestrator); ROLE(mode_plan); ROLE(mode_shell); ROLE(divider);
 	ROLE(toast_bg); ROLE(toast_bar); ROLE(toast_text); ROLE(selection_bg); ROLE(selection_text);

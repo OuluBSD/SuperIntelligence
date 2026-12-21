@@ -29,6 +29,18 @@ struct PickerItem : Moveable<PickerItem> {
 		: label(label), detail(detail), section(section) {}
 };
 
+// A key that acts on the selected item and closes the picker with `code` (PickerResult::action),
+// as kilo's session list (ctrl+d delete, ctrl+r rename; 154008.419). With a `confirm` text the
+// first press only marks the item: its row shows the text on the picker_danger bar; a second
+// press of the same key on it acts. Any other key or a cursor move drops the mark.
+struct PickerAction : Moveable<PickerAction> {
+	dword  key = 0;
+	int    code = 0;
+	String confirm; // "Press ctrl+d again to confirm"; empty = act at once
+	PickerAction() {}
+	PickerAction(dword key, int code, const String& confirm = String()) : key(key), code(code), confirm(confirm) {}
+};
+
 struct PickerSpec {
 	String             id;                      // stable name for tests and traces
 	String             title;                   // "Select model"
@@ -41,11 +53,12 @@ struct PickerSpec {
 	bool               dropdown = false; // the slash popup form
 	int                name_cells = 31;  // dropdown: width of the name column
 	int                focus = -1;     // item selected first; -1 = the current item, else the first match
+	Vector<PickerAction> actions;      // keys acting on the selected item (the hint row names them)
 
 	PickerSpec() {}
 	PickerSpec(const PickerSpec& o) : id(o.id), title(o.title), placeholder(o.placeholder), items(clone(o.items)),
 	    hints(clone(o.hints)), large(o.large), search(o.search), max_rows(o.max_rows), dropdown(o.dropdown),
-	    name_cells(o.name_cells), focus(o.focus) {}
+	    name_cells(o.name_cells), focus(o.focus), actions(clone(o.actions)) {}
 	PickerSpec& operator=(const PickerSpec& o) { if(this != &o) { this->~PickerSpec(); new(this) PickerSpec(o); } return *this; }
 };
 
@@ -81,6 +94,7 @@ enum PickerRole {
 	PK_BG, PK_TITLE, PK_TEXT, PK_MUTED, PK_SECTION, PK_SELECTED_BG, PK_SELECTED_TEXT,
 	PK_SELECTED_PLAIN, // selection text without bold (the dropdown)
 	PK_OK, PK_BORDER,
+	PK_DANGER, // the selection bar of an item waiting for its confirming key
 };
 const ThemeRole& PickerThemeRole(int role); // PK_SELECTED_PLAIN gives the role; the painter drops bold
 
@@ -101,6 +115,8 @@ struct PickerState {
 	String query;
 	int    cursor = -1; // item index
 	int    top = 0;     // first list row shown
+	int    confirm = -1; // item marked by an action with a confirm text (PickerAction)
+	String confirm_text;
 };
 Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state, Size screen,
                                const Rect& anchor = Rect(0, 0, 0, 0));
@@ -120,13 +136,16 @@ class PickerPanel : public Ctrl {
 	Point             origin_ = Point(0, 0);  // the cell of that area at this ctrl's top-left
 	Array<VTCell>     backdrop_;              // TUI: the screen behind a modal panel, dimmed once
 	Size              backdrop_size_ = Size(0, 0);
+	dword             confirm_key_ = 0;
 
 	void  Rebuild(bool keep_cursor);
+	void  ClearConfirm();
 	void  Reveal();
 
 public:
 	Event<int> WhenPick;   // the picked item index
 	Event<>    WhenCancel; // ESC, or a click outside the panel
+	Event<int, int> WhenAction; // a PickerAction: its code, the item index
 
 	PickerPanel();
 	void   Set(const PickerSpec& spec);
@@ -153,6 +172,7 @@ public:
 struct PickerResult {
 	int    item = -1;  // -1 = cancelled
 	int    value = 0;  // the item's value
+	int    action = 0; // the PickerAction code that closed it; 0 = picked (Enter, click)
 	String query;
 };
 // Shows the panel as a modal full-screen window until an item is picked (Enter, click) or ESC.
