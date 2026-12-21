@@ -857,7 +857,7 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 		for(int k = 0; k < count; k++) xs.Add(xs.Top() + fmt.width[first + k]);
 		const ThemeRole& base = TranscriptRole(line.style);
 		if(count > 0) {
-			w.DrawText(1, y, ~fmt.text + first, base.Apply(font), base.Ink(SColorText()), count, fmt.width + first);
+			DrawCellText(w, 1, y, ~fmt.text + first, count, base.Apply(font), base.Ink(SColorText()), fmt.width + first, Point(0, y - 1));
 			ApplyRoleInk(w, Rect(0, y - 1, xs.Top(), y - 1 + h), base);
 		}
 		for(const StyledSpan& s : line.spans) {
@@ -869,7 +869,8 @@ void TuiDocEdit::PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int 
 				if(!IsNull(paper.color)) w.DrawRect(xa - 1, y - 1, xb - xa, h, paper.Ink(Null));
 			}
 			const ThemeRole& role = TranscriptRole(s.style);
-			w.DrawText(xa, y, ~fmt.text + a, role.Apply(font), role.Ink(base.Ink(SColorText())), b - a, fmt.width + a);
+			DrawCellText(w, xa, y, ~fmt.text + a, b - a, role.Apply(font), role.Ink(base.Ink(SColorText())), fmt.width + a,
+			             Point(xa - 1, y - 1));
 			ApplyRoleInk(w, Rect(xa - 1, y - 1, xb - 1, y - 1 + h), role);
 		}
 		if(selected) {
@@ -921,7 +922,7 @@ public:
 			cell.chr = chr;
 			TheTuiScreen().Fill(RectC(xcell, ycell, 1, 1), cell);
 #else
-			w.DrawText(0, y * cs.cy, WString(chr, 1), Monospace(), t.text.Ink(SColorText()));
+			DrawCellText(w, 0, y * cs.cy, WString(chr, 1), Monospace(), t.text.Ink(SColorText()));
 #endif
 		}
 	}
@@ -1512,7 +1513,7 @@ public:
 			w.Clipoff(cell);
 			Margin(w, cell.GetSize());
 			w.End();
-			w.DrawText(2 * cs.cx, y * cs.cy, WString(0x2503, 1), f, bar.Ink(SColorText()));
+			DrawCellText(w, 2 * cs.cx, y * cs.cy, WString(0x2503, 1), f, bar.Ink(SColorText()));
 			if(text) {
 				w.DrawRect(3 * cs.cx, y * cs.cy, 2 * cs.cx, cs.cy, paper);
 				w.DrawRect((cols - 3) * cs.cx, y * cs.cy, cs.cx, cs.cy, paper);
@@ -1540,8 +1541,8 @@ public:
 		w.Clipoff(er);
 		Margin(w, er.GetSize());
 		w.End();
-		w.DrawText(2 * cs.cx, edge, WString(0x2579, 1), f, bar.Ink(SColorText()));
-		w.DrawText(3 * cs.cx, edge, WString(0x2580, cols - 5), f, t.composer_bg.Ink(SColorFace()));
+		DrawCellText(w, 2 * cs.cx, edge, WString(0x2579, 1), f, bar.Ink(SColorText()));
+		DrawCellText(w, 3 * cs.cx, edge, WString(0x2580, cols - 5), f, t.composer_bg.Ink(SColorFace()));
 	}
 };
 
@@ -1558,8 +1559,8 @@ public:
 		Font f = Monospace();
 		w.DrawRect(sz, t.toast_bg.Ink(SColorFace()));
 		for(int y = 0; y < rows; y++) {
-			w.DrawText(0, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
-			w.DrawText((cols - 1) * cs.cx, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
+			DrawCellText(w, 0, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
+			DrawCellText(w, (cols - 1) * cs.cx, y * cs.cy, WString(0x2503, 1), f, t.toast_bar.Ink(SColorText()));
 		}
 		w.DrawText(3 * cs.cx, cs.cy, ToUnicode(text, CHARSET_UTF8), t.toast_text.Apply(f), t.toast_text.Ink(SColorText()));
 	}

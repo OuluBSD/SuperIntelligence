@@ -72,6 +72,49 @@ void ApplyRoleInk(Draw& w, const Rect& r, const ThemeRole& role)
 #endif
 }
 
+#ifndef PLATFORM_TUI
+// The part of cell `r` that a bar or block glyph covers in a terminal; empty for other characters.
+static Rect BlockGlyphRect(wchar c, const Rect& r)
+{
+	int half = r.Height() / 2, bar = max(2, r.Width() / 4), left = r.left + (r.Width() - bar) / 2;
+	switch(c) {
+	case 0x2503: return Rect(left, r.top, left + bar, r.bottom);            // ┃
+	case 0x2579: return Rect(left, r.top, left + bar, r.top + half);        // ╹
+	case 0x2580: return Rect(r.left, r.top, r.right, r.top + half);         // ▀
+	case 0x2584: return Rect(r.left, r.top + half, r.right, r.bottom);      // ▄
+	case 0x2588: return r;                                                  // █
+	}
+	return Rect(0, 0, 0, 0);
+}
+#endif
+
+void DrawCellText(Draw& w, int x, int y, const wchar *text, int n, Font font, Color ink, const int *dx, Point cell)
+{
+#ifndef PLATFORM_TUI
+	Size cs = CellSize();
+	if(IsNull(cell)) cell = Point(x, y);
+	Buffer<wchar> rest(max(n, 1));
+	bool blocks = false;
+	for(int i = 0, cx = cell.x; i < n; i++) {
+		int advance = dx ? dx[i] : cs.cx;
+		Rect r = BlockGlyphRect(text[i], RectC(cx, cell.y, advance, cs.cy));
+		rest[i] = r.IsEmpty() ? text[i] : ' ';
+		if(!r.IsEmpty()) { w.DrawRect(r, ink); blocks = true; }
+		cx += advance;
+	}
+	if(blocks) {
+		w.DrawText(x, y, ~rest, font, ink, n, dx);
+		return;
+	}
+#endif
+	w.DrawText(x, y, text, font, ink, n, dx);
+}
+
+void DrawCellText(Draw& w, int x, int y, const WString& text, Font font, Color ink)
+{
+	DrawCellText(w, x, y, ~text, text.GetCount(), font, ink);
+}
+
 static int Cells(const String& utf8)
 {
 	return ToUnicode(utf8, CHARSET_UTF8).GetCount();

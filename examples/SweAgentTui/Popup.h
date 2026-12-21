@@ -21,6 +21,14 @@ void PaintRoleBackground(Draw& w, Size sz, const ThemeRole& role);
 void ApplyRoleInk(Draw& w, Size sz, const ThemeRole& role);
 void ApplyRoleInk(Draw& w, const Rect& r, const ThemeRole& role);
 
+// Text on the cell grid. In GUI builds the bar and block glyphs (┃ ╹ ▀ ▄ █) are filled
+// rectangles of their cells, so they join across cells and rows as in a terminal; TUI builds
+// draw them as characters. `cell` is the top-left of the first character's cell (Null: x, y),
+// `dx` the advances (nullptr: CellSize().cx).
+void DrawCellText(Draw& w, int x, int y, const wchar *text, int n, Font font, Color ink,
+                  const int *dx = nullptr, Point cell = Null);
+void DrawCellText(Draw& w, int x, int y, const WString& text, Font font, Color ink);
+
 // What one popup shows: message lines, then either a list of rows (a blank
 // line separates them from the message) or one input row.
 struct PopupSpec {
