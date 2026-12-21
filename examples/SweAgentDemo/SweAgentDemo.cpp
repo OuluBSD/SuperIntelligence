@@ -1668,12 +1668,20 @@ static bool RunTest41()
 		if(id == "planner" && last >= 0 && c.Get(last).role == "user")
 			Sleep(1050);
 	};
+	// A workspace of its own, as the runs above: `ws` is deleted after the first run, and the
+	// runner does not start without its workspace.
+	String deadline_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_deadline_test");
+	DeleteFolderDeep(deadline_ws);
+	RealizeDirectory(deadline_ws);
 	AgentTeamConfig deadline_config = config;
+	deadline_config.workspace_dir = deadline_ws;
 	deadline_config.max_run_seconds = 1;
 	std::atomic<bool> never_cancel(false);
 	AgentTeamResult timed_out = deadline_runner.Run(deadline_config, [&] { return never_cancel.load(); });
+	DeleteFolderDeep(deadline_ws);
 	if(timed_out.success || timed_out.status != "Deadline exceeded" || deadline_provider.calls_made != 1) {
-		Cerr() << "FAILED: Agent team did not enforce its global deadline\n";
+		Cerr() << "FAILED: Agent team did not enforce its global deadline (" << timed_out.status << ", "
+		       << deadline_provider.calls_made << " provider calls)\n";
 		return false;
 	}
 	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool timeout and cancellation)\n";
@@ -2827,6 +2835,22 @@ static bool RunTest33()
 	return true;
 }
 
+// Test 35: curl runs in the background while the test serves its request; the marker file
+// <out>.done appears when curl has written <out>.
+static void StartCurl(const String& out, const String& args)
+{
+	FileDelete(out);
+	FileDelete(out + ".done");
+	system(~("(curl -s -o '" + out + "' " + args + "; touch '" + out + ".done') >/dev/null 2>&1 &"));
+}
+
+static String CurlResult(const String& out)
+{
+	for(int i = 0; i < 200 && !FileExists(out + ".done"); i++)
+		Sleep(50);
+	return LoadFile(out);
+}
+
 static bool RunTest35()
 {
 	Cout() << "========================================================\n";
@@ -2851,65 +2875,58 @@ static bool RunTest35()
 		return false;
 	}
 
-	String page_path = "/tmp/kilo/sweagent_web_page.html";
-	system(~("rm -f " + page_path));
-	system(~("curl -s -o " + page_path + " http://127.0.0.1:8935/ &"));
+	// The curl outputs go to the test workspace (under the temp path), not a fixed /tmp folder.
+	String page_path = AppendFileName(ws, "web_page.html");
+	StartCurl(page_path, "http://127.0.0.1:8935/");
 	bool handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: GET / was never handled\n";
 		return false;
 	}
-	String page = LoadFile(page_path);
+	String page = CurlResult(page_path);
 	if(page.Find("<html") < 0 || page.Find("SweAgent Web UI") < 0) {
 		Cerr() << "FAILED: chat page mismatch\n";
 		return false;
 	}
 
-	String out_path = "/tmp/kilo/sweagent_web_task.json";
-	system(~("rm -f " + out_path));
-	system(~("curl -s -o " + out_path + " -X POST -H 'Content-Type: application/json' -d '{\"task\":\"hello web\"}' http://127.0.0.1:8935/api/task &"));
+	String out_path = AppendFileName(ws, "web_task.json");
+	StartCurl(out_path, "-X POST -H 'Content-Type: application/json' -d '{\"task\":\"hello web\"}' http://127.0.0.1:8935/api/task");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: POST /api/task was never handled\n";
 		return false;
 	}
-	String out = LoadFile(out_path);
+	String out = CurlResult(out_path);
 	if(out.Find("\"output\"") < 0 || out.Find("Web task done.") < 0) {
 		Cerr() << "FAILED: task response mismatch: " << out << "\n";
 		return false;
 	}
 
-	String sess_path = "/tmp/kilo/sweagent_web_sessions.json";
-	system(~("rm -f " + sess_path));
-	system(~("curl -s -o " + sess_path + " http://127.0.0.1:8935/api/sessions &"));
+	String sess_path = AppendFileName(ws, "web_sessions.json");
+	StartCurl(sess_path, "http://127.0.0.1:8935/api/sessions");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: GET /api/sessions was never handled\n";
 		return false;
 	}
-	String sess = LoadFile(sess_path);
+	String sess = CurlResult(sess_path);
 	if(sess.Find("\"sessions\"") < 0 || sess.Find("cli") >= 0) {
 		Cerr() << "FAILED: sessions response mismatch: " << sess << "\n";
 		return false;
 	}
 
-	String nf_path = "/tmp/kilo/sweagent_web_404.json";
-	system(~("rm -f " + nf_path));
-	system(~("curl -s -o " + nf_path + " http://127.0.0.1:8935/api/nope &"));
+	String nf_path = AppendFileName(ws, "web_404.json");
+	StartCurl(nf_path, "http://127.0.0.1:8935/api/nope");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
-	if(!handled || LoadFile(nf_path).Find("unknown endpoint") < 0) {
+	if(!handled || CurlResult(nf_path).Find("unknown endpoint") < 0) {
 		Cerr() << "FAILED: 404 endpoint mismatch\n";
 		return false;
 	}
@@ -3139,24 +3156,50 @@ static bool RunTest37()
 		"        self.wfile.write(body)\n"
 		"    def log_message(self, *a):\n"
 		"        pass\n"
-		"HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n");
-	String kill_cmd = "pkill -f sweagent_completions_server.py";
-	system(~kill_cmd);
-	if(system(~("python3 '" + script_path + "' 8939 >/dev/null 2>&1 &")) != 0) {
+		"server = HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+		"open(sys.argv[2], 'w').write('ready')\n"
+		"server.serve_forever()\n");
+	system("pkill -f sweagent_completions_server.py"); // a server left by an older build
+	String pid_path = script_path + ".pid";
+	String ready_path = script_path + ".ready"; // written once the server listens
+	FileDelete(pid_path);
+	FileDelete(ready_path);
+	// The fake server is stopped on every return from this test, also when a check fails.
+	struct ServerGuard {
+		String pid_path, ready_path, script_path;
+		~ServerGuard() {
+			int pid = atoi(TrimBoth(LoadFile(pid_path)));
+			if(pid > 0)
+				system(~Format("kill %d 2>/dev/null", pid));
+			FileDelete(pid_path);
+			FileDelete(ready_path);
+			FileDelete(script_path);
+		}
+	} server_guard{pid_path, ready_path, script_path};
+	if(system(~("python3 '" + script_path + "' 8939 '" + ready_path + "' >/dev/null 2>&1 & echo $! > '" + pid_path + "'")) != 0) {
 		Cerr() << "FAILED: mock completions server launch failed\n";
 		return false;
 	}
-	Sleep(800);
+	for(int i = 0; i < 200 && !FileExists(ready_path); i++)
+		Sleep(50);
+	if(!FileExists(ready_path)) {
+		Cerr() << "FAILED: mock completions server did not listen on port 8939\n";
+		return false;
+	}
 
 	Agent agent(10);
 	agent.config.workspace_dir = ws;
 	agent.config.provider_endpoint = "http://127.0.0.1:8939/chat/completions";
 	agent.config.api_key = "test-key";
+	// A model of its own: without one the fallback provider takes ~/openrouter-models.txt,
+	// which a fake HOME does not have ("no model").
+	agent.config.model_name = "mock/fallback-model";
 	agent.config.session_id = "fallback-test";
 	agent.config.price_input_per_million = 2.0;
 	agent.config.price_output_per_million = 4.0;
 
 	String err1;
+	agent.WhenError = [&](const String& e) { err1 = e; };
 	if(!agent.ExecuteTask("task one")) {
 		Cerr() << "FAILED: first fallback task failed: " << err1 << "\n";
 		return false;
@@ -3217,8 +3260,6 @@ static bool RunTest37()
 		}
 	}
 
-	system(~kill_cmd);
-	FileDelete(script_path);
 	DeleteFolderDeep(ws);
 	Cout() << "Task 37 PASSED (Verified fallback provider survives across tasks)\n";
 	return true;
