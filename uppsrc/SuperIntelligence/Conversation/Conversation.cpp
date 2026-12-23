@@ -8,6 +8,7 @@ Conversation& Conversation::operator=(const Conversation& c)
 	system = c.system; model_sees = c.model_sees; parent = c.parent; timer = c.timer; next_id = c.next_id;
 	allow_related = c.allow_related;
 	selected_root = c.selected_root;
+	context_start = c.context_start;
 	messages.Clear();
 	for(const ConversationMessage& m : c.messages)
 		messages.Add().CopyFrom(m);
@@ -24,6 +25,7 @@ void ConversationMessage::CopyFrom(const ConversationMessage& m)
 	tool_calls = clone(m.tool_calls);
 	tool_call_id = m.tool_call_id;
 	usage = m.usage;
+	local = m.local;
 }
 
 void ConversationMessage::SetResult(const ChatResult& r)
@@ -218,10 +220,13 @@ Vector<ChatMessage> Conversation::BuildPrompt(int upto) const
 	if(TrimBoth(system).GetCount())
 		v.Add(ChatMessage("system", system));
 	bool visual = model_sees == "visual";
-	for(int id : GetPath()) {
+	Vector<int> path = GetPath();
+	int from = context_start >= 0 ? max(0, FindIndex(path, context_start)) : 0;
+	for(int i = from; i < path.GetCount(); i++) {
+		int id = path[i];
 		const ConversationMessage& m = Get(id);
 		String text = visual ? ShownText(id) : m.content;
-		if(!(m.role == "assistant" && m.error.GetCount() && text.IsEmpty() && m.tool_calls.IsEmpty())) {
+		if(!m.local && !(m.role == "assistant" && m.error.GetCount() && text.IsEmpty() && m.tool_calls.IsEmpty())) {
 			ChatMessage& c = v.Add(ChatMessage(m.role, text));
 			c.reasoning = m.reasoning;
 			c.tool_calls = clone(m.tool_calls);
@@ -256,7 +261,8 @@ void Conversation::Jsonize(JsonIO& jio)
 {
 	jio("title", title)("created", created)("updated", updated)("provider", provider)("model", model)
 	   ("system", system)("model_sees", model_sees)("parent", parent)("timer", timer)("next_id", next_id)
-	   ("selected_root", selected_root)("allow_related", allow_related)("messages", messages);
+	   ("selected_root", selected_root)("allow_related", allow_related)("context_start", context_start)
+	   ("messages", messages);
 	if(jio.IsLoading()) {
 		for(const ConversationMessage& m : messages)
 			next_id = max(next_id, m.id + 1);

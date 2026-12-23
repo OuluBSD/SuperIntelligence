@@ -67,14 +67,36 @@ GUI_APP_MAIN {
 
 		VfsValue& root = win.app.GetRoot();
 		ASSERT(root.id == "Playground");
-		ASSERT(root.sub.GetCount() >= 7);
-		ASSERT(root.sub[0].id == "Text Completion");
-		ASSERT(root.sub[1].id == "General Chat");
-		ASSERT(root.sub[2].id == "Agent Team");
-		ASSERT(root.sub[3].id == "Agents Preview");
-		ASSERT(root.sub[4].id == "Chat");
-		ASSERT(root.sub[5].id == "Debug");
-		ASSERT(root.sub[6].id == "Sessions");
+		ASSERT(root.sub.GetCount() == 3);
+		ASSERT(root.sub[0].id == "AI Models");
+		ASSERT(root.sub[0].sub.GetCount() == 5);
+		ASSERT(root.sub[0].sub[0].id == "Text Completion");
+		ASSERT(root.sub[0].sub[1].id == "General Chat");
+		ASSERT(root.sub[0].sub[2].id == "Agent Team");
+		ASSERT(root.sub[0].sub[3].id == "Chat");
+		ASSERT(root.sub[0].sub[4].id == "Sessions");
+		ASSERT(root.sub[1].id == "GUI Widget Demos");
+		ASSERT(root.sub[1].sub.GetCount() == 1);
+		ASSERT(root.sub[1].sub[0].id == "Agents Preview (Preview)");
+		ASSERT(root.sub[2].id == "System");
+		ASSERT(root.sub[2].sub.GetCount() == 1);
+		ASSERT(root.sub[2].sub[0].id == "Debug");
+		ASSERT(root.sub[0].sub[0].type_hash == TypedStringHasher<CompletionThread>("Completion"));
+		ASSERT(root.sub[0].sub[1].type_hash == TypedStringHasher<ChatThread>("ChatAI"));
+		ASSERT(root.sub[0].sub[2].type_hash == TypedStringHasher<AgentTeamThread>("AgentTeamThread"));
+		ASSERT(root.sub[1].sub[0].type_hash == TypedStringHasher<AgentPreviewThread>("AgentPreview"));
+		ASSERT(root.sub[2].sub[0].type_hash == TypedStringHasher<PlaygroundDebugThread>("PlaygroundDebug"));
+		auto factory_category = [](hash_t type) {
+			int index = VfsValueExtFactory::FindTypeHashFactory(type);
+			return index >= 0 ? VfsValueExtFactory::List()[index].category : String();
+		};
+		ASSERT(factory_category(root.sub[0].sub[0].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[1].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[2].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[3].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[0].sub[4].type_hash) == "AI Models");
+		ASSERT(factory_category(root.sub[1].sub[0].type_hash) == "GUI Widget Demos");
+		ASSERT(factory_category(root.sub[2].sub[0].type_hash) == "System");
 		win.app.OnTreeCursor();
 		ASSERT(dynamic_cast<CompletionCtrl*>(win.app.GetActiveCtrl()) != nullptr);
 		int root_item = win.app.tree.GetChild(0, 0);
@@ -89,22 +111,95 @@ GUI_APP_MAIN {
 			return false;
 		};
 		ASSERT(root_item > 0);
+		ASSERT(select_view("Text Completion"));
+		ASSERT(dynamic_cast<CompletionCtrl*>(win.app.GetActiveCtrl()) != nullptr);
 		ASSERT(select_view("General Chat"));
 		ASSERT(dynamic_cast<ChatAiCtrl*>(win.app.GetActiveCtrl()) != nullptr);
-		ASSERT(select_view("Agents Preview"));
+		ASSERT(select_view("Agents Preview (Preview)"));
 		AgentPreviewCtrl* preview = dynamic_cast<AgentPreviewCtrl*>(win.app.GetActiveCtrl());
 		ASSERT(preview != nullptr && preview->dashboard.GetCount() == 5);
 		preview->LoadPreview();
 		ASSERT(preview->dashboard.GetCount() == 5);
 		ASSERT(select_view("Chat"));
-		ASSERT(dynamic_cast<PlaygroundChatCtrl*>(win.app.GetActiveCtrl()) != nullptr);
+		PlaygroundChatCtrl* playground_chat = dynamic_cast<PlaygroundChatCtrl*>(win.app.GetActiveCtrl());
+		ASSERT(playground_chat != nullptr);
+		ASSERT(!playground_chat->IsLocalShellEnabled());
+		ASSERT(playground_chat->chat.WhenTools(Conversation()).IsEmpty());
+		String tool_workspace = AppendFileName(GetTempPath(), "playground_opt_in_tools_test");
+		DeleteFolderDeep(tool_workspace);
+		RealizeDirectory(tool_workspace);
+		ASSERT(SaveFile(AppendFileName(tool_workspace, "fixture.txt"), "opt-in fixture"));
+		ASSERT(!playground_chat->ConfigureLocalShell(tool_workspace, false));
+		ASSERT(!playground_chat->IsLocalShellEnabled());
+		ASSERT(playground_chat->chat.WhenTools(Conversation()).IsEmpty());
+		ASSERT(playground_chat->ConfigureLocalShell(tool_workspace, true));
+		ASSERT(playground_chat->IsLocalShellEnabled());
+		String tools_json = playground_chat->chat.WhenTools(Conversation());
+		ASSERT(tools_json.Find("shell") >= 0);
+		ASSERT(tools_json.Find("file_read") >= 0);
+		ASSERT(tools_json.Find("file_write") >= 0);
+		ASSERT(tools_json.Find("file_edit") >= 0);
+		ASSERT(tools_json.Find("list_dir") >= 0);
+		ASSERT(tools_json.Find("Host access is unrestricted and not sandboxed") >= 0);
+		ASSERT(tools_json.Find("selected workspace is only the working directory") >= 0);
+		ToolCall list_call;
+		list_call.name = "list_dir";
+		ValueMap list_args;
+		list_args.Add("path", ".");
+		list_call.arguments = AsJSON(Value(list_args));
+		std::atomic<bool> tool_cancel{false};
+		bool tool_ok = false;
+		String list_result = playground_chat->chat.WhenToolCall(String(), list_call, tool_ok, tool_cancel);
+		ASSERT(tool_ok && list_result.Find("fixture.txt") >= 0);
+		ToolCall shell_call;
+		shell_call.name = "shell";
+		ValueMap shell_args;
+		shell_args.Add("command", "printf opt-in-shell > shell-result.txt");
+		shell_call.arguments = AsJSON(Value(shell_args));
+		String shell_result = playground_chat->chat.WhenToolCall(String(), shell_call, tool_ok, tool_cancel);
+		ASSERT(tool_ok && shell_result == "(command completed with no output)");
+		ASSERT(LoadFile(AppendFileName(tool_workspace, "shell-result.txt")) == "opt-in-shell");
+		ToolCall read_call;
+		read_call.name = "file_read";
+		ValueMap read_args;
+		read_args.Add("path", "fixture.txt");
+		read_call.arguments = AsJSON(Value(read_args));
+		String read_result = playground_chat->chat.WhenToolCall(String(), read_call, tool_ok, tool_cancel);
+		ASSERT(tool_ok && read_result.Find("opt-in fixture") >= 0);
+		ToolCall write_call;
+		write_call.name = "file_write";
+		ValueMap write_args;
+		write_args.Add("path", "agent-created.txt");
+		write_args.Add("content", "created by explicit tool call");
+		write_call.arguments = AsJSON(Value(write_args));
+		String write_result = playground_chat->chat.WhenToolCall(String(), write_call, tool_ok, tool_cancel);
+		ASSERT(tool_ok && write_result.Find("successfully") >= 0);
+		ASSERT(LoadFile(AppendFileName(tool_workspace, "agent-created.txt")) == "created by explicit tool call");
+		ToolCall edit_call;
+		edit_call.name = "file_edit";
+		ValueMap edit_args;
+		edit_args.Add("path", "shell-result.txt");
+		edit_args.Add("old_string", "opt-in-shell");
+		edit_args.Add("new_string", "opt-in-edited");
+		edit_call.arguments = AsJSON(Value(edit_args));
+		String edit_result = playground_chat->chat.WhenToolCall(String(), edit_call, tool_ok, tool_cancel);
+		ASSERT(tool_ok && edit_result.Find("successfully") >= 0);
+		ASSERT(LoadFile(AppendFileName(tool_workspace, "shell-result.txt")) == "opt-in-edited");
+		playground_chat->DisableLocalShell();
+		ASSERT(!playground_chat->IsLocalShellEnabled());
+		ASSERT(playground_chat->chat.WhenTools(Conversation()).IsEmpty());
+		shell_call.arguments = AsJSON(Value(shell_args));
+		shell_result = playground_chat->chat.WhenToolCall(String(), shell_call, tool_ok, tool_cancel);
+		ASSERT(!tool_ok && shell_result.Find("disabled") >= 0);
+		ASSERT(LoadFile(AppendFileName(tool_workspace, "shell-result.txt")) == "opt-in-edited");
+		DeleteFolderDeep(tool_workspace);
 		ASSERT(select_view("Debug"));
 		ASSERT(dynamic_cast<PlaygroundDebugLog*>(win.app.GetActiveCtrl()) != nullptr);
 		ASSERT(select_view("Sessions"));
 		AgentSessionsCtrl* sessions = dynamic_cast<AgentSessionsCtrl*>(win.app.GetActiveCtrl());
 		ASSERT(sessions != nullptr && sessions->HasRuntime() && sessions->GetSessionCount() == 0);
 		ASSERT(select_view("Text Completion"));
-		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[2].ext);
+		AgentTeamThread* team = dynamic_cast<AgentTeamThread*>(&*root.sub[0].sub[2].ext);
 		ASSERT(team != nullptr && team->goal.IsEmpty() && team->state.todos.IsEmpty());
 		{
 			Cout() << "  Testing Agent Team VFS start flow with scripted provider...\n";
@@ -210,14 +305,14 @@ GUI_APP_MAIN {
 		}
 
 		// Test Completion component
-		ASSERT(~root.sub[0].ext != nullptr);
-		CompletionThread* comp = dynamic_cast<CompletionThread*>(&*root.sub[0].ext);
+		ASSERT(~root.sub[0].sub[0].ext != nullptr);
+		CompletionThread* comp = dynamic_cast<CompletionThread*>(&*root.sub[0].sub[0].ext);
 		ASSERT(comp != nullptr);
 		ASSERT(!comp->prompt.IsEmpty());
 
 		// Test Chat component
-		ASSERT(~root.sub[1].ext != nullptr);
-		ChatThread* chat = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
+		ASSERT(~root.sub[0].sub[1].ext != nullptr);
+		ChatThread* chat = dynamic_cast<ChatThread*>(&*root.sub[0].sub[1].ext);
 		ASSERT(chat != nullptr);
 		ASSERT(chat->conversation.GetPath().GetCount() >= 2);
 
@@ -370,14 +465,38 @@ GUI_APP_MAIN {
 			bool load_ok = win.app.LoadTree(temp_file);
 			ASSERT(load_ok);
 			ASSERT(win.app.GetRoot().id == "Playground");
-			ASSERT(win.app.GetRoot().sub.GetCount() >= 7);
-			AgentTeamThread loaded_team(win.app.GetRoot().sub[2]);
+			ASSERT(win.app.GetRoot().sub.GetCount() == 3);
+			ASSERT(win.app.GetRoot().sub[0].id == "AI Models");
+			ASSERT(win.app.GetRoot().sub[1].id == "GUI Widget Demos");
+			ASSERT(win.app.GetRoot().sub[2].id == "System");
+			AgentTeamThread loaded_team(win.app.GetRoot().sub[0].sub[2]);
 			ASSERT(loaded_team.goal == "Persist the agent plan" && loaded_team.state.status == "Complete");
 			ASSERT(loaded_team.state.todos.GetCount() == 1 && loaded_team.state.todos[0].status == "completed");
 			ASSERT(loaded_team.state.agents.GetCount() == 1 &&
 			       loaded_team.state.agents[0].conversation.GetPath().GetCount() == 1);
 
+			VfsValue legacy;
+			legacy.id = "Playground";
+			legacy.Add("Before Preview");
+			legacy.Add("Agents Preview", TypedStringHasher<AgentPreviewThread>("AgentPreview"));
+			legacy.Add("After Preview");
+			String legacy_file = ConfigFile("test_playground_legacy_workspace.json");
+			ASSERT(SaveFile(legacy_file, StoreAsJson(legacy, true)));
+			ASSERT(win.app.LoadTree(legacy_file));
+			const VfsValue& loaded_legacy = win.app.GetRoot();
+			ASSERT(loaded_legacy.sub.GetCount() == 3);
+			ASSERT(loaded_legacy.sub[0].id == "Before Preview");
+			ASSERT(loaded_legacy.sub[1].id == "Agents Preview");
+			ASSERT(loaded_legacy.sub[2].id == "After Preview");
+			ASSERT(win.app.LoadTree(temp_file));
+			const VfsValue& restored_root = win.app.GetRoot();
+			ASSERT(restored_root.sub.GetCount() == 3);
+			ASSERT(restored_root.sub[0].id == "AI Models" && restored_root.sub[0].sub.GetCount() == 5);
+			ASSERT(restored_root.sub[1].id == "GUI Widget Demos");
+			ASSERT(restored_root.sub[2].id == "System");
+
 			DeleteFile(temp_file);
+			DeleteFile(legacy_file);
 		}
 
 		// Test 4: ChatThread serialization round-trip with SWE mode and agent steps; old trees still load
@@ -602,7 +721,7 @@ GUI_APP_MAIN {
 				win.DrawCtrl(view_image);
 				return PNGEncoder().SaveFile(AppendFileName(shot_dir, file_name), view_image);
 			};
-			bool populated_toolbar_saved = save_toolbar_view("Agents Preview", "toolbar-populated.png");
+			bool populated_toolbar_saved = save_toolbar_view("Agents Preview (Preview)", "toolbar-populated.png");
 			bool empty_toolbar_saved = save_toolbar_view("Text Completion", "toolbar-empty.png");
 			for(int i = 0; i < win.app.tree_nodes.GetCount(); i++) {
 				if(win.app.tree_nodes[i] && win.app.tree_nodes[i]->id == "Sessions") {
@@ -625,7 +744,7 @@ GUI_APP_MAIN {
 			ASSERT(empty_toolbar_saved);
 			ASSERT(sessions_saved);
 
-			AgentTeamThread team_data(win.app.GetRoot().sub[2]);
+			AgentTeamThread team_data(win.app.GetRoot().sub[0].sub[2]);
 			TopWindow team_window;
 			AgentTeamCtrl team_ctrl;
 			team_ctrl.ext = &team_data;
@@ -669,7 +788,7 @@ GUI_APP_MAIN {
 		ASSERT(win.HasWorkspacePanesInCorrectAreas());
 		win.app.AddNode(&win.app.GetRoot(), "Toolbar Test Folder", 0);
 		Vector<String> toolbar_views = {
-			"Agents Preview", "General Chat", "Chat", "Debug", "Text Completion",
+			"Agents Preview (Preview)", "General Chat", "Chat", "Debug", "Text Completion",
 			"Agent Team", "Sessions", "Toolbar Test Folder"
 		};
 		for(const String& view_name : toolbar_views) {

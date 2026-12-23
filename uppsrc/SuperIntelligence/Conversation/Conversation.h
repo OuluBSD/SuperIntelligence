@@ -51,12 +51,14 @@ struct ConversationMessage : Moveable<ConversationMessage> {
 	int    selected_child = -1;        // the branch shown after this message (id), -1 = the newest
 	Vector<VisualVersion> visuals;
 	int    visual = -1;                // the shown visual-version, -1 = the original
+	bool   local = false;              // shown only, never sent to the model (a command the user ran
+	                                   // in the UI and its result); missing in older files = false
 
 	void Jsonize(JsonIO& jio) {
 		jio("id", id)("parent", parent)("role", role)("content", content)("model", model)("error", error)
 		   ("finish", finish)("tool_log", tool_log)("created", created)("selected_child", selected_child)("visuals", visuals)
 		   ("visual", visual)("reasoning", reasoning)("tool_calls", tool_calls)("tool_call_id", tool_call_id)
-		   ("usage", usage);
+		   ("usage", usage)("local", local);
 	}
 	void CopyFrom(const ConversationMessage& m);   // deep copy
 	// Fills an assistant message from a finished request: text (unless already streamed into content),
@@ -77,6 +79,9 @@ struct Conversation {
 	bool   allow_related = true;       // the application may offer tools that read related conversations
 	int    next_id = 1;
 	int    selected_root = -1;         // the shown first message (a branch of the first message)
+	// Compaction: the model is sent the shown path from this message on (a summary of what came
+	// before); the earlier messages stay shown. -1 = the whole path (also in older files).
+	int    context_start = -1;
 	Vector<ConversationMessage> messages;
 
 	Conversation() {}
@@ -115,7 +120,8 @@ struct Conversation {
 	int    AddVisual(int id, VisualVersion v);
 	void   RemoveVisual(int id, int visual);
 	// The chat request: the system prompt and the shown path up to and including `upto` (-1 = all);
-	// earlier messages use the original or the visual text by model_sees. Failed empty answers are left out.
+	// earlier messages use the original or the visual text by model_sees. Failed empty answers and
+	// local messages are left out; with a context_start on the path the request starts there.
 	// Tool calls, tool results and reasoning are kept on the messages (ChatRequestJson does not send reasoning).
 	Vector<ChatMessage> BuildPrompt(int upto = -1) const;
 	// First words of the first user message, for an untitled conversation.

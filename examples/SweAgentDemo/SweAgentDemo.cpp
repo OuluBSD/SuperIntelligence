@@ -1,6 +1,14 @@
 #include <SweAgent/SweAgent.h>
 #include <cstdlib>
 #include <SuperIntelligence/Provider/Provider.h>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
+#ifdef PLATFORM_POSIX
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 using namespace Upp;
 
@@ -621,6 +629,203 @@ public:
 	}
 };
 
+class ToolPolicyMockProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		int call = next_++;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			tool_counts_.Add(tools.GetCount());
+			if(tool_names_.IsEmpty())
+				for(const Tool* tool : tools)
+					tool_names_.Add(tool->GetName());
+		}
+		calls_.fetch_add(1);
+		if(call >= script.GetCount())
+			return false;
+		response = script[call];
+		usage_.prompt_tokens = 1;
+		usage_.completion_tokens = 1;
+		usage_.total_tokens = 2;
+		return true;
+	}
+	bool ChatCompletionStream(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                          const String& model, ChatMessage& response,
+	                          Function<void(const String&)> on_text) override
+	{
+		stream_calls_.fetch_add(1);
+		return LlmProvider::ChatCompletionStream(messages, tools, model, response, on_text);
+	}
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	GenerationUsage GetLastUsage() const override { return usage_; }
+	int Calls() const { return calls_.load(); }
+	int StreamCalls() const { return stream_calls_.load(); }
+	Vector<int> ToolCounts() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_counts_);
+	}
+	Vector<String> FirstToolNames() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_names_);
+	}
+
+private:
+	int next_ = 0;
+	std::atomic<int> calls_{0};
+	std::atomic<int> stream_calls_{0};
+	mutable std::mutex mutex_;
+	Vector<int> tool_counts_;
+	Vector<String> tool_names_;
+	GenerationUsage usage_;
+};
+
+class StreamInterleaveGate {
+	std::mutex mutex_;
+	std::condition_variable wake_;
+	int first_count_ = 0;
+	int second_count_ = 0;
+
+public:
+	bool WaitFirst()
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		first_count_++;
+		wake_.notify_all();
+		return wake_.wait_for(lock, std::chrono::seconds(5), [&] { return first_count_ >= 2; });
+	}
+	bool WaitSecond()
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		second_count_++;
+		wake_.notify_all();
+		return wake_.wait_for(lock, std::chrono::seconds(5), [&] { return second_count_ >= 2; });
+	}
+};
+
+class StreamingMockProvider : public LlmProvider {
+public:
+	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL };
+
+	String label;
+	Mode mode = ORDERED;
+	std::shared_ptr<StreamInterleaveGate> gate;
+	std::atomic<bool> started{false};
+	std::atomic<bool>* cancel_token = nullptr;
+	std::atomic<int> stream_calls{0};
+	std::atomic<int> plain_calls{0};
+
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		plain_calls.fetch_add(1);
+		RecordTools(tools);
+		response.role = MessageRole::ASSISTANT;
+		response.content = label + " nonstream final";
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool ChatCompletionStream(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
+	                          const String&, ChatMessage& response,
+	                          Function<void(const String&)> on_text) override
+	{
+		stream_calls.fetch_add(1);
+		RecordTools(tools);
+		if(mode == PARTIAL_ERROR) {
+			on_text("partial-before-error");
+			return false;
+		}
+		if(mode == BLOCK_FOR_CANCEL) {
+			on_text("partial-before-cancel");
+			started.store(true);
+			int64 deadline = msecs() + 5000;
+			while((!cancel_token || !cancel_token->load()) && msecs() < deadline)
+				Sleep(2);
+			return false;
+		}
+		if(mode == INTERLEAVED) {
+			on_text(label + "-delta-1");
+			if(!gate || !gate->WaitFirst())
+				return false;
+			on_text(label + "-delta-2");
+			if(!gate->WaitSecond())
+				return false;
+		}
+		else {
+			on_text("first-delta");
+			on_text("second-delta");
+		}
+		response.role = MessageRole::ASSISTANT;
+		response.content = label + " final response";
+		return true;
+	}
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel_token = token; }
+	GenerationUsage GetLastUsage() const override { return GenerationUsage(); }
+	int Calls() const { return stream_calls.load() + plain_calls.load(); }
+	Vector<int> ToolCounts() const {
+		std::lock_guard<std::mutex> lock(mutex_);
+		return clone(tool_counts_);
+	}
+
+private:
+	mutable std::mutex mutex_;
+	Vector<int> tool_counts_;
+	void RecordTools(const Vector<Tool*>& tools)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		tool_counts_.Add(tools.GetCount());
+	}
+};
+
+class StreamEventLog {
+	mutable std::mutex mutex_;
+	std::vector<AgentSessionStreamEvent> events_;
+
+public:
+	void Add(const AgentSessionStreamEvent& event)
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		events_.push_back(event);
+	}
+	std::vector<AgentSessionStreamEvent> Snapshot() const
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		return events_;
+	}
+};
+
+static bool WaitForStreamState(AgentSessionRuntime& runtime, const String& id,
+	                            const StreamingMockProvider& provider, const String& status)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == status && provider.Calls() > 0)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static bool ConversationHasMessage(const Conversation& conversation, const String& role,
+	                               const String& text)
+{
+	for(int id : conversation.GetPath()) {
+		const ConversationMessage& message = conversation.Get(id);
+		if(message.role == role && message.content == text)
+			return true;
+	}
+	return false;
+}
+
 static ChatMessage MakeToolCallResponse(const String& id, const String& name, const String& args_json)
 {
 	ChatMessage m;
@@ -639,6 +844,68 @@ static ChatMessage MakeContentResponse(const String& content)
 	m.role = MessageRole::ASSISTANT;
 	m.content = content;
 	return m;
+}
+
+static void AddUnsolicitedShellScript(ToolPolicyMockProvider& provider, const String& marker)
+{
+	ValueMap args;
+	args.Add("command", "printf escaped > '" + marker + "'");
+	provider.script.Add(MakeToolCallResponse("unrequested-shell", "shell", AsJSON(Value(args))));
+	provider.script.Add(MakeContentResponse("No tool was executed."));
+}
+
+static bool WaitForRuntimeReady(AgentSessionRuntime& runtime, const String& id,
+	                            const ToolPolicyMockProvider& provider, int expected_calls)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == "ready" && provider.Calls() >= expected_calls)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static bool CheckNoToolsTurn(AgentSessionRuntime& runtime, const String& id,
+	                         const ToolPolicyMockProvider& provider, const String& marker,
+	                         const String& prior_text, const String& label)
+{
+	String error;
+	if(!runtime.Send(id, "ask for an unauthorized shell action", error)) {
+		Cerr() << "FAILED: " << label << " send failed: " << error << "\n";
+		return false;
+	}
+	if(!WaitForRuntimeReady(runtime, id, provider, 2)) {
+		Cerr() << "FAILED: " << label << " did not finish its scripted provider rounds\n";
+		return false;
+	}
+	Vector<int> counts = provider.ToolCounts();
+	if(counts.GetCount() != 2 || counts[0] != 0 || counts[1] != 0) {
+		Cerr() << "FAILED: " << label << " provider request did not have an empty tool list\n";
+		return false;
+	}
+	Conversation conversation;
+	if(!runtime.GetConversation(id, conversation)) {
+		Cerr() << "FAILED: " << label << " conversation could not be read\n";
+		return false;
+	}
+	bool rejected = false, final_response = false, prior_preserved = prior_text.IsEmpty();
+	for(int message_id : conversation.GetPath()) {
+		const ConversationMessage& message = conversation.Get(message_id);
+		if(message.role == "tool" && message.tool_call_id == "unrequested-shell" &&
+		   message.content.Find("Tool 'shell' not found") >= 0)
+			rejected = true;
+		if(message.role == "assistant" && message.content == "No tool was executed.")
+			final_response = true;
+		if(message.content == prior_text && message.role != "tool")
+			prior_preserved = true;
+	}
+	if(!rejected || !final_response || !prior_preserved || FileExists(marker)) {
+		Cerr() << "FAILED: " << label << " executed an unsolicited tool, lost transcript or missed rejection\n";
+		return false;
+	}
+	return true;
 }
 
 static bool RunTest18()
@@ -1405,12 +1672,20 @@ static bool RunTest41()
 		if(id == "planner" && last >= 0 && c.Get(last).role == "user")
 			Sleep(1050);
 	};
+	// A workspace of its own, as the runs above: `ws` is deleted after the first run, and the
+	// runner does not start without its workspace.
+	String deadline_ws = AppendFileName(GetTempPath(), "sweagent_team_runner_deadline_test");
+	DeleteFolderDeep(deadline_ws);
+	RealizeDirectory(deadline_ws);
 	AgentTeamConfig deadline_config = config;
+	deadline_config.workspace_dir = deadline_ws;
 	deadline_config.max_run_seconds = 1;
 	std::atomic<bool> never_cancel(false);
 	AgentTeamResult timed_out = deadline_runner.Run(deadline_config, [&] { return never_cancel.load(); });
+	DeleteFolderDeep(deadline_ws);
 	if(timed_out.success || timed_out.status != "Deadline exceeded" || deadline_provider.calls_made != 1) {
-		Cerr() << "FAILED: Agent team did not enforce its global deadline\n";
+		Cerr() << "FAILED: Agent team did not enforce its global deadline (" << timed_out.status << ", "
+		       << deadline_provider.calls_made << " provider calls)\n";
 		return false;
 	}
 	Cout() << "Task 41 PASSED (Planner, sequential workers, snapshots, tool timeout and cancellation)\n";
@@ -2564,6 +2839,22 @@ static bool RunTest33()
 	return true;
 }
 
+// Test 35: curl runs in the background while the test serves its request; the marker file
+// <out>.done appears when curl has written <out>.
+static void StartCurl(const String& out, const String& args)
+{
+	FileDelete(out);
+	FileDelete(out + ".done");
+	system(~("(curl -s -o '" + out + "' " + args + "; touch '" + out + ".done') >/dev/null 2>&1 &"));
+}
+
+static String CurlResult(const String& out)
+{
+	for(int i = 0; i < 200 && !FileExists(out + ".done"); i++)
+		Sleep(50);
+	return LoadFile(out);
+}
+
 static bool RunTest35()
 {
 	Cout() << "========================================================\n";
@@ -2588,65 +2879,58 @@ static bool RunTest35()
 		return false;
 	}
 
-	String page_path = "/tmp/kilo/sweagent_web_page.html";
-	system(~("rm -f " + page_path));
-	system(~("curl -s -o " + page_path + " http://127.0.0.1:8935/ &"));
+	// The curl outputs go to the test workspace (under the temp path), not a fixed /tmp folder.
+	String page_path = AppendFileName(ws, "web_page.html");
+	StartCurl(page_path, "http://127.0.0.1:8935/");
 	bool handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: GET / was never handled\n";
 		return false;
 	}
-	String page = LoadFile(page_path);
+	String page = CurlResult(page_path);
 	if(page.Find("<html") < 0 || page.Find("SweAgent Web UI") < 0) {
 		Cerr() << "FAILED: chat page mismatch\n";
 		return false;
 	}
 
-	String out_path = "/tmp/kilo/sweagent_web_task.json";
-	system(~("rm -f " + out_path));
-	system(~("curl -s -o " + out_path + " -X POST -H 'Content-Type: application/json' -d '{\"task\":\"hello web\"}' http://127.0.0.1:8935/api/task &"));
+	String out_path = AppendFileName(ws, "web_task.json");
+	StartCurl(out_path, "-X POST -H 'Content-Type: application/json' -d '{\"task\":\"hello web\"}' http://127.0.0.1:8935/api/task");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: POST /api/task was never handled\n";
 		return false;
 	}
-	String out = LoadFile(out_path);
+	String out = CurlResult(out_path);
 	if(out.Find("\"output\"") < 0 || out.Find("Web task done.") < 0) {
 		Cerr() << "FAILED: task response mismatch: " << out << "\n";
 		return false;
 	}
 
-	String sess_path = "/tmp/kilo/sweagent_web_sessions.json";
-	system(~("rm -f " + sess_path));
-	system(~("curl -s -o " + sess_path + " http://127.0.0.1:8935/api/sessions &"));
+	String sess_path = AppendFileName(ws, "web_sessions.json");
+	StartCurl(sess_path, "http://127.0.0.1:8935/api/sessions");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
 	if(!handled) {
 		Cerr() << "FAILED: GET /api/sessions was never handled\n";
 		return false;
 	}
-	String sess = LoadFile(sess_path);
+	String sess = CurlResult(sess_path);
 	if(sess.Find("\"sessions\"") < 0 || sess.Find("cli") >= 0) {
 		Cerr() << "FAILED: sessions response mismatch: " << sess << "\n";
 		return false;
 	}
 
-	String nf_path = "/tmp/kilo/sweagent_web_404.json";
-	system(~("rm -f " + nf_path));
-	system(~("curl -s -o " + nf_path + " http://127.0.0.1:8935/api/nope &"));
+	String nf_path = AppendFileName(ws, "web_404.json");
+	StartCurl(nf_path, "http://127.0.0.1:8935/api/nope");
 	handled = false;
 	for(int i = 0; i < 60 && !handled; i++)
 		handled = server.PollRequest(100);
-	Sleep(200);
-	if(!handled || LoadFile(nf_path).Find("unknown endpoint") < 0) {
+	if(!handled || CurlResult(nf_path).Find("unknown endpoint") < 0) {
 		Cerr() << "FAILED: 404 endpoint mismatch\n";
 		return false;
 	}
@@ -2876,24 +3160,50 @@ static bool RunTest37()
 		"        self.wfile.write(body)\n"
 		"    def log_message(self, *a):\n"
 		"        pass\n"
-		"HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n");
-	String kill_cmd = "pkill -f sweagent_completions_server.py";
-	system(~kill_cmd);
-	if(system(~("python3 '" + script_path + "' 8939 >/dev/null 2>&1 &")) != 0) {
+		"server = HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+		"open(sys.argv[2], 'w').write('ready')\n"
+		"server.serve_forever()\n");
+	system("pkill -f sweagent_completions_server.py"); // a server left by an older build
+	String pid_path = script_path + ".pid";
+	String ready_path = script_path + ".ready"; // written once the server listens
+	FileDelete(pid_path);
+	FileDelete(ready_path);
+	// The fake server is stopped on every return from this test, also when a check fails.
+	struct ServerGuard {
+		String pid_path, ready_path, script_path;
+		~ServerGuard() {
+			int pid = atoi(TrimBoth(LoadFile(pid_path)));
+			if(pid > 0)
+				system(~Format("kill %d 2>/dev/null", pid));
+			FileDelete(pid_path);
+			FileDelete(ready_path);
+			FileDelete(script_path);
+		}
+	} server_guard{pid_path, ready_path, script_path};
+	if(system(~("python3 '" + script_path + "' 8939 '" + ready_path + "' >/dev/null 2>&1 & echo $! > '" + pid_path + "'")) != 0) {
 		Cerr() << "FAILED: mock completions server launch failed\n";
 		return false;
 	}
-	Sleep(800);
+	for(int i = 0; i < 200 && !FileExists(ready_path); i++)
+		Sleep(50);
+	if(!FileExists(ready_path)) {
+		Cerr() << "FAILED: mock completions server did not listen on port 8939\n";
+		return false;
+	}
 
 	Agent agent(10);
 	agent.config.workspace_dir = ws;
 	agent.config.provider_endpoint = "http://127.0.0.1:8939/chat/completions";
 	agent.config.api_key = "test-key";
+	// A model of its own: without one the fallback provider takes ~/openrouter-models.txt,
+	// which a fake HOME does not have ("no model").
+	agent.config.model_name = "mock/fallback-model";
 	agent.config.session_id = "fallback-test";
 	agent.config.price_input_per_million = 2.0;
 	agent.config.price_output_per_million = 4.0;
 
 	String err1;
+	agent.WhenError = [&](const String& e) { err1 = e; };
 	if(!agent.ExecuteTask("task one")) {
 		Cerr() << "FAILED: first fallback task failed: " << err1 << "\n";
 		return false;
@@ -2954,8 +3264,6 @@ static bool RunTest37()
 		}
 	}
 
-	system(~kill_cmd);
-	FileDelete(script_path);
 	DeleteFolderDeep(ws);
 	Cout() << "Task 37 PASSED (Verified fallback provider survives across tasks)\n";
 	return true;
@@ -3768,6 +4076,1367 @@ static bool RunTest42()
 	return true;
 }
 
+static bool RunTest44()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 44: Agent Session Runtime No-Tools Policy  ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_runtime_no_tools_test");
+	DeleteFolderDeep(root);
+	RealizeDirectory(root);
+	auto configure = [](AgentConfig& config, const String& workspace) {
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/no-tools";
+		config.max_steps = 4;
+	};
+	bool success = true;
+	String error;
+
+	String create_root = AppendFileName(root, "create");
+	String create_workspace = AppendFileName(create_root, "workspace");
+	RealizeDirectory(create_workspace);
+	String create_marker = AppendFileName(create_workspace, "unapproved-create.txt");
+	ToolPolicyMockProvider create_provider;
+	AddUnsolicitedShellScript(create_provider, create_marker);
+	String created_id;
+	{
+		String catalog = AppendFileName(create_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &create_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, create_workspace);
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.Create("No-tools new session", config, created_id, error) ||
+		   !CheckNoToolsTurn(runtime, created_id, create_provider, create_marker, String(), "Create")) {
+			Cerr() << "FAILED: no-tools Create lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String import_root = AppendFileName(root, "import");
+	String import_workspace = AppendFileName(import_root, "workspace");
+	RealizeDirectory(import_workspace);
+	String import_id = "imported-cli-no-tools";
+	AgentSession old_cli_session;
+	old_cli_session.id = import_id;
+	old_cli_session.task = "Existing CLI session";
+	int old_user = old_cli_session.conversation.Add(-1, "user", "existing CLI prompt").id;
+	old_cli_session.conversation.Add(old_user, "assistant", "existing CLI response");
+	if(!SessionStore::Save(import_workspace, old_cli_session)) {
+		Cerr() << "FAILED: could not seed CLI session import fixture\n";
+		DeleteFolderDeep(root);
+		return false;
+	}
+	String import_marker = AppendFileName(import_workspace, "unapproved-import.txt");
+	ToolPolicyMockProvider import_provider;
+	AddUnsolicitedShellScript(import_provider, import_marker);
+	{
+		String catalog = AppendFileName(import_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &import_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, import_workspace);
+		String imported_id;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.Import("Imported no-tools session", import_id, config, imported_id, error) ||
+		   imported_id != import_id ||
+		   !CheckNoToolsTurn(runtime, imported_id, import_provider, import_marker,
+		                     "existing CLI response", "Import")) {
+			Cerr() << "FAILED: no-tools Import lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String reload_root = AppendFileName(root, "reload");
+	String reload_workspace = AppendFileName(reload_root, "workspace");
+	RealizeDirectory(reload_workspace);
+	String reload_catalog = AppendFileName(reload_root, "sessions.json");
+	String reload_id;
+	ToolPolicyMockProvider seed_provider;
+	seed_provider.script.Add(MakeContentResponse("no-tools seed response"));
+	{
+		AgentSessionRuntime runtime(reload_catalog,
+			[&](const AgentSessionInfo&) { return &seed_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig config;
+		configure(config, reload_workspace);
+		if(!runtime.Create("No-tools reload session", config, reload_id, error) ||
+		   !runtime.Send(reload_id, "save no-tools seed", error)) {
+			Cerr() << "FAILED: setup no-tools reload fixture: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		if(!WaitForRuntimeReady(runtime, reload_id, seed_provider, 1) ||
+		   seed_provider.ToolCounts().GetCount() != 1 || seed_provider.ToolCounts()[0] != 0) {
+			Cerr() << "FAILED: no-tools seed session did not persist with an empty tool list\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+	String reload_marker = AppendFileName(reload_workspace, "unapproved-reload.txt");
+	ToolPolicyMockProvider reload_provider;
+	AddUnsolicitedShellScript(reload_provider, reload_marker);
+	{
+		AgentSessionRuntime runtime(reload_catalog,
+			[&](const AgentSessionInfo&) { return &reload_provider; },
+			AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::NO_TOOLS ||
+		   !runtime.GetInfo(reload_id, info) || info.status != "paused" ||
+		   !runtime.Resume(reload_id, false, error) ||
+		   !CheckNoToolsTurn(runtime, reload_id, reload_provider, reload_marker,
+		                     "no-tools seed response", "Reload")) {
+			Cerr() << "FAILED: no-tools Load/recovery lifecycle: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+
+	String default_root = AppendFileName(root, "default");
+	String default_workspace = AppendFileName(default_root, "workspace");
+	RealizeDirectory(default_workspace);
+	ToolPolicyMockProvider default_provider;
+	default_provider.script.Add(MakeContentResponse("Default tools remain enabled."));
+	{
+		String catalog = AppendFileName(default_root, "sessions.json");
+		AgentSessionRuntime runtime(catalog,
+			[&](const AgentSessionInfo&) { return &default_provider; });
+		AgentConfig config;
+		configure(config, default_workspace);
+		String id;
+		if(runtime.GetToolPolicy() != AgentSessionToolPolicy::STANDARD_TOOLS ||
+		   !runtime.Create("Default tool session", config, id, error) ||
+		   !runtime.Send(id, "verify compatibility", error) ||
+		   !WaitForRuntimeReady(runtime, id, default_provider, 1)) {
+			Cerr() << "FAILED: default tool-enabled runtime: " << error << "\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		Vector<int> counts = default_provider.ToolCounts();
+		Vector<String> names = default_provider.FirstToolNames();
+		Vector<String> expected;
+		expected.Add("shell");
+		expected.Add("file_read");
+		expected.Add("file_write");
+		expected.Add("file_edit");
+		expected.Add("list_dir");
+		if(counts.GetCount() != 1 || counts[0] != expected.GetCount() || names.GetCount() != expected.GetCount())
+			success = false;
+		for(int i = 0; success && i < expected.GetCount(); i++)
+			success &= names[i] == expected[i];
+		if(!success) {
+			Cerr() << "FAILED: existing tool-enabled default changed its advertised tools\n";
+			DeleteFolderDeep(root);
+			return false;
+		}
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << "Task 44 PASSED (no-tools create/import/reload, unsolicited call rejection, default tools preserved)\n";
+	return true;
+}
+
+static bool RunTest45()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 45: Opt-In Session Text Delta Contract      ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_stream_test");
+	DeleteFolderDeep(root);
+	RealizeDirectory(root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	auto make_workspace = [&](const String& name) {
+		String path = AppendFileName(root, name);
+		RealizeDirectory(path);
+		return path;
+	};
+	auto configure = [](AgentConfig& config, const String& workspace) {
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "fake/stream";
+		config.max_steps = 4;
+	};
+	OpenAiCompatibleProvider default_adapter;
+	Vector<Tool*> empty_tools;
+	check(!default_adapter.GetOptions("fake/stream", empty_tools).stream,
+	      "OpenAiCompatibleProvider remains non-streaming by default");
+
+	// Ordered deltas are transient; the persisted conversation contains only the final assistant message.
+	{
+		String workspace = make_workspace("ordered-workspace");
+		String catalog = AppendFileName(root, "ordered-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "ordered";
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Ordered streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "stream ordered", error);
+		bool ready = sent && WaitForStreamState(runtime, id, provider, "ready");
+		check(ready, "ordered stream completes");
+		auto events = log.Snapshot();
+		check(events.size() == 3, "ordered stream has two deltas and one terminal event");
+		if(events.size() == 3) {
+			check(events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
+			      events[0].text == "first-delta", "first ordered delta has sequence zero");
+			check(events[1].kind == AgentSessionStreamKind::TEXT_DELTA && events[1].sequence == 1 &&
+			      events[1].text == "second-delta", "second ordered delta follows the first");
+			check(events[2].kind == AgentSessionStreamKind::COMPLETE && events[2].sequence == 2 &&
+			      events[0].turn_id == events[2].turn_id && events[0].session_id == id,
+			      "completion follows deltas in the same session turn");
+		}
+		Conversation conversation;
+		AgentSession saved;
+		check(runtime.GetConversation(id, conversation) &&
+		      ConversationHasMessage(conversation, "assistant", "ordered final response"),
+		      "completed conversation contains authoritative final response");
+		check(runtime.GetConversation(id, conversation) &&
+		      !ConversationHasMessage(conversation, "assistant", "first-delta") &&
+		      !ConversationHasMessage(conversation, "assistant", "second-delta"),
+		      "stream deltas are not duplicated into conversation messages");
+		check(SessionStore::Load(workspace, id, saved) &&
+		      ConversationHasMessage(saved.conversation, "assistant", "ordered final response"),
+		      "final snapshot remains persisted in SessionStore");
+		runtime.Shutdown();
+	}
+
+	// Two independent sessions interleave their chunks while retaining per-turn sequence numbers.
+	{
+		String workspace_a = make_workspace("interleave-a");
+		String workspace_b = make_workspace("interleave-b");
+		String catalog = AppendFileName(root, "interleave-catalog.json");
+		auto gate = std::make_shared<StreamInterleaveGate>();
+		StreamingMockProvider provider_a, provider_b;
+		provider_a.label = "A";
+		provider_a.mode = StreamingMockProvider::INTERLEAVED;
+		provider_a.gate = gate;
+		provider_b.label = "B";
+		provider_b.mode = StreamingMockProvider::INTERLEAVED;
+		provider_b.gate = gate;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Session A" ? static_cast<LlmProvider*>(&provider_a)
+			                                 : static_cast<LlmProvider*>(&provider_b);
+		}, AgentSessionToolPolicy::NO_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config_a, config_b;
+		configure(config_a, workspace_a);
+		configure(config_b, workspace_b);
+		String id_a, id_b, error;
+		bool created_a = runtime.Create("Session A", config_a, id_a, error);
+		bool created_b = created_a && runtime.Create("Session B", config_b, id_b, error);
+		bool sent_a = created_b && runtime.Send(id_a, "prompt A", error);
+		bool sent_b = sent_a && runtime.Send(id_b, "prompt B", error);
+		bool ready_a = sent_b && WaitForStreamState(runtime, id_a, provider_a, "ready");
+		bool ready_b = ready_a && WaitForStreamState(runtime, id_b, provider_b, "ready");
+		check(ready_b, "interleaved sessions both complete");
+		auto events = log.Snapshot();
+		check(events.size() == 6, "two sessions each emit two deltas and one terminal");
+		if(events.size() == 6) {
+			check(events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[1].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[0].session_id != events[1].session_id &&
+			      events[0].text.Find("delta-1") >= 0 && events[1].text.Find("delta-1") >= 0,
+			      "first chunks from both sessions interleave");
+			check(events[2].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[3].kind == AgentSessionStreamKind::TEXT_DELTA &&
+			      events[2].text.Find("delta-2") >= 0 && events[3].text.Find("delta-2") >= 0,
+			      "second chunks are emitted only after both first chunks");
+		}
+		Vector<int64> sequences_a, sequences_b;
+		String turn_a, turn_b;
+		int terminal_a = 0, terminal_b = 0;
+		for(const AgentSessionStreamEvent& event : events) {
+			if(event.session_id == id_a) {
+				sequences_a.Add(event.sequence);
+				if(turn_a.IsEmpty()) turn_a = event.turn_id;
+				check(event.turn_id == turn_a, "session A keeps one turn id");
+				terminal_a += event.kind == AgentSessionStreamKind::COMPLETE;
+			}
+			else if(event.session_id == id_b) {
+				sequences_b.Add(event.sequence);
+				if(turn_b.IsEmpty()) turn_b = event.turn_id;
+				check(event.turn_id == turn_b, "session B keeps one turn id");
+				terminal_b += event.kind == AgentSessionStreamKind::COMPLETE;
+			}
+			else
+				check(false, "stream event is associated with a known session");
+		}
+		check(sequences_a.GetCount() == 3 && sequences_a[0] == 0 && sequences_a[1] == 1 &&
+		      sequences_a[2] == 2 && terminal_a == 1, "session A sequence is monotonic");
+		check(sequences_b.GetCount() == 3 && sequences_b[0] == 0 && sequences_b[1] == 1 &&
+		      sequences_b[2] == 2 && terminal_b == 1, "session B sequence is monotonic");
+		check(turn_a != turn_b, "interleaved sessions receive distinct turn ids");
+		Conversation conversation_a, conversation_b;
+		check(runtime.GetConversation(id_a, conversation_a) &&
+		      ConversationHasMessage(conversation_a, "assistant", "A final response"),
+		      "session A final snapshot is complete");
+		check(runtime.GetConversation(id_b, conversation_b) &&
+		      ConversationHasMessage(conversation_b, "assistant", "B final response"),
+		      "session B final snapshot is complete");
+		runtime.Shutdown();
+	}
+
+	// Partial output remains an event only when a provider fails; it is not persisted as a final answer.
+	{
+		String workspace = make_workspace("partial-error");
+		String catalog = AppendFileName(root, "partial-error-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "error";
+		provider.mode = StreamingMockProvider::PARTIAL_ERROR;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Partial stream error", config, id, error);
+		bool sent = created && runtime.Send(id, "fail after partial", error);
+		bool errored = sent && WaitForStreamState(runtime, id, provider, "error");
+		check(errored, "partial provider failure reaches terminal error state");
+		auto events = log.Snapshot();
+		check(events.size() == 2 && events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[0].sequence == 0 && events[0].text == "partial-before-error" &&
+		      events[1].kind == AgentSessionStreamKind::ERROR && events[1].sequence == 1 &&
+		      !events[1].error.IsEmpty(), "partial delta is followed by one sequenced error");
+		Conversation conversation;
+		check(runtime.GetConversation(id, conversation) && conversation.GetPath().GetCount() == 1 &&
+		      !ConversationHasMessage(conversation, "assistant", "partial-before-error"),
+		      "partial error text is not duplicated into persisted conversation");
+		runtime.Shutdown();
+	}
+
+	// Pause cancels a provider blocked after emitting a partial delta.
+	{
+		String workspace = make_workspace("pause-cancel");
+		String catalog = AppendFileName(root, "pause-cancel-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "pause";
+		provider.mode = StreamingMockProvider::BLOCK_FOR_CANCEL;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Pause streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "pause while streaming", error);
+		int64 deadline = msecs() + 5000;
+		while(sent && !provider.started.load() && msecs() < deadline)
+			Sleep(5);
+		bool paused = provider.started.load() && runtime.Pause(id, error);
+		bool stopped = paused && WaitForStreamState(runtime, id, provider, "paused");
+		check(stopped, "Pause cancels the blocked streaming turn");
+		auto events = log.Snapshot();
+		check(events.size() == 2 && events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[0].sequence == 0 && events[1].kind == AgentSessionStreamKind::CANCELLED &&
+		      events[1].sequence == 1 && events[0].turn_id == events[1].turn_id,
+		      "cancel terminal follows the partial delta in the same turn");
+		runtime.Shutdown();
+	}
+
+	// Shutdown joins the worker and guarantees there are no later stream callbacks.
+	{
+		String workspace = make_workspace("shutdown-cancel");
+		String catalog = AppendFileName(root, "shutdown-cancel-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "shutdown";
+		provider.mode = StreamingMockProvider::BLOCK_FOR_CANCEL;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Shutdown streaming", config, id, error);
+		bool sent = created && runtime.Send(id, "shutdown while streaming", error);
+		int64 deadline = msecs() + 5000;
+		while(sent && !provider.started.load() && msecs() < deadline)
+			Sleep(5);
+		bool started = provider.started.load();
+		runtime.Shutdown();
+		auto events = log.Snapshot();
+		int count_after_shutdown = (int)events.size();
+		Sleep(50);
+		check(started && events.size() == 2 &&
+		      events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
+		      events[1].kind == AgentSessionStreamKind::CANCELLED,
+		      "Shutdown cancels and joins the active stream with a terminal event");
+		check((int)log.Snapshot().size() == count_after_shutdown,
+		      "no stream callback arrives after Shutdown returns");
+	}
+
+	// NO_TOOLS still blocks unsolicited tool calls when text deltas are opted in.
+	{
+		String workspace = make_workspace("stream-no-tools");
+		String catalog = AppendFileName(root, "stream-no-tools-catalog.json");
+		String marker = AppendFileName(workspace, "unapproved-stream-shell.txt");
+		ToolPolicyMockProvider provider;
+		AddUnsolicitedShellScript(provider, marker);
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("No tools while streaming", config, id, error);
+		bool no_tools = created && CheckNoToolsTurn(runtime, id, provider, marker, String(), "Streaming no-tools");
+		auto events = log.Snapshot();
+		check(no_tools && events.size() == 2 &&
+		      events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
+		      events[1].kind == AgentSessionStreamKind::COMPLETE && events[1].sequence == 1,
+		      "streaming policy does not bypass NO_TOOLS");
+		runtime.Shutdown();
+	}
+
+	// Default runtime/provider behavior remains non-streaming and tool-enabled.
+	{
+		String workspace = make_workspace("default-compatibility");
+		String catalog = AppendFileName(root, "default-compatibility-catalog.json");
+		ToolPolicyMockProvider provider;
+		provider.script.Add(MakeContentResponse("Legacy non-streaming response."));
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; });
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Default compatibility", config, id, error);
+		bool sent = created && runtime.Send(id, "legacy mode", error);
+		bool ready = sent && WaitForRuntimeReady(runtime, id, provider, 1);
+		Vector<int> tool_counts = provider.ToolCounts();
+		Vector<String> tool_names = provider.FirstToolNames();
+		Vector<String> expected_names;
+		expected_names.Add("shell");
+		expected_names.Add("file_read");
+		expected_names.Add("file_write");
+		expected_names.Add("file_edit");
+		expected_names.Add("list_dir");
+		check(ready && provider.StreamCalls() == 0 && log.Snapshot().empty(),
+		      "default runtime continues using non-streaming provider calls");
+		check(tool_counts.GetCount() == 1 && tool_counts[0] == 5 && tool_names.GetCount() == 5,
+		      "default runtime still advertises all five standard tools");
+		for(int i = 0; i < min(tool_names.GetCount(), expected_names.GetCount()); i++)
+			check(tool_names[i] == expected_names[i], "default tool name/order remains compatible");
+		OpenAiCompatibleProvider adapter;
+		check(!adapter.GetOptions("fake/stream", empty_tools).stream,
+		      "OpenAiCompatibleProvider stream option remains off by default");
+		runtime.Shutdown();
+	}
+
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 45 PASSED (delta ordering/interleaving, error, cancel/shutdown, no-tools, non-streaming compatibility)\n";
+	return success;
+}
+
+// Archive flag, accessed/modified timestamps, injected clock and catalog backward
+// compatibility of AgentSessionRuntime (SI issue 2, SweAgentTui thread list).
+static bool RunTest46()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 46: Session Archive and Timestamps          ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_archive_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/archive";
+	config.max_steps = 2;
+	ToolPolicyMockProvider provider;
+	provider.script.Add(MakeContentResponse("archive test reply"));
+	std::atomic<int64> now{1000};
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Now() == 1000, "the injected clock is used");
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Beta", config, b, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.created == 1000 && info.modified == 1000 &&
+		      info.accessed == 1000 && !info.archived,
+		      "a new session has created = modified = accessed from the clock and is not archived");
+		now = 2000;
+		check(runtime.MarkAccessed(a, error) && runtime.GetInfo(a, info) &&
+		      info.accessed == 2000 && info.modified == 1000 && info.created == 1000,
+		      "MarkAccessed sets only accessed");
+		check(!runtime.MarkAccessed("no-such-session", error), "MarkAccessed rejects an unknown id");
+		now = 3000;
+		check(runtime.Send(b, "hello", error) && WaitForRuntimeReady(runtime, b, provider, 1),
+		      "a fake turn completes");
+		check(runtime.GetInfo(b, info) && info.modified == 3000 && info.created == 1000 &&
+		      info.accessed == 1000,
+		      "a new message sets modified, not accessed");
+		now = 4000;
+		check(runtime.Archive(a, error) && runtime.GetInfo(a, info) && info.archived,
+		      "Archive sets the flag");
+		check(runtime.Archive(a, error), "archiving an archived session is a no-op");
+		check(!runtime.Archive("no-such-session", error) && !runtime.Restore("no-such-session", error),
+		      "Archive and Restore reject an unknown id");
+		Vector<AgentSessionInfo> all = runtime.List(), visible = runtime.List(false);
+		check(all.GetCount() == 2 && visible.GetCount() == 1 && visible[0].id == b,
+		      "List() keeps archived sessions and List(false) hides them");
+		check(info.modified == 1000 && info.accessed == 2000, "archiving keeps modified and accessed");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.archived && info.accessed == 2000 &&
+		      info.modified == 1000 && info.created == 1000,
+		      "archived flag and timestamps survive a catalog reload");
+		check(runtime.List(false).GetCount() == 1, "a reloaded archived session stays hidden");
+		check(runtime.Restore(a, error) && runtime.GetInfo(a, info) && !info.archived &&
+		      runtime.List(false).GetCount() == 2,
+		      "Restore brings an archived session back");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before the archived/accessed/modified fields existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		session.Add("created", 500);
+		session.Add("updated", 600);
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && !info.archived && info.modified == 0 &&
+		      info.accessed == 0 && info.created == 500 && info.updated == 600 &&
+		      runtime.List(false).GetCount() == 1,
+		      "an old catalog loads with archived = false and zero accessed/modified");
+		check(runtime.Archive("old-session", error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["archived"] == true,
+		      "the archived flag is written to the catalog");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 46 PASSED\n";
+	return success;
+}
+
+// Session rename (SI issue 1) and workspace link of AgentSessionRuntime
+// (SweAgentTui thread view 'n' and 'w').
+class HoldingMockProvider : public LlmProvider {
+public:
+	std::atomic<bool> hold{true};
+	std::atomic<bool> entered{false};
+	std::atomic<bool>* cancel = nullptr;
+	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&, ChatMessage& response) override
+	{
+		entered.store(true);
+		while(hold.load() && !(cancel && cancel->load()))
+			Sleep(2);
+		if(cancel && cancel->load())
+			return false;
+		response = MakeContentResponse("held reply");
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	void SetCancelToken(std::atomic<bool>* token) override { cancel = token; }
+};
+
+static bool RunTest47()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 47: Session Rename and Workspace Link       ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_rename_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	SaveFile(AppendFileName(repo, "linked-marker.txt"), "x");
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/rename";
+	config.max_steps = 3;
+	ToolPolicyMockProvider provider;
+	provider.script.Add(MakeContentResponse("rename test reply"));
+	HoldingMockProvider held;
+	std::atomic<int64> now{1000};
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Held" ? static_cast<LlmProvider*>(&held) : static_cast<LlmProvider*>(&provider);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Held", config, b, error),
+		      "two sessions are created");
+		check(runtime.Send(a, "hello", error) && WaitForRuntimeReady(runtime, a, provider, 1),
+		      "a fake turn completes before the rename");
+		int notified = 0;
+		runtime.WhenChanged = [&](const String& id) { if(id == a) notified++; };
+		now = 2000;
+		AgentSessionInfo info;
+		check(runtime.Rename(a, "  Renamed thread  ", error) && runtime.GetInfo(a, info) &&
+		      info.name == "Renamed thread" && info.updated == 2000 && info.modified == 2000 && info.created == 1000,
+		      "Rename trims the name and sets updated and modified (Last Modified)");
+		now = 2500;
+		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) &&
+		      info.updated == 2000 && info.modified == 2000,
+		      "renaming to the same name keeps the times");
+		check(notified == 1, "Rename notifies once");
+		Conversation conversation;
+		bool kept = runtime.GetConversation(a, conversation);
+		bool has_reply = false;
+		for(int id : conversation.GetPath())
+			has_reply |= conversation.Get(id).content == "rename test reply";
+		check(kept && has_reply && info.workspace_dir == workspace && info.model_name == "test/rename",
+		      "Rename keeps the conversation, workspace and model");
+		error.Clear();
+		check(!runtime.Rename(a, "   ", error) && !error.IsEmpty(), "an empty name is rejected");
+		check(!runtime.Rename(a, String('x', AgentSessionRuntime::MAX_SESSION_NAME + 1), error),
+		      "a name over the limit is rejected");
+		check(runtime.Rename(a, String('y', AgentSessionRuntime::MAX_SESSION_NAME), error),
+		      "a name at the limit is accepted");
+		check(!runtime.Rename(a, "two\nlines", error), "a name with a control character is rejected");
+		check(!runtime.Rename("no-such-session", "Name", error), "an unknown session is rejected");
+		check(runtime.Rename(b, "Renamed thread", error), "duplicate names are allowed");
+		check(runtime.Rename(a, "Renamed thread", error) && runtime.GetInfo(a, info) && info.name == "Renamed thread" &&
+		      info.modified == 2500,
+		      "renaming back works and sets modified");
+
+		// Workspace link.
+		check(runtime.GetInfo(a, info) && info.linked_workspace.IsEmpty(), "a new session has no linked workspace");
+		now = 3000;
+		check(runtime.LinkWorkspace(a, repo + "/", error) && runtime.GetInfo(a, info) &&
+		      info.linked_workspace == repo && info.workspace_dir == workspace && info.updated == 3000,
+		      "LinkWorkspace records the folder and keeps the storage workspace");
+		check(!runtime.LinkWorkspace(a, AppendFileName(root, "missing"), error) &&
+		      runtime.GetInfo(a, info) && info.linked_workspace == repo,
+		      "a missing folder is rejected and the link is kept");
+		check(!runtime.LinkWorkspace("no-such-session", repo, error), "linking an unknown session is rejected");
+
+		// A running session can be renamed but not linked.
+		check(runtime.Send(b, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		check(held.entered.load() && runtime.GetInfo(b, info) && info.status == "running", "the held session runs");
+		check(runtime.Rename(b, "Held", error) && runtime.GetInfo(b, info) && info.name == "Held",
+		      "a running session can be renamed");
+		error.Clear();
+		check(!runtime.LinkWorkspace(b, repo, error) && error.Find("idle") >= 0,
+		      "a running session cannot be linked");
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(b, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.LinkWorkspace(b, repo, error) && runtime.LinkWorkspace(b, "", error) &&
+		      runtime.GetInfo(b, info) && info.linked_workspace.IsEmpty(),
+		      "an idle session can be linked and unlinked");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.name == "Renamed thread" && info.linked_workspace == repo &&
+		      info.modified == 2500,
+		      "the name, its modified time and the linked workspace survive a catalog reload");
+		check(ParseJSON(LoadFile(catalog))["sessions"][0]["linked_workspace"] == repo,
+		      "linked_workspace is written to the catalog");
+		runtime.Shutdown();
+	}
+	{
+		// Tools of a linked session run in the linked folder.
+		String tools_catalog = AppendFileName(root, "tools-sessions.json");
+		ToolPolicyMockProvider tool_provider;
+		tool_provider.script.Add(MakeToolCallResponse("list-1", "list_dir", "{\"path\":\".\"}"));
+		tool_provider.script.Add(MakeContentResponse("listed"));
+		AgentSessionRuntime runtime(tools_catalog, [&](const AgentSessionInfo&) { return &tool_provider; });
+		String id;
+		bool made = runtime.Create("Tools", config, id, error);
+		check(made && runtime.LinkWorkspace(id, repo, error) && runtime.Send(id, "list", error) &&
+		      WaitForRuntimeReady(runtime, id, tool_provider, 2), "a linked session runs a tool turn");
+		Conversation conversation;
+		runtime.GetConversation(id, conversation);
+		String observation;
+		for(int message_id : conversation.GetPath())
+			if(conversation.Get(message_id).role == "tool")
+				observation = conversation.Get(message_id).content;
+		check(observation.Find("linked-marker.txt") >= 0, "the tool ran in the linked folder");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before linked_workspace existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.linked_workspace.IsEmpty() && info.name == "Old",
+		      "an old catalog loads with no linked workspace");
+		check(info.modified == 0, "an old catalog entry has no modified time");
+		check(runtime.Rename("old-session", "New", error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["name"] == "New" &&
+		      runtime.GetInfo("old-session", info) && info.modified > 0 &&
+		      (int64)ParseJSON(LoadFile(old_catalog))["sessions"][0]["modified"] == info.modified,
+		      "a rename of an old catalog entry is written with its modified time");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 47 PASSED\n";
+	return success;
+}
+
+static bool RunTest48()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 48: Session Model and Thinking Effort       ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_effort_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/effort";
+	config.thinking_effort = 2;
+	config.max_steps = 3;
+	ToolPolicyMockProvider provider;
+	HoldingMockProvider held;
+	String a, b, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return info.name == "Held" ? static_cast<LlmProvider*>(&held) : static_cast<LlmProvider*>(&provider);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		AgentConfig no_model = config;
+		no_model.model_name.Clear();
+		error.Clear();
+		check(!runtime.Create("NoModel", no_model, a, error) && error.Find("model") >= 0,
+		      "a session without a model is rejected");
+		check(runtime.Create("Alpha", config, a, error) && runtime.Create("Held", config, b, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(a, info) && info.thinking_effort == 2, "Create takes the config's thinking effort");
+		check(runtime.SetThinkingEffort(a, 3, error) && runtime.GetInfo(a, info) && info.thinking_effort == 3,
+		      "SetThinkingEffort changes an idle session");
+		check(runtime.SetThinkingEffort(a, 0, error) && runtime.GetInfo(a, info) && info.thinking_effort == 0,
+		      "0 returns to the model default");
+		error.Clear();
+		check(!runtime.SetThinkingEffort(a, 4, error) && !error.IsEmpty() &&
+		      !runtime.SetThinkingEffort(a, -1, error), "out-of-range levels are rejected");
+		check(!runtime.SetThinkingEffort("no-such-session", 1, error), "an unknown session is rejected");
+		check(runtime.SetModel(a, "test/other", error) && runtime.GetInfo(a, info) && info.model_name == "test/other",
+		      "SetModel changes an idle session's model");
+		check(runtime.Send(b, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		error.Clear();
+		check(held.entered.load() && !runtime.SetThinkingEffort(b, 1, error) && error.Find("running") >= 0,
+		      "a running session's effort cannot be changed");
+		check(!runtime.SetModel(b, "test/other", error), "a running session's model cannot be changed");
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(b, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.SetThinkingEffort(b, 1, error), "the idle session's effort can change");
+		check(runtime.SetThinkingEffort(a, 3, error), "effort set before reload");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo ia, ib;
+		check(runtime.GetInfo(a, ia) && ia.thinking_effort == 3 && ia.model_name == "test/other" &&
+		      runtime.GetInfo(b, ib) && ib.thinking_effort == 1,
+		      "effort and model survive a catalog reload");
+		Value saved = ParseJSON(LoadFile(catalog));
+		check(saved["sessions"][0]["thinking_effort"] == 3, "thinking_effort is written to the catalog");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before thinking_effort existed.
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap session;
+		session.Add("id", "old-session");
+		session.Add("name", "Old");
+		session.Add("workspace_dir", workspace);
+		session.Add("provider_endpoint", config.provider_endpoint);
+		session.Add("model_name", config.model_name);
+		session.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(session);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.thinking_effort == 0,
+		      "an old catalog loads with the model default effort");
+		check(runtime.SetThinkingEffort("old-session", 2, error) &&
+		      ParseJSON(LoadFile(old_catalog))["sessions"][0]["thinking_effort"] == 2,
+		      "the effort of an old catalog entry is written");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 48 PASSED\n";
+	return success;
+}
+
+static String ShellArgs(const String& command)
+{
+	ValueMap args;
+	args.Add("command", command);
+	return AsJSON(Value(args));
+}
+
+static bool WaitForToolApproval(AgentSessionRuntime& runtime, const String& id, AgentToolApproval& approval)
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		if(runtime.GetToolApproval(id, approval))
+			return true;
+		Sleep(2);
+	}
+	return false;
+}
+
+static String LastToolObservation(AgentSessionRuntime& runtime, const String& id)
+{
+	Conversation conversation;
+	runtime.GetConversation(id, conversation);
+	String observation;
+	for(int message_id : conversation.GetPath())
+		if(conversation.Get(message_id).role == "tool")
+			observation = conversation.Get(message_id).content;
+	return observation;
+}
+
+static bool RunTest49()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 49: Tool Approvals (APPROVED_TOOLS)         ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_tool_approval_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/approvals";
+	config.max_steps = 4;
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "Deny", "Once", "Session", "Yolo", "Pause", "Shutdown" })
+		providers.Add(name);
+	providers.Get("Deny").script.Add(MakeToolCallResponse("deny-1", "shell", ShellArgs("echo no > denied.txt")));
+	providers.Get("Deny").script.Add(MakeContentResponse("denied, stopping"));
+	providers.Get("Once").script.Add(MakeToolCallResponse("once-1", "shell", ShellArgs("echo yes > once.txt")));
+	providers.Get("Once").script.Add(MakeToolCallResponse("once-2", "list_dir", "{\"path\":\".\"}"));
+	providers.Get("Once").script.Add(MakeContentResponse("ran once"));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-1", "shell", ShellArgs("echo 1 > s1.txt")));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-2", "shell", ShellArgs("echo 2 > s2.txt")));
+	providers.Get("Session").script.Add(MakeToolCallResponse("session-3", "file_write",
+		"{\"path\":\"w.txt\",\"content\":\"x\"}"));
+	providers.Get("Session").script.Add(MakeContentResponse("session done"));
+	providers.Get("Yolo").script.Add(MakeToolCallResponse("yolo-1", "shell", ShellArgs("echo y > yolo.txt")));
+	providers.Get("Yolo").script.Add(MakeContentResponse("yolo done"));
+	providers.Get("Pause").script.Add(MakeToolCallResponse("pause-1", "shell", ShellArgs("echo p > paused.txt")));
+	providers.Get("Shutdown").script.Add(MakeToolCallResponse("shut-1", "shell", ShellArgs("echo s > shutdown.txt")));
+	String error;
+	String deny, once, session, yolo, paused;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS);
+		check(runtime.GetToolPolicy() == AgentSessionToolPolicy::APPROVED_TOOLS, "the policy is APPROVED_TOOLS");
+		std::atomic<int> requests{0};
+		runtime.WhenToolApproval = [&](const AgentToolApproval&) { requests.fetch_add(1); };
+		AgentSessionInfo info;
+		check(runtime.Create("Deny", config, deny, error) && runtime.GetInfo(deny, info) &&
+		      info.approval_mode == "confirm", "a new session takes AgentConfig::mode (confirm)");
+
+		// Deny: the command does not run and the model gets the denial.
+		AgentToolApproval approval;
+		check(runtime.Send(deny, "run it", error) && WaitForToolApproval(runtime, deny, approval),
+		      "a shell call waits for approval");
+		check(approval.tool == "shell" && approval.request_id == "deny-1" &&
+		      approval.summary == "echo no > denied.txt" && approval.directory == workspace &&
+		      approval.session_id == deny && requests.load() == 1,
+		      "the request names the tool, command and directory");
+		check(runtime.GetInfo(deny, info) && info.status == "running", "the waiting session is running");
+		Sleep(50);
+		check(!FileExists(AppendFileName(workspace, "denied.txt")), "nothing runs while waiting");
+		error.Clear();
+		check(!runtime.DecideToolApproval(deny, "other-id", AgentToolDecision::APPROVE_ONCE, error) && !error.IsEmpty(),
+		      "a decision for another request is rejected");
+		check(runtime.DecideToolApproval(deny, "deny-1", AgentToolDecision::DENY, error), "deny is accepted");
+		check(!runtime.DecideToolApproval(deny, "deny-1", AgentToolDecision::APPROVE_ONCE, error),
+		      "a request is decided only once");
+		check(WaitForRuntimeReady(runtime, deny, providers.Get("Deny"), 2), "the denied turn completes");
+		check(!FileExists(AppendFileName(workspace, "denied.txt")), "a denied command is not run");
+		check(LastToolObservation(runtime, deny) == Agent::DENIED_OBSERVATION, "the model gets the denial");
+		check(!runtime.GetToolApproval(deny, approval), "no request is left after the decision");
+
+		// Approve once: it runs in the linked workspace; list_dir needs no approval.
+		check(runtime.Create("Once", config, once, error) && runtime.LinkWorkspace(once, repo, error),
+		      "a linked session is created");
+		check(runtime.Send(once, "run it", error) && WaitForToolApproval(runtime, once, approval) &&
+		      approval.directory == repo, "the request shows the linked workspace");
+		check(runtime.DecideToolApproval(once, approval.request_id, AgentToolDecision::APPROVE_ONCE, error) &&
+		      WaitForRuntimeReady(runtime, once, providers.Get("Once"), 3), "the approved turn completes");
+		check(FileExists(AppendFileName(repo, "once.txt")) && !FileExists(AppendFileName(workspace, "once.txt")),
+		      "an approved command runs in the linked workspace");
+		check(requests.load() == 2 && LastToolObservation(runtime, once).Find("once.txt") >= 0,
+		      "list_dir runs without approval");
+
+		// Approve for the session: later shell calls run without asking, file_write still asks.
+		check(runtime.Create("Session", config, session, error) && runtime.Send(session, "run", error) &&
+		      WaitForToolApproval(runtime, session, approval), "the first shell call asks");
+		check(runtime.DecideToolApproval(session, approval.request_id, AgentToolDecision::APPROVE_FOR_SESSION, error),
+		      "approve for the session is accepted");
+		check(WaitForToolApproval(runtime, session, approval) && approval.tool == "file_write" &&
+		      approval.summary == "w.txt", "the second shell call does not ask; file_write does");
+		check(FileExists(AppendFileName(workspace, "s1.txt")) && FileExists(AppendFileName(workspace, "s2.txt")),
+		      "both approved shell commands ran");
+		check(runtime.DecideToolApproval(session, approval.request_id, AgentToolDecision::DENY, error) &&
+		      WaitForRuntimeReady(runtime, session, providers.Get("Session"), 4) &&
+		      !FileExists(AppendFileName(workspace, "w.txt")), "a denied file_write does not write");
+
+		// Yolo: no request at all.
+		AgentConfig yolo_config = config;
+		yolo_config.mode = "yolo";
+		int before = requests.load();
+		check(runtime.Create("Yolo", yolo_config, yolo, error) && runtime.GetInfo(yolo, info) &&
+		      info.approval_mode == "yolo", "a yolo session is created");
+		check(runtime.Send(yolo, "run", error) && WaitForRuntimeReady(runtime, yolo, providers.Get("Yolo"), 2) &&
+		      FileExists(AppendFileName(workspace, "yolo.txt")) && requests.load() == before,
+		      "yolo runs the command without asking");
+
+		// Pause while waiting denies the call.
+		check(runtime.Create("Pause", config, paused, error) && runtime.Send(paused, "run", error) &&
+		      WaitForToolApproval(runtime, paused, approval), "the pause session waits");
+		check(runtime.Pause(paused, error), "pause is accepted while waiting");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(paused, info) && info.status == "paused"))
+			Sleep(2);
+		check(info.status == "paused" && !FileExists(AppendFileName(workspace, "paused.txt")) &&
+		      !runtime.GetToolApproval(paused, approval), "a paused request is denied and not run");
+
+		// SetApprovalMode switches a session.
+		check(runtime.SetApprovalMode(deny, "yolo", error) && runtime.GetInfo(deny, info) && info.approval_mode == "yolo" &&
+		      !runtime.SetApprovalMode(deny, " ", error) && !runtime.SetApprovalMode("missing", "yolo", error),
+		      "SetApprovalMode sets the mode and rejects empty modes and unknown sessions");
+		check(runtime.SetApprovalMode(deny, "confirm", error), "the mode switches back");
+
+		// Shutdown while waiting returns and does not run the command.
+		String shut;
+		check(runtime.Create("Shutdown", config, shut, error) && runtime.Send(shut, "run", error) &&
+		      WaitForToolApproval(runtime, shut, approval), "the shutdown session waits");
+		int64 t0 = msecs();
+		runtime.Shutdown();
+		check(msecs() - t0 < 5000 && !FileExists(AppendFileName(workspace, "shutdown.txt")),
+		      "shutdown ends a waiting call without running it");
+	}
+	{
+		ToolPolicyMockProvider unused;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo(yolo, info) && info.approval_mode == "yolo" &&
+		      runtime.GetInfo(deny, info) && info.approval_mode == "confirm",
+		      "approval modes survive a catalog reload");
+		runtime.Shutdown();
+	}
+	{
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap item;
+		item.Add("id", "old-session");
+		item.Add("name", "Old");
+		item.Add("workspace_dir", workspace);
+		item.Add("provider_endpoint", config.provider_endpoint);
+		item.Add("model_name", config.model_name);
+		item.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(item);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		ToolPolicyMockProvider unused;
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.approval_mode == "confirm",
+		      "an old catalog loads with approvals on (confirm)");
+		runtime.Shutdown();
+	}
+	{
+		// Without a gate (STANDARD_TOOLS) tools run as before, whatever the mode.
+		String std_catalog = AppendFileName(root, "standard.json");
+		ToolPolicyMockProvider provider;
+		provider.script.Add(MakeToolCallResponse("std-1", "shell", ShellArgs("echo s > standard.txt")));
+		provider.script.Add(MakeContentResponse("standard done"));
+		AgentSessionRuntime runtime(std_catalog, [&](const AgentSessionInfo&) { return &provider; });
+		String id;
+		check(runtime.Create("Standard", config, id, error) && runtime.Send(id, "run", error) &&
+		      WaitForRuntimeReady(runtime, id, provider, 2) && FileExists(AppendFileName(workspace, "standard.txt")),
+		      "STANDARD_TOOLS runs shell calls without a gate");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 49 PASSED\n";
+	return success;
+}
+
+// Records every request (messages and tool names) and answers from a script.
+class RecordingMockProvider : public LlmProvider {
+public:
+	Vector<ChatMessage> script;
+	int prompt_tokens = 100, completion_tokens = 10;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String&, ChatMessage& response) override
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		Vector<ChatMessage>& m = requests_.Add();
+		m = clone(messages);
+		Vector<String>& names = tools_.Add();
+		for(const Tool *tool : tools)
+			names.Add(tool->GetName());
+		int call = next_++;
+		if(call >= script.GetCount())
+			return false;
+		response = script[call];
+		usage_.prompt_tokens = prompt_tokens;
+		usage_.completion_tokens = completion_tokens;
+		usage_.total_tokens = prompt_tokens + completion_tokens;
+		return true;
+	}
+	bool ChatCompletion(const Vector<ChatMessage>&, const String&, String&) override { return false; }
+	bool LoadApiKey() override { return true; }
+	Vector<String> GetAllowedModels() override { return Vector<String>(); }
+	GenerationUsage GetLastUsage() const override { return usage_; }
+	int Calls() const { std::lock_guard<std::mutex> lock(mutex_); return requests_.GetCount(); }
+	Vector<ChatMessage> Request(int i) const { std::lock_guard<std::mutex> lock(mutex_); return clone(requests_[i]); }
+	Vector<String> Tools(int i) const { std::lock_guard<std::mutex> lock(mutex_); return clone(tools_[i]); }
+
+private:
+	mutable std::mutex mutex_;
+	int next_ = 0;
+	Array<Vector<ChatMessage>> requests_;
+	Array<Vector<String>> tools_;
+	GenerationUsage usage_;
+};
+
+static bool WaitForIdle(AgentSessionRuntime& runtime, const String& id, const String& status = "ready")
+{
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline) {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(id, info) && info.status == status)
+			return true;
+		Sleep(5);
+	}
+	return false;
+}
+
+static String RequestText(const Vector<ChatMessage>& messages)
+{
+	String out;
+	for(const ChatMessage& m : messages)
+		out << m.GetRoleName() << ": " << m.content << "\n";
+	return out;
+}
+
+static bool RunTest50()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 50: Compaction, agent modes, user shell     ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_compact_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String repo = AppendFileName(root, "repo");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(repo);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/compact";
+	config.max_steps = 4;
+	ArrayMap<String, RecordingMockProvider> providers;
+	providers.Add("Compact");
+	providers.Add("Modes");
+	providers.Add("Shell");
+	providers.Add("Empty");
+	RecordingMockProvider& cp = providers.Get("Compact");
+	cp.script.Add(MakeContentResponse("first answer"));
+	cp.script.Add(MakeContentResponse("## Goal\n- SUMMARY-ONE"));
+	cp.script.Add(MakeContentResponse("second answer"));
+	cp.script.Add(MakeContentResponse("## Goal\n- SUMMARY-TWO"));
+	RecordingMockProvider& mp = providers.Get("Modes");
+	for(int i = 0; i < 4; i++)
+		mp.script.Add(MakeContentResponse("mode answer " + AsString(i)));
+	RecordingMockProvider& sp = providers.Get("Shell");
+	sp.script.Add(MakeContentResponse("after shell"));
+	String error, compact, modes, shell, empty;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		Vector<String> streamed;
+		std::mutex stream_mutex;
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& e) {
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			if(e.kind == AgentSessionStreamKind::TEXT_DELTA) streamed.Add(e.text);
+		};
+		AgentSessionInfo info;
+
+		// Compaction: a request without tools whose answer becomes the start of the context.
+		check(runtime.Create("Compact", config, compact, error), "the compaction session is created");
+		check(runtime.Send(compact, "first question", error) && WaitForIdle(runtime, compact) && cp.Calls() == 1,
+		      "the first turn completes");
+		check(runtime.Compact(compact, error), "Compact is accepted on an idle session");
+		check(WaitForIdle(runtime, compact) && cp.Calls() == 2, "the compaction request runs and the session is ready");
+		Vector<ChatMessage> request = cp.Request(1);
+		check(cp.Tools(1).IsEmpty(), "the compaction request sends no tools");
+		check(request.GetCount() == 4 && request[1].content == "first question" && request[2].content == "first answer" &&
+		      request[3].role == MessageRole::USER && request[3].content == Agent::CompactionPrompt(),
+		      "the compaction request is the context plus the summary instruction: " + RequestText(request));
+		{
+			std::lock_guard<std::mutex> lock(stream_mutex);
+			check(Join(streamed, "").Find("SUMMARY-ONE") >= 0, "the summary streams as text deltas");
+		}
+		Conversation c;
+		check(runtime.GetConversation(compact, c), "the conversation is readable");
+		Vector<int> path = c.GetPath();
+		const ConversationMessage& summary = c.Get(path.Top());
+		check(path.GetCount() == 3 && summary.role == "assistant" && summary.content == "## Goal\n- SUMMARY-ONE" &&
+		      summary.finish == Agent::COMPACTION_FINISH && c.context_start == summary.id &&
+		      summary.usage.completion_tokens == 10,
+		      "the summary is appended (finish compaction) and starts the context; earlier messages stay shown");
+		check(runtime.Send(compact, "second question", error) && WaitForIdle(runtime, compact) && cp.Calls() == 3,
+		      "the turn after the compaction completes");
+		request = cp.Request(2);
+		check(request.GetCount() == 3 && request[0].role == MessageRole::SYSTEM &&
+		      request[1].role == MessageRole::USER &&
+		      request[1].content == "Summary of the conversation so far:\n\n## Goal\n- SUMMARY-ONE" &&
+		      request[2].content == "second question" && RequestText(request).Find("first answer") < 0 &&
+		      cp.Tools(2).GetCount() == 5,
+		      "the next request starts with the summary and leaves out the compacted messages: " + RequestText(request));
+		check(runtime.Compact(compact, error) && WaitForIdle(runtime, compact) && cp.Calls() == 4, "a second compaction runs");
+		request = cp.Request(3);
+		check(request.GetCount() == 5 && request[1].content.Find("SUMMARY-ONE") >= 0 && request[2].content == "second question",
+		      "the second compaction starts from the first summary");
+		check(runtime.GetConversation(compact, c) && c.Get(c.GetPath().Top()).content.Find("SUMMARY-TWO") >= 0 &&
+		      c.context_start == c.GetPath().Top() && c.GetPath().GetCount() == 6, "the second summary starts the context");
+		// Rejections: unknown, empty conversation (the turn fails), and a busy session.
+		check(!runtime.Compact("missing", error) && !error.IsEmpty(), "Compact rejects an unknown session");
+		check(runtime.Create("Empty", config, empty, error) && runtime.Compact(empty, error) &&
+		      WaitForIdle(runtime, empty, "error") && runtime.GetInfo(empty, info) &&
+		      info.last_error.Find("nothing to compact") >= 0 && providers.Get("Empty").Calls() == 0,
+		      "compacting an empty conversation fails without a request");
+
+		// Agent modes: ask sends no tools, plan the tools that change nothing, code all.
+		check(runtime.Create("Modes", config, modes, error) && runtime.GetInfo(modes, info) && info.agent_mode == "code",
+		      "a new session is in code mode");
+		check(runtime.SetAgentMode(modes, "ask", error) && runtime.Send(modes, "q0", error) && WaitForIdle(runtime, modes) &&
+		      mp.Tools(0).IsEmpty(), "ask mode sends no tools");
+		check(runtime.SetAgentMode(modes, "Plan", error) && runtime.Send(modes, "q1", error) && WaitForIdle(runtime, modes) &&
+		      Join(mp.Tools(1), ",") == "file_read,list_dir", "plan mode sends only the tools that change nothing");
+		check(runtime.SetAgentMode(modes, "debug", error) && runtime.Send(modes, "q2", error) && WaitForIdle(runtime, modes) &&
+		      mp.Tools(2).GetCount() == 5, "debug mode is a label: all tools");
+		check(!runtime.SetAgentMode(modes, "turbo", error) && !runtime.SetAgentMode("missing", "ask", error) &&
+		      runtime.GetInfo(modes, info) && info.agent_mode == "debug", "unknown modes and sessions are rejected");
+
+		// The user's shell command: no model request, the approval gate, local messages.
+		check(runtime.Create("Shell", config, shell, error) && runtime.LinkWorkspace(shell, repo, error),
+		      "the shell session is linked to a folder");
+		AgentToolApproval approval;
+		check(runtime.RunShell(shell, "printf denied > denied.txt", error) && WaitForToolApproval(runtime, shell, approval) &&
+		      approval.tool == "shell" && approval.summary == "printf denied > denied.txt" && approval.directory == repo,
+		      "a user's command waits for approval like a model's shell call");
+		check(!runtime.RunShell(shell, "true", error) && !runtime.Compact(shell, error), "a waiting session is busy");
+		check(runtime.DecideToolApproval(shell, approval.request_id, AgentToolDecision::DENY, error) &&
+		      WaitForIdle(runtime, shell) && !FileExists(AppendFileName(repo, "denied.txt")) &&
+		      LastToolObservation(runtime, shell) == Agent::DENIED_OBSERVATION, "a denied command is not run");
+		check(runtime.RunShell(shell, "printf 'LOCAL-OUT\\n'; printf x > ran.txt", error) &&
+		      WaitForToolApproval(runtime, shell, approval) &&
+		      runtime.DecideToolApproval(shell, approval.request_id, AgentToolDecision::APPROVE_ONCE, error) &&
+		      WaitForIdle(runtime, shell) && FileExists(AppendFileName(repo, "ran.txt")) &&
+		      LastToolObservation(runtime, shell).Find("LOCAL-OUT") >= 0, "an approved command runs in the linked folder");
+		check(runtime.GetConversation(shell, c) && c.GetPath().GetCount() == 4 && sp.Calls() == 0, "no model request is made");
+		bool all_local = true;
+		for(int id : c.GetPath()) all_local &= c.Get(id).local;
+		check(all_local && c.Get(c.GetPath()[0]).tool_calls.GetCount() == 1 &&
+		      c.Get(c.GetPath()[0]).tool_calls[0].name == "shell", "the call and its result are local messages");
+		check(runtime.Send(shell, "now answer", error) && WaitForIdle(runtime, shell) && sp.Calls() == 1, "a turn follows");
+		request = sp.Request(0);
+		check(request.GetCount() == 2 && request[1].content == "now answer" && RequestText(request).Find("LOCAL-OUT") < 0,
+		      "local messages are never sent to the model: " + RequestText(request));
+		check(runtime.SetApprovalMode(shell, "yolo", error) && runtime.RunShell(shell, "printf y > yolo.txt", error) &&
+		      WaitForIdle(runtime, shell) && FileExists(AppendFileName(repo, "yolo.txt")), "yolo runs a command without asking");
+		check(!runtime.RunShell(shell, "  ", error) && !runtime.RunShell("missing", "true", error), "empty commands and unknown sessions are rejected");
+		runtime.Shutdown();
+	}
+	{
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		AgentSessionInfo info;
+		Conversation c;
+		check(runtime.GetInfo(modes, info) && info.agent_mode == "debug", "the agent mode survives a reload");
+		check(runtime.GetConversation(compact, c) && c.context_start >= 0 &&
+		      c.Get(c.context_start).content.Find("SUMMARY-TWO") >= 0, "the context start survives a reload");
+		check(runtime.GetConversation(shell, c) && c.Get(c.GetPath()[0]).local, "local messages survive a reload");
+		runtime.Shutdown();
+	}
+	{
+		String old_root = AppendFileName(root, "old");
+		String old_catalog = AppendFileName(old_root, "sessions.json");
+		RealizeDirectory(old_root);
+		ValueMap item;
+		item.Add("id", "old-session");
+		item.Add("name", "Old");
+		item.Add("workspace_dir", workspace);
+		item.Add("provider_endpoint", config.provider_endpoint);
+		item.Add("model_name", config.model_name);
+		item.Add("status", "ready");
+		ValueArray sessions;
+		sessions.Add(item);
+		ValueMap saved;
+		saved.Add("sessions", sessions);
+		SaveFile(old_catalog, AsJSON(saved));
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(old_catalog, [&](const AgentSessionInfo&) { return &unused; });
+		AgentSessionInfo info;
+		check(runtime.GetInfo("old-session", info) && info.agent_mode == "code", "an old catalog loads in code mode");
+		runtime.Shutdown();
+		Conversation old;
+		check(LoadFromJson(old, "{\"messages\":[{\"id\":1,\"parent\":-1,\"role\":\"user\",\"content\":\"x\"}]}") &&
+		      old.context_start == -1 && !old.Get(1).local && old.BuildPrompt().GetCount() == 1,
+		      "an old conversation loads without a context start or local messages");
+	}
+	{
+		String no_catalog = AppendFileName(root, "notools.json");
+		RecordingMockProvider unused;
+		AgentSessionRuntime runtime(no_catalog, [&](const AgentSessionInfo&) { return &unused; },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		String id;
+		check(runtime.Create("NoTools", config, id, error) && !runtime.RunShell(id, "true", error) &&
+		      error.Find("no shell") >= 0, "a NO_TOOLS session has no shell");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	if(success)
+		Cout() << "Task 50 PASSED\n";
+	return success;
+}
+
 static bool RunTest43OpenRouter()
 {
 	Cout() << "========================================================\n";
@@ -3933,12 +5602,500 @@ static bool RunTest43OpenRouter()
 	return success;
 }
 
+// Task70: SweAgentCli's console tool approval gate (ConsoleToolApproval), scripted answers.
+static bool RunTest51()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 51: SweAgentCli tool approvals (console)    ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_cli_approval_test_" + SessionStore::GenerateId());
+	RealizeDirectory(root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	auto file = [&](const String& name) { return AppendFileName(root, name); };
+
+	// Answers: a queue of lines; "<EOF>" = no answer (WhenReadAnswer returns false).
+	Vector<String> answers;
+	int reads = 0;
+	String written;
+	Vector<String> observations;
+	ScriptedMockProvider provider;
+	Agent agent(20);
+	agent.SetProvider(&provider);
+	agent.config.workspace_dir = root;
+	agent.config.session_id = "cli-approval-a";
+	agent.config.mode = "confirm";
+	agent.AddTool(new ShellTool);
+	agent.AddTool(new ListDirTool);
+	agent.AddTool(new FileWriteTool);
+	agent.WhenObservation = [&](const String& tool, const String& observation) {
+		observations.Add(tool + ": " + observation);
+	};
+	ConsoleToolApproval approval;
+	approval.WhenReadAnswer = [&](String& answer) {
+		reads++;
+		if(answers.IsEmpty())
+			return false;
+		answer = answers[0];
+		answers.Remove(0);
+		return answer != "<EOF>";
+	};
+	approval.WhenWrite = [&](const String& text) { written << text; };
+	approval.Install(agent);
+	check((bool)agent.WhenApproveTool, "Install sets Agent::WhenApproveTool");
+
+	auto run = [&](const Vector<ChatMessage>& script) {
+		provider.script.Clear();
+		for(const ChatMessage& m : script)
+			provider.script.Add(m);
+		provider.call_index = 0;
+		observations.Clear();
+		written.Clear();
+		agent.ExecuteTask("run the scripted tools");
+	};
+	auto denied = [&](int i) {
+		return i < observations.GetCount() && observations[i].Find(Agent::DENIED_OBSERVATION) >= 0;
+	};
+
+	// 1) confirm + terminal: deny, EOF, empty line and an unknown answer do not run;
+	//    list_dir never asks; once runs (and asks again); session runs and skips the next prompt
+	//    of the same tool; another tool still asks.
+	{
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("c1", "shell", ShellArgs("echo d > denied.txt")));
+		s.Add(MakeToolCallResponse("c2", "shell", ShellArgs("echo e > eof.txt")));
+		s.Add(MakeToolCallResponse("c3", "shell", ShellArgs("echo b > blank.txt")));
+		s.Add(MakeToolCallResponse("c4", "shell", ShellArgs("echo u > unknown.txt")));
+		s.Add(MakeToolCallResponse("c5", "list_dir", "{\"path\":\".\"}"));
+		s.Add(MakeToolCallResponse("c6", "shell", ShellArgs("echo o > once.txt")));
+		s.Add(MakeToolCallResponse("c7", "shell", ShellArgs("echo o2 > once2.txt")));
+		s.Add(MakeToolCallResponse("c8", "shell", ShellArgs("echo s1 > s1.txt")));
+		s.Add(MakeToolCallResponse("c9", "shell", ShellArgs("echo s2 > s2.txt")));
+		s.Add(MakeToolCallResponse("c10", "file_write", "{\"path\":\"w.txt\",\"content\":\"x\"}"));
+		s.Add(MakeContentResponse("done"));
+		answers.Clear();
+		for(const char *a : { "d", "<EOF>", "", "maybe", "o", "y", "s", "n" })
+			answers.Add(a);
+		reads = 0;
+		run(s);
+		check(observations.GetCount() == 10, "ten tool results (" + AsString(observations.GetCount()) + ")");
+		check(!FileExists(file("denied.txt")) && denied(0), "deny: not run, the model gets the denial");
+		check(!FileExists(file("eof.txt")) && denied(1), "no answer (EOF): not run");
+		check(!FileExists(file("blank.txt")) && denied(2), "empty answer: not run");
+		check(!FileExists(file("unknown.txt")) && denied(3), "unknown answer: not run");
+		check(observations.GetCount() > 4 && observations[4].StartsWith("list_dir: ") && !denied(4),
+		      "list_dir runs without asking");
+		check(FileExists(file("once.txt")) && FileExists(file("once2.txt")), "approve once runs (twice, asked twice)");
+		check(FileExists(file("s1.txt")) && FileExists(file("s2.txt")), "approve for session runs both shell calls");
+		check(!FileExists(file("w.txt")) && denied(9), "file_write still asks and its deny does not write");
+		check(reads == 8 && approval.Prompts() == 8 && answers.IsEmpty(),
+		      "8 prompts: s2 was not asked (reads " + AsString(reads) + ", prompts " + AsString(approval.Prompts()) + ")");
+		check(written.Find("Approval needed: shell\n  $ echo d > denied.txt\n  Directory: ") >= 0 &&
+		      written.Find("[d]eny / approve [o]nce / approve for this [s]ession (default: deny): ") >= 0,
+		      "prompt text names the tool, command, directory and choices");
+		check(written.Find("Approval needed: file_write\n  path: w.txt") >= 0, "file tool prompt shows the path");
+		check(written.Find("[approval] no answer: denied") >= 0 && written.Find("unknown answer 'maybe'") >= 0 &&
+		      written.Find("[approval] approved once") >= 0 &&
+		      written.Find("[approval] approved for this session: shell") >= 0, "outcome lines");
+	}
+	// 2) Session approvals stay with the session: same session = no prompt, a new session asks again.
+	{
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("r1", "shell", ShellArgs("echo k > kept.txt")));
+		s.Add(MakeContentResponse("kept"));
+		reads = 0;
+		run(s);
+		check(FileExists(file("kept.txt")) && reads == 0, "same session: shell still approved, no prompt");
+		agent.config.session_id = "cli-approval-b";
+		s.Clear();
+		s.Add(MakeToolCallResponse("r2", "shell", ShellArgs("echo r > reset.txt")));
+		s.Add(MakeContentResponse("reset"));
+		answers.Clear();
+		answers.Add("d");
+		run(s);
+		check(!FileExists(file("reset.txt")) && reads == 1 && denied(0), "new session: asked again (denied)");
+	}
+	// 3) yolo on a terminal: runs without asking.
+	{
+		agent.config.mode = "yolo";
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("y1", "shell", ShellArgs("echo y > yolo.txt")));
+		s.Add(MakeToolCallResponse("y2", "file_write", "{\"path\":\"yolo-w.txt\",\"content\":\"x\"}"));
+		s.Add(MakeContentResponse("yolo"));
+		reads = 0;
+		int prompts = approval.Prompts();
+		run(s);
+		check(FileExists(file("yolo.txt")) && FileExists(file("yolo-w.txt")) && reads == 0 &&
+		      approval.Prompts() == prompts && written.IsEmpty(), "yolo: shell and file_write run, no prompt");
+	}
+	// 4) No terminal: confirm denies without reading stdin; yolo runs.
+	{
+		approval.interactive = false;
+		agent.config.mode = "confirm";
+		agent.config.session_id = "cli-approval-c";
+		Vector<ChatMessage> s;
+		s.Add(MakeToolCallResponse("n1", "shell", ShellArgs("echo n > noterm.txt")));
+		s.Add(MakeContentResponse("noterm"));
+		answers.Clear();
+		answers.Add("s");
+		reads = 0;
+		run(s);
+		check(!FileExists(file("noterm.txt")) && reads == 0 && denied(0) &&
+		      written.Find("[approval] shell denied: no terminal to ask on (mode confirm") >= 0,
+		      "no terminal + confirm: denied without asking");
+		agent.config.mode = "human";
+		run(s);
+		check(!FileExists(file("noterm.txt")) && reads == 0 && denied(0), "no terminal + human: denied");
+		agent.config.mode = "yolo";
+		run(s);
+		check(FileExists(file("noterm.txt")) && reads == 0 && !denied(0) && written.IsEmpty(),
+		      "no terminal + yolo: runs");
+	}
+	// 5) Answer words.
+	{
+		AgentToolDecision d;
+		bool ok = true;
+		for(const char *a : { "d", "n", "No", "deny", " D " })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::DENY;
+		for(const char *a : { "o", "y", "YES", "once" })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::APPROVE_ONCE;
+		for(const char *a : { "s", "a", "always", "Session" })
+			ok &= ConsoleToolApproval::ParseAnswer(a, d) && d == AgentToolDecision::APPROVE_FOR_SESSION;
+		for(const char *a : { "", "maybe", "\x1b" })
+			ok &= !ConsoleToolApproval::ParseAnswer(a, d);
+		check(ok, "ParseAnswer words");
+		ToolApprovalPolicy policy;
+		check(!policy.IsPreApproved("confirm", "shell") && !policy.IsPreApproved("human", "shell") &&
+		      policy.IsPreApproved("yolo", "shell"), "shared policy: only yolo skips asking");
+		check(!policy.Decide("shell", AgentToolDecision::DENY) && !policy.IsApprovedForSession("shell") &&
+		      policy.Decide("shell", AgentToolDecision::APPROVE_ONCE) && !policy.IsApprovedForSession("shell") &&
+		      policy.Decide("shell", AgentToolDecision::APPROVE_FOR_SESSION) &&
+		      policy.IsPreApproved("confirm", "shell") && !policy.IsPreApproved("confirm", "file_edit"),
+		      "shared policy: decisions");
+	}
+	// 6) Without a gate the CLI help does not mention approvals.
+	{
+		Agent plain(2);
+		AgentCli cli;
+		cli.SetAgent(&plain);
+		bool without = cli.HandleLine("/help").Find("ask first") < 0;
+		cli.SetAgent(&agent);
+		check(without && cli.HandleLine("/help").Find("ask first") >= 0, "/help mentions approvals only with the gate");
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 51 PASSED (SweAgentCli tool approvals)\n" : "Task 51 FAILED\n");
+	return success;
+}
+
+// Task50 (SI): AgentSessionRuntime::Delete and Move: idle sessions only, files and catalog
+// together, a failed delete keeps the session, a move carries the conversation along.
+static bool RunTest52()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 52: Session Delete and Move                 ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_delete_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String other = AppendFileName(root, "other");
+	String taken = AppendFileName(root, "taken");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(other);
+	RealizeDirectory(taken);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	auto file = [](const String& dir, const String& id) {
+		return AppendFileName(SessionStore::GetSessionDir(dir), id + ".json");
+	};
+	auto has_text = [](AgentSessionRuntime& runtime, const String& id, const String& text) {
+		Conversation conversation;
+		if(!runtime.GetConversation(id, conversation))
+			return false;
+		for(int message_id : conversation.GetPath())
+			if(conversation.Get(message_id).content == text)
+				return true;
+		return false;
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/delete";
+	config.max_steps = 3;
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "Alpha", "Gamma", "Delta", "Locked" })
+		providers.Add(name);
+	providers.Get("Alpha").script.Add(MakeContentResponse("alpha reply"));
+	providers.Get("Gamma").script.Add(MakeContentResponse("gamma reply"));
+	providers.Get("Gamma").script.Add(MakeContentResponse("gamma after the move"));
+	HoldingMockProvider held;
+	std::atomic<int64> now{1000};
+	String alpha, beta, gamma, delta, locked, error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			if(info.name == "Held")
+				return &held;
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([&] { return now.load(); });
+		check(runtime.Create("Alpha", config, alpha, error) && runtime.Create("Held", config, beta, error) &&
+		      runtime.Create("Gamma", config, gamma, error) && runtime.Create("Delta", config, delta, error),
+		      "four sessions are created");
+		check(runtime.Send(alpha, "hello", error) && WaitForRuntimeReady(runtime, alpha, providers.Get("Alpha"), 1) &&
+		      runtime.Send(gamma, "hello", error) && WaitForRuntimeReady(runtime, gamma, providers.Get("Gamma"), 1),
+		      "fake turns complete");
+		check(FileExists(file(workspace, alpha)) && FileExists(file(workspace, gamma)), "the conversations are stored");
+
+		// A running session is neither deleted nor moved; its file stays.
+		check(runtime.Send(beta, "hold", error), "the held session starts a turn");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline && !held.entered.load())
+			Sleep(2);
+		AgentSessionInfo info;
+		check(held.entered.load() && runtime.GetInfo(beta, info) && info.status == "running", "the held session runs");
+		error.Clear();
+		check(!runtime.Delete(beta, error) && error.Find("busy") >= 0, "a running session cannot be deleted: " + error);
+		check(runtime.GetInfo(beta, info) && FileExists(file(workspace, beta)), "the running session and its file stay");
+		error.Clear();
+		check(!runtime.Move(beta, other, error) && error.Find("busy") >= 0 && !FileExists(file(other, beta)),
+		      "a running session cannot be moved");
+
+		// Delete: the catalog entry and the file go, once; WhenChanged names it.
+		int notified = 0;
+		runtime.WhenChanged = [&](const String& id) { if(id == alpha) notified++; };
+		check(runtime.Delete(alpha, error), "an idle session is deleted");
+		check(!runtime.GetInfo(alpha, info) && !FileExists(file(workspace, alpha)), "its entry and its file are gone");
+		bool listed = false;
+		for(const AgentSessionInfo& s : runtime.List())
+			listed |= s.id == alpha;
+		check(!listed && LoadFile(catalog).Find(alpha) < 0, "it is not listed or in the catalog file");
+		check(notified == 1, "Delete notifies once");
+		runtime.WhenChanged.Clear();
+		check(!runtime.Delete(alpha, error) && !runtime.Delete("no-such-session", error), "an unknown session is rejected");
+
+		// Move: the conversation goes along; the folder is the workspace; the old file is gone.
+		now = 2000;
+		check(runtime.Move(gamma, other + "/", error) && error.IsEmpty() && runtime.GetInfo(gamma, info) &&
+		      info.workspace_dir == other && info.linked_workspace == other && info.updated == 2000,
+		      "Move sets the workspace folder and the link");
+		AgentSession stored;
+		check(SessionStore::Load(other, gamma, stored) && !FileExists(file(workspace, gamma)),
+		      "the conversation file moved");
+		check(has_text(runtime, gamma, "gamma reply"), "the conversation is kept");
+		now = 2500;
+		check(runtime.Move(gamma, other, error) && runtime.GetInfo(gamma, info) && info.updated == 2000,
+		      "moving to where it is changes nothing");
+		check(!runtime.Move(gamma, AppendFileName(root, "missing"), error) && !runtime.Move(gamma, "", error) &&
+		      runtime.GetInfo(gamma, info) && info.workspace_dir == other, "a missing folder is rejected");
+		check(!runtime.Move("no-such-session", other, error), "moving an unknown session is rejected");
+		check(runtime.Send(gamma, "again", error) && WaitForRuntimeReady(runtime, gamma, providers.Get("Gamma"), 2) &&
+		      has_text(runtime, gamma, "gamma after the move"), "a moved session runs a turn");
+		check(SessionStore::Load(other, gamma, stored) && !FileExists(file(workspace, gamma)) &&
+		      stored.conversation.GetPath().GetCount() >= 4, "its next turn is stored in the new folder");
+
+		// A folder that already holds a file with the session's id: refused, nothing changes.
+		RealizeDirectory(SessionStore::GetSessionDir(taken));
+		SaveFile(file(taken, delta), "{\"id\":\"someone else\"}");
+		error.Clear();
+		check(!runtime.Move(delta, taken, error) && error.Find("already") >= 0 && runtime.GetInfo(delta, info) &&
+		      info.workspace_dir == workspace && FileExists(file(workspace, delta)) &&
+		      LoadFile(file(taken, delta)) == "{\"id\":\"someone else\"}",
+		      "a move onto another conversation file is refused");
+
+		// A paused session can be deleted.
+		check(runtime.Pause(delta, error) && runtime.GetInfo(delta, info) && info.status == "paused" &&
+		      runtime.Delete(delta, error) && !FileExists(file(workspace, delta)), "a paused session is deleted");
+
+		// The held session, once idle, is deleted; its worker thread ends.
+		held.hold.store(false);
+		deadline = msecs() + 5000;
+		while(msecs() < deadline && !(runtime.GetInfo(beta, info) && info.status == "ready"))
+			Sleep(2);
+		check(info.status == "ready" && runtime.Delete(beta, error) && !FileExists(file(workspace, beta)),
+		      "the session is deleted after its turn");
+
+#ifdef PLATFORM_POSIX
+		// The file cannot be removed (a read-only folder): the session stays, the error names the file.
+		if(getuid() != 0) {
+			check(runtime.Create("Locked", config, locked, error) && FileExists(file(workspace, locked)), "a fourth session");
+			String dir = SessionStore::GetSessionDir(workspace);
+			chmod(dir, 0555);
+			error.Clear();
+			check(!runtime.Delete(locked, error) && error.Find(file(workspace, locked)) >= 0 &&
+			      runtime.GetInfo(locked, info) && FileExists(file(workspace, locked)) &&
+			      LoadFile(catalog).Find(locked) >= 0,
+			      "a failed delete keeps the session and its file: " + error);
+			chmod(dir, 0755);
+			check(runtime.Delete(locked, error) && !FileExists(file(workspace, locked)), "it is deleted when it can be");
+		}
+#endif
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) -> LlmProvider* { return &providers.Get("Gamma"); },
+		                            AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		Vector<AgentSessionInfo> list = runtime.List();
+		check(list.GetCount() == 1 && runtime.GetInfo(gamma, info) && info.workspace_dir == other &&
+		      info.linked_workspace == other && has_text(runtime, gamma, "gamma after the move"),
+		      "after a reload: only the moved session, in its new folder, with its conversation");
+		runtime.Shutdown();
+	}
+	{
+		// A tool call waiting for approval: the session is busy.
+		String approvals = AppendFileName(root, "approvals.json");
+		ToolPolicyMockProvider tool;
+		tool.script.Add(MakeToolCallResponse("wait-1", "shell", ShellArgs("echo w > waited.txt")));
+		tool.script.Add(MakeContentResponse("denied"));
+		AgentSessionRuntime runtime(approvals, [&](const AgentSessionInfo&) -> LlmProvider* { return &tool; },
+		                            AgentSessionToolPolicy::APPROVED_TOOLS);
+		String id;
+		AgentToolApproval approval;
+		check(runtime.Create("Waiting", config, id, error) && runtime.Send(id, "run", error) &&
+		      WaitForToolApproval(runtime, id, approval), "a shell call waits for approval");
+		error.Clear();
+		check(!runtime.Delete(id, error) && error.Find("busy") >= 0 && FileExists(file(workspace, id)),
+		      "a session waiting for an approval cannot be deleted");
+		check(!runtime.Move(id, other, error), "nor moved");
+		check(runtime.DecideToolApproval(id, "wait-1", AgentToolDecision::DENY, error) &&
+		      WaitForRuntimeReady(runtime, id, tool, 2) && runtime.Delete(id, error) && !FileExists(file(workspace, id)) &&
+		      !FileExists(AppendFileName(workspace, "waited.txt")),
+		      "after the decision it is deleted");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 52 PASSED (session delete and move)\n" : "Task 52 FAILED\n");
+	return success;
+}
+
+static bool RunTest53()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 53: Pinned Sessions In The Catalog          ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_pin_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/pin";
+	ToolPolicyMockProvider provider;
+	auto factory = [&](const AgentSessionInfo&) -> LlmProvider* { return &provider; };
+	String alpha, beta, error;
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		runtime.SetClock([] { return (int64)1000; });
+		check(runtime.Create("Alpha", config, alpha, error) && runtime.Create("Beta", config, beta, error),
+		      "two sessions are created");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(alpha, info) && !info.pinned, "a new session is not pinned");
+		int64 updated = info.updated, modified = info.modified;
+		runtime.SetClock([] { return (int64)2000; });
+		check(runtime.SetPinned(alpha, true, error), "pin: " + error);
+		check(runtime.GetInfo(alpha, info) && info.pinned && info.updated == updated && info.modified == modified,
+		      "pinned, and its times did not change");
+		check(runtime.SetPinned(alpha, true, error) && runtime.GetInfo(alpha, info) && info.pinned,
+		      "pinning it again changes nothing");
+		error.Clear();
+		check(!runtime.SetPinned("no-such-id", true, error) && error.GetCount(), "an unknown id is refused: " + error);
+		check(LoadFile(catalog).Find("\"pinned\":true") >= 0, "the catalog stores the flag");
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo a, b;
+		check(runtime.GetInfo(alpha, a) && a.pinned && runtime.GetInfo(beta, b) && !b.pinned,
+		      "after a restart Alpha is still pinned, Beta is not");
+		check(runtime.SetPinned(alpha, false, error) && runtime.GetInfo(alpha, a) && !a.pinned, "unpin");
+		runtime.Shutdown();
+	}
+	{
+		// A catalog written before the flag existed: no "pinned" key at all.
+		String text = LoadFile(catalog);
+		text.Replace("\"pinned\":false,", "");
+		text.Replace(",\"pinned\":false", "");
+		check(text.Find("pinned") < 0 && SaveFile(catalog, text), "an older catalog without the key");
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		Vector<AgentSessionInfo> list = runtime.List();
+		check(list.GetCount() == 2 && !list[0].pinned && !list[1].pinned, "loads: two sessions, neither pinned");
+		check(runtime.SetPinned(beta, true, error), "and a session of it can be pinned");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 53 PASSED (pinned sessions)\n" : "Task 53 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 53) {
+			bool success = RunTest53();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 52) {
+			bool success = RunTest52();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 51) {
+			bool success = RunTest51();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 50) {
+			bool success = RunTest50();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 49) {
+			bool success = RunTest49();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 48) {
+			bool success = RunTest48();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 47) {
+			bool success = RunTest47();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 46) {
+			bool success = RunTest46();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 15) {
 			bool success = RunTest15();
 			SetExitCode(success ? 0 : 1);
@@ -4074,6 +6231,16 @@ CONSOLE_APP_MAIN
 			SetExitCode(success ? 0 : 1);
 			return;
 		}
+		if(test_id == 44) {
+			bool success = RunTest44();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 45) {
+			bool success = RunTest45();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 43) {
 			bool approved = false;
 			for(int i = 2; i < cmd.GetCount(); i++)
@@ -4118,6 +6285,11 @@ CONSOLE_APP_MAIN
 		if(!RunTest39()) all_ok = false;
 		if(!RunTest41()) all_ok = false;
 		if(!RunTest42()) all_ok = false;
+		if(!RunTest44()) all_ok = false;
+		if(!RunTest45()) all_ok = false;
+		if(!RunTest46()) all_ok = false;
+		if(!RunTest52()) all_ok = false;
+		if(!RunTest53()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

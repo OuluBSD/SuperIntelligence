@@ -96,8 +96,23 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	int max_steps = 20;
 	int shell_timeout_secs = 45;
 	int64 created = 0;
-	int64 updated = 0;
+	int64 updated = 0;  // any catalog change, including status changes
+	int64 modified = 0; // the conversation, its queue or its name changed; 0 in catalogs written before it
+	int64 accessed = 0; // last MarkAccessed() (a UI opened or left it); 0 in older catalogs
 	bool needs_review = false;
+	bool archived = false; // hidden by List(false); missing in older catalogs = false
+	bool pinned = false;   // a UI lists it first (SetPinned); missing in older catalogs = false
+	String linked_workspace; // folder the user linked (tools run there); empty = not configured
+	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
+	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
+	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
+	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
+	String agent_mode = "code";
+	// View state of a UI, kept with the session so a reopened thread looks as it did: the
+	// SweAgentTui styled transcript stores Thought and turn durations, block open states and
+	// message times here (keys and values are the UI's). Never sent to the model; missing in
+	// older catalogs = empty.
+	VectorMap<String, String> view;
 
 	AgentSessionInfo() = default;
 	AgentSessionInfo(const AgentSessionInfo& o)
@@ -106,7 +121,9 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  last_error(o.last_error),
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
-	  needs_review(o.needs_review) {}
+	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
+	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
+	  agent_mode(o.agent_mode), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -123,7 +140,16 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		shell_timeout_secs = o.shell_timeout_secs;
 		created = o.created;
 		updated = o.updated;
+		modified = o.modified;
+		accessed = o.accessed;
 		needs_review = o.needs_review;
+		archived = o.archived;
+		pinned = o.pinned;
+		linked_workspace = o.linked_workspace;
+		thinking_effort = o.thinking_effort;
+		approval_mode = o.approval_mode;
+		agent_mode = o.agent_mode;
+		view = clone(o.view);
 		return *this;
 	}
 	AgentSessionInfo& operator=(AgentSessionInfo&&) = default;
@@ -143,7 +169,16 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("shell_timeout_secs", shell_timeout_secs)
 		    ("created", created)
 		    ("updated", updated)
-		    ("needs_review", needs_review);
+		    ("modified", modified)
+		    ("accessed", accessed)
+		    ("needs_review", needs_review)
+		    ("archived", archived)
+		    ("pinned", pinned)
+		    ("linked_workspace", linked_workspace)
+		    ("thinking_effort", thinking_effort)
+		    ("approval_mode", approval_mode)
+		    ("agent_mode", agent_mode)
+		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
 	}
 };
 
@@ -181,17 +216,56 @@ private:
 	void Prune(int64 now);
 };
 
+// STANDARD_TOOLS: shell, file and list tools, run without asking. NO_TOOLS: none.
+// APPROVED_TOOLS: the standard tools, and in a session whose approval_mode asks
+// (Agent::ApprovalRequired) each call of a tool that NeedsApproval() waits for
+// DecideToolApproval. Pause and Shutdown deny a waiting call.
+enum class AgentSessionToolPolicy { STANDARD_TOOLS, NO_TOOLS, APPROVED_TOOLS };
+
+// A tool call waiting for the user's decision (APPROVED_TOOLS).
+struct AgentToolApproval : Moveable<AgentToolApproval> {
+	String session_id;
+	String request_id; // the tool call id
+	String tool;       // "shell", "file_write", "file_edit"
+	String arguments;  // the call's raw JSON arguments
+	String summary;    // the shell command, or the file path of a file tool
+	String directory;  // where it would run: the linked workspace, else the session workspace
+	int64 created = 0;
+};
+
+// TEXT_AND_REASONING_DELTAS also streams the visible reasoning (REASONING_DELTA events, in the same
+// per-turn sequence as the text deltas).
+enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS, TEXT_AND_REASONING_DELTAS };
+
+enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, ERROR, CANCELLED, REASONING_DELTA };
+
+struct AgentSessionStreamEvent : Moveable<AgentSessionStreamEvent> {
+	String session_id;
+	String turn_id;
+	int64 sequence = 0;
+	AgentSessionStreamKind kind = AgentSessionStreamKind::TEXT_DELTA;
+	String text;
+	String error;
+};
+
 class AgentSessionRuntime : NoCopy {
 public:
 	explicit AgentSessionRuntime(
 		const String& catalog_path = String(),
-		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {});
+		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {},
+		AgentSessionToolPolicy tool_policy = AgentSessionToolPolicy::STANDARD_TOOLS,
+		AgentSessionTextStreamPolicy stream_policy = AgentSessionTextStreamPolicy::NON_STREAMING);
 	~AgentSessionRuntime();
+	AgentSessionToolPolicy GetToolPolicy() const { return tool_policy_; }
 
 	// Events run on the calling thread, including agent worker threads.
 	Event<const String&> WhenChanged;
 	// Optional provider injection for deterministic tests; the caller owns the returned provider.
 	Function<LlmProvider*(const AgentSessionInfo&)> WhenProvider;
+	// Synchronous worker-thread callback. Copy the event and marshal it to a UI thread if needed.
+	Event<const AgentSessionStreamEvent&> WhenStream;
+	// APPROVED_TOOLS: a tool call started waiting (worker thread, after WhenChanged).
+	Event<const AgentToolApproval&> WhenToolApproval;
 
 	bool Load();
 	bool Create(const String& name, const AgentConfig& config, String& id, String& error);
@@ -205,9 +279,82 @@ public:
 	bool Pause(const String& id, String& error);
 	bool Resume(const String& id, bool approve_pending, String& error);
 	bool SetModel(const String& id, const String& model, String& error);
+	// Reasoning effort for the session's next requests (AgentConfig::thinking_effort:
+	// 0 = model default, 1 low, 2 medium, 3 high). Rejected while the session runs.
+	bool SetThinkingEffort(const String& id, int effort, String& error);
+	// The session's approval mode (AgentConfig::mode: "confirm", "human" or "yolo").
+	// Allowed while the session runs; it applies to the next tool call.
+	bool SetApprovalMode(const String& id, const String& mode, String& error);
+	// The session's agent mode (AgentSessionInfo::agent_mode; IsAgentMode). Allowed while the
+	// session runs; it applies to the next turn.
+	bool SetAgentMode(const String& id, const String& mode, String& error);
+	static bool IsAgentMode(const String& mode);
+	// Stores one entry of the session's view state (AgentSessionInfo::view) in the catalog. An
+	// empty value removes the key. Allowed while the session runs; it changes neither the
+	// conversation nor the session's times and does not notify WhenChanged.
+	bool SetViewState(const String& id, const String& key, const String& value, String& error);
+	// Compaction (Agent::Compact): an idle session summarizes its conversation in one request
+	// without tools; the summary becomes the start of the model's context. It runs on the session's
+	// worker like a turn (status running, text deltas streamed, then ready or error). `instructions`
+	// empty = Agent::CompactionPrompt().
+	bool Compact(const String& id, String& error, const String& instructions = String());
+	// Runs a command the user typed on the session's worker (Agent::RunLocalCommand): no model
+	// request; under APPROVED_TOOLS it waits for DecideToolApproval like a model's shell call
+	// (the session's approval mode and "don't ask again" apply). The call and its output are
+	// local messages of the conversation (shown, never sent to the model). Idle sessions only;
+	// NO_TOOLS sessions have no shell.
+	bool RunShell(const String& id, const String& command, String& error);
+	// The tool call this session is waiting on (APPROVED_TOOLS), if any.
+	bool GetToolApproval(const String& id, AgentToolApproval& approval) const;
+	// Decides the waiting call `request_id`. APPROVE_FOR_SESSION also approves later calls
+	// of the same tool in this session until the runtime ends (not stored in the catalog).
+	bool DecideToolApproval(const String& id, const String& request_id, AgentToolDecision decision,
+	                        String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
-	Vector<AgentSessionInfo> List() const;
+	// Catalog order. include_archived = false hides archived sessions.
+	Vector<AgentSessionInfo> List(bool include_archived = true) const;
+	// Archive hides a session from List(false); Restore brings it back. A running or
+	// queued session cannot be archived. Neither changes the conversation.
+	bool Archive(const String& id, String& error);
+	bool Restore(const String& id, String& error);
+	// Pins a session (AgentSessionInfo::pinned) or unpins it: a UI lists pinned sessions first.
+	// Allowed in any state, also while it runs; only the catalog entry changes (not updated or
+	// modified, so the session keeps its place in time-ordered lists).
+	bool SetPinned(const String& id, bool pinned, String& error);
+	// Renames a session. The name is trimmed; an empty name, a name longer than
+	// MAX_SESSION_NAME characters or with control characters, and an unknown id are
+	// rejected. Duplicate names are allowed. Safe while the session runs: only the
+	// catalog entry changes, not the conversation, workspace, provider or tools.
+	// A new name sets updated and modified (Last Modified); the same name changes nothing.
+	enum { MAX_SESSION_NAME = 128 };
+	bool Rename(const String& id, const String& name, String& error);
+	// Links the session to a folder (for example a git repository): its tools run
+	// there from the next turn on. The conversation stays where it is stored
+	// (workspace_dir). An empty path removes the link. Only an idle session (not
+	// running or queued) can be linked, and the path must be an existing folder.
+	bool LinkWorkspace(const String& id, const String& path, String& error);
+	// Deletes a session: its catalog entry and its conversation file
+	// (<workspace_dir>/.sweagent/sessions/<id>.json). Only an idle session can be deleted
+	// (not running, queued, stopping, waiting for a tool approval or with a job or input
+	// about to run); a paused one can. If the file cannot be removed, the session stays in
+	// the catalog and the call fails. The session's worker ends before this returns.
+	bool Delete(const String& id, String& error);
+	// Moves a session to another workspace folder (SweAgent's form of moving a session to
+	// another project directory): its conversation file moves to <folder>/.sweagent/sessions
+	// (copied, read back, then the old file removed) and the folder becomes its workspace
+	// (workspace_dir and linked_workspace), so its tools run there from the next turn on.
+	// Only an idle session (as for Delete) can be moved; the folder must exist and must not
+	// hold another conversation file with this id. Moving to where it already is changes
+	// nothing. If the old file cannot be removed after the move, the call still succeeds
+	// and `error` names the copy that was left behind.
+	bool Move(const String& id, const String& folder, String& error);
+	// Records that a user opened or left the session (AgentSessionInfo::accessed).
+	bool MarkAccessed(const String& id, String& error);
+	// Seconds since the epoch for every timestamp the runtime writes; the default is
+	// time(nullptr). Deterministic tests and replays install a fake clock.
+	void SetClock(Function<int64()> clock);
+	int64 Now() const;
 	String GetBrokerPath() const { return broker_path_; }
 	bool IsBrokerReady() const { return broker_ready_; }
 	AgentMessageRateLimits GetRateLimits() const;
@@ -220,7 +367,11 @@ private:
 	struct RuntimeSession;
 	String catalog_path_;
 	String broker_path_;
+	AgentSessionToolPolicy tool_policy_ = AgentSessionToolPolicy::STANDARD_TOOLS;
+	AgentSessionTextStreamPolicy stream_policy_ = AgentSessionTextStreamPolicy::NON_STREAMING;
 	mutable std::mutex mutex_;
+	mutable std::mutex clock_mutex_;
+	Function<int64()> clock_;
 	std::vector<std::unique_ptr<RuntimeSession>> sessions_;
 	AgentMessageRateLimiter rate_limiter_;
 	Vector<AgentMessageReceipt> receipts_;
@@ -233,6 +384,8 @@ private:
 	RuntimeSession* FindLocked(const String& id) const;
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
+	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
+	bool QueueJob(const String& id, int job, const String& text, String& error);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);
 	void StartBroker();
@@ -240,6 +393,8 @@ private:
 	void RunBroker();
 	void HandleBrokerClient(int fd);
 	void PruneReceiptsLocked(int64 now);
+	bool SetArchivedLocked(const String& id, bool archived, String& error);
+	bool IsBusyLocked(const RuntimeSession& session) const;
 	bool QueueMessageLocked(RuntimeSession& recipient, const String& sender, const String& text,
 	                        bool rate_limited, String& error, String* message_id = nullptr);
 };

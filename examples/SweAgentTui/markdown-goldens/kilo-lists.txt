@@ -1,0 +1,5 @@
+{list:- }First item
+{list:- }Second item that wraps
+  onto the next line
+  {list:- }nested
+{list:1. }one

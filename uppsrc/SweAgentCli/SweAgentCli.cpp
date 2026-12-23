@@ -3,8 +3,53 @@
 #include <termios.h>
 #include <unistd.h>
 #include <poll.h>
+#include <errno.h>
+#include <atomic>
+#include <mutex>
 
 using namespace Upp;
+
+// Tool approval prompts (ConsoleToolApproval) read stdin on the agent's thread while the
+// REPL's main loop polls stdin for Esc: the main loop polls only while it holds
+// s_stdin_lock and no prompt is active.
+static std::mutex s_stdin_lock;
+static std::atomic<bool> s_prompt_active{false};
+
+// One answer line from the terminal (canonical mode); false = EOF or Ctrl+C.
+static bool ReadApprovalAnswer(String& answer) {
+	s_prompt_active = true;
+	bool ok = false;
+	{
+		std::lock_guard<std::mutex> lock(s_stdin_lock);
+		answer.Clear();
+		for(;;) {
+			if(ReplSession::WasInterrupted())
+				break;
+			pollfd pfd;
+			pfd.fd = STDIN_FILENO;
+			pfd.events = POLLIN;
+			pfd.revents = 0;
+			int n = poll(&pfd, 1, 100);
+			if(n == 0 || (n < 0 && errno == EINTR))
+				continue;
+			if(n < 0)
+				break;
+			char c = 0;
+			ssize_t r = read(STDIN_FILENO, &c, 1);
+			if(r < 0 && errno == EINTR)
+				continue;
+			if(r != 1)
+				break;
+			if(c == '\n') {
+				ok = true;
+				break;
+			}
+			answer.Cat(c);
+		}
+	}
+	s_prompt_active = false;
+	return ok;
+}
 
 static bool PollEscKey(int timeout_ms, String& typed_sink) {
 	termios oldt;
@@ -124,6 +169,15 @@ CONSOLE_APP_MAIN {
 	cli.SetAgent(&agent);
 	cli.SetLiveOutput(true);
 
+	ConsoleToolApproval approval;
+	approval.interactive = isatty(STDIN_FILENO);
+	approval.WhenReadAnswer = ReadApprovalAnswer;
+	approval.WhenWrite = [](const String& text) {
+		Cout() << text;
+		Cout().Flush();
+	};
+	approval.Install(agent);
+
 	String startup_cmd;
 	const Vector<String>& argv = CommandLine();
 	for(int i = 0; i < argv.GetCount(); i++) {
@@ -184,9 +238,16 @@ CONSOLE_APP_MAIN {
 		CoWork worker;
 		worker & [&]{ out = cli.HandleLine(task); done = true; };
 		while(!done) {
-			if(PollEscKey(50, pending_input))
-				cli.CancelTask();
-			if(ReplSession::WasInterrupted()) {
+			if(s_prompt_active) {
+				Sleep(20);
+				continue;
+			}
+			{
+				std::lock_guard<std::mutex> lock(s_stdin_lock);
+				if(!s_prompt_active && PollEscKey(50, pending_input))
+					cli.CancelTask();
+			}
+			if(!s_prompt_active && ReplSession::WasInterrupted()) {
 				cli.CancelTask();
 				ReplSession::ResetInterrupted();
 			}
@@ -222,6 +283,9 @@ CONSOLE_APP_MAIN {
 	};
 
 	Cout() << "SweAgent CLI - type a task or /help for commands.\n";
+	Cout() << (Agent::ApprovalRequired(agent.config.mode)
+	           ? String("[tool approvals: on - shell, file_write and file_edit ask first]\n")
+	           : "[tool approvals: off - mode " + agent.config.mode + "]\n");
 	repl.Run();
 	SetExitCode(0);
 }

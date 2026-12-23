@@ -17,6 +17,36 @@ public:
 	                            const String& model,
 	                            String& content_result) = 0;
 
+	// Opt-in streaming API. Existing providers remain compatible and emit one full-text delta after completion.
+	virtual bool ChatCompletionStream(const Vector<ChatMessage>& messages,
+	                                  const Vector<Tool*>& tools,
+	                                  const String& model,
+	                                  ChatMessage& response_msg,
+	                                  Function<void(const String&)> on_text_delta)
+	{
+		if(!ChatCompletion(messages, tools, model, response_msg))
+			return false;
+		if(on_text_delta && !response_msg.content.IsEmpty())
+			on_text_delta(response_msg.content);
+		return true;
+	}
+
+	// Opt-in streaming of the visible reasoning as well. Providers that do not stream it give the whole
+	// reasoning once, after the text deltas of the request.
+	virtual bool ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages,
+	                                               const Vector<Tool*>& tools,
+	                                               const String& model,
+	                                               ChatMessage& response_msg,
+	                                               Function<void(const String&)> on_text_delta,
+	                                               Function<void(const String&)> on_reasoning_delta)
+	{
+		if(!ChatCompletionStream(messages, tools, model, response_msg, on_text_delta))
+			return false;
+		if(on_reasoning_delta && !response_msg.reasoning.IsEmpty())
+			on_reasoning_delta(response_msg.reasoning);
+		return true;
+	}
+
 	virtual bool LoadApiKey() = 0;
 	virtual Vector<String> GetAllowedModels() = 0;
 	virtual void SetCancelToken(std::atomic<bool>*) {}
@@ -53,6 +83,17 @@ public:
 	virtual bool ChatCompletion(const Vector<ChatMessage>& messages,
 	                            const String& model,
 	                            String& content_result) override;
+	virtual bool ChatCompletionStream(const Vector<ChatMessage>& messages,
+	                                  const Vector<Tool*>& tools,
+	                                  const String& model,
+	                                  ChatMessage& response_msg,
+	                                  Function<void(const String&)> on_text_delta) override;
+	virtual bool ChatCompletionStreamWithReasoning(const Vector<ChatMessage>& messages,
+	                                               const Vector<Tool*>& tools,
+	                                               const String& model,
+	                                               ChatMessage& response_msg,
+	                                               Function<void(const String&)> on_text_delta,
+	                                               Function<void(const String&)> on_reasoning_delta) override;
 
 	virtual bool LoadApiKey() override;
 	virtual Vector<String> GetAllowedModels() override;
@@ -69,6 +110,12 @@ public:
 
 	AiProvider GetAiProvider() const;  // endpoint, key and models as an AiProvider
 	ChatOptions GetOptions(const String& model, const Vector<Tool*>& tools) const;
+
+private:
+	bool ChatCompletionInternal(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                            const String& model, ChatMessage& response_msg,
+	                            Function<void(const String&)> on_text_delta, bool stream,
+	                            Function<void(const String&)> on_reasoning_delta = {});
 };
 
 #endif

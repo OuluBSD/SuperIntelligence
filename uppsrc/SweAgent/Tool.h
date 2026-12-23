@@ -10,6 +10,9 @@ public:
 	virtual String GetDescription() const = 0;
 	virtual ValueMap GetParametersSchema() const = 0;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const = 0;
+	// True for tools that run commands or change files. A host that installs
+	// Agent::WhenApproveTool is asked before each call of such a tool.
+	virtual bool NeedsApproval() const { return false; }
 	virtual Value ExecuteCancellable(const ValueMap& args, const String& workspace_dir,
 	                                std::atomic<bool>* cancel) const {
 		if(cancel && cancel->load())
@@ -26,6 +29,7 @@ public:
 	void SetEnvironment(const String& name, const String& value);
 	virtual String GetName() const override { return "shell"; }
 	virtual Vector<String> GetAliases() const override;
+	virtual bool NeedsApproval() const override { return true; }
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
@@ -50,6 +54,7 @@ class FileWriteTool : public Tool {
 public:
 	virtual String GetName() const override { return "file_write"; }
 	virtual Vector<String> GetAliases() const override;
+	virtual bool NeedsApproval() const override { return true; }
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
@@ -60,6 +65,7 @@ class FileEditTool : public Tool {
 public:
 	virtual String GetName() const override { return "file_edit"; }
 	virtual Vector<String> GetAliases() const override;
+	virtual bool NeedsApproval() const override { return true; }
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;

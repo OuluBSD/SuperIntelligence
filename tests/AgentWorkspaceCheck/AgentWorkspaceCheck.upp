@@ -1,0 +1,11 @@
+description "Agent Team workspace containment and shell sandbox checks";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	AgentWorkspaceCheck.cpp;
+
+mainconfig
+	"" = "";

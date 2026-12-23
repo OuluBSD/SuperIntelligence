@@ -1,0 +1,79 @@
+#ifndef _SweAgentTui_Commands_h_
+#define _SweAgentTui_Commands_h_
+#include "Picker.h"
+
+namespace Upp {
+
+// The command table (Task49): every SweAgentTui command once, with its keys, the views and
+// focus where each key works, its slash name and the theme flags it needs. The key handling
+// (SessionWindow::HandleKey), the slash popup and the command palette (ctrl+p, /help) all read
+// it. Test hooks of the fake replays (F9 failure, F11, F12) are not commands and stay out.
+
+enum CommandId {
+	// The thread view
+	CMD_SEND, CMD_STOP, CMD_COMPACT, CMD_COPY, CMD_CONFIG, CMD_BACK, CMD_PALETTE, CMD_RENAME, CMD_WORKSPACE,
+	CMD_MODE, CMD_SHELL, CMD_FOCUS_INPUT, CMD_FOCUS_HISTORY, CMD_BLOCK, CMD_PAGE_UP, CMD_END,
+	// The composer's prompt history and stash (Task51)
+	CMD_HISTORY_PREV, CMD_HISTORY_NEXT, CMD_STASH, CMD_STASH_POP, CMD_STASH_LIST,
+	// The thread list
+	CMD_NEW_THREAD, CMD_QUICK_THREAD, CMD_OPEN, CMD_SESSIONS, CMD_SEARCH, CMD_ARCHIVE, CMD_UNARCHIVE, CMD_DELETE,
+	CMD_MOVE, CMD_PREV, CMD_NEXT,
+	CMD_IMPORT, CMD_QUIT,
+	CMD_COUNT
+};
+
+// Where a key works: the thread list, or the thread view with the Input pane, the History pane
+// or neither focused.
+enum CommandWhere {
+	CW_LIST = 1, CW_INPUT = 2, CW_HISTORY = 4, CW_OTHER = 8,
+	CW_THREAD = CW_INPUT | CW_HISTORY | CW_OTHER,
+	CW_ANY = CW_LIST | CW_THREAD,
+};
+
+// The theme flags a command needs (Theme: picker_panels, composer_panel, collapsible_blocks).
+enum CommandNeeds { CN_PICKERS = 1, CN_COMPOSER = 2, CN_BLOCKS = 4 };
+
+struct CommandKey {
+	dword       key;   // 0 = unused
+	const char *name;  // as the palette shows it ("ctrl+d")
+	int         where; // CommandWhere bits
+};
+
+struct CommandDef {
+	int         id;
+	const char *title;       // the palette's name
+	const char *section;     // the palette's heading
+	const char *description; // the slash popup's text; the palette searches it too
+	CommandKey  keys[2];
+	const char *slash;       // "/compact", or nullptr
+	bool        args;        // the slash popup pre-fills "/name " for an argument
+	int         needs;       // CommandNeeds bits
+	bool        listed;      // in the palette (the palette does not list itself)
+};
+
+int               CommandCount();
+const CommandDef& GetCommand(int id);
+bool              CommandAvailable(const CommandDef& c, const Theme& theme);
+// The command bound to `key` where it was pressed (`where`: one CommandWhere bit), or -1.
+int               FindKeyCommand(dword key, int where, const Theme& theme);
+// "/compact" -> its command, or -1.
+int               FindSlashCommand(const String& name);
+// The keys of a command that work in a view (CW_LIST or CW_THREAD), "ctrl+d, f5"; "" if none.
+String            CommandKeyText(const CommandDef& c, int view);
+
+// The slash popup above the composer: the commands with a slash name, in table order.
+PickerSpec        SlashSpec();
+// The command palette of a view (CW_LIST or CW_THREAD): its commands in sections, the keys
+// right-aligned, the slash name as the detail; the item value is the command id. With frecency
+// data (Task51) the most used commands come first again under "Recent" while nothing is typed.
+PickerSpec        CommandPaletteSpec(int view, const Theme& theme, bool recent = false);
+// The frecency key of a command ("command:<title>"); NoteCommandUse counts a run from the palette
+// or a slash command (Recall()).
+String            CommandRecallKey(int id);
+void              NoteCommandUse(int id);
+
+bool              RunCommandTests();
+
+}
+
+#endif

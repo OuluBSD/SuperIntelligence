@@ -13,6 +13,8 @@ and `LoadConversation` / `SaveConversation` / `NewConversation` / `ListConversat
 Agent steps are messages too: an assistant message keeps `reasoning`, `tool_calls` and `usage`
 (`AddResult` / `SetResult` from a `ChatResult`), a `"tool"` message answers a call (`AddToolResult`);
 `BuildPrompt()` keeps tool calls, results and reasoning on the messages; `ChatRequestJson` does not send reasoning.
+`ConversationMessage::local` messages are shown but never sent; `Conversation::context_start` (a compaction summary)
+makes `BuildPrompt()` start there while the earlier messages stay shown. Older files load as -1 / false.
 
 ## Rules
 - Files are `*.chat.json`; keep the JSON format loadable (users have existing conversations).

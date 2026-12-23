@@ -49,15 +49,25 @@ struct PlaygroundChatThread : VfsValueExt {
 	void Visit(Vis&) override {}
 };
 
+struct PlaygroundLocalToolAccess;
+
 class PlaygroundChatCtrl : public VfsValueExtCtrl {
 public:
+	typedef PlaygroundChatCtrl CLASSNAME;
 	ConversationCtrl chat;
 	PlaygroundChatCtrl();
+	~PlaygroundChatCtrl() override;
 	void Data() override;
 	void SetStorePath(const String& path);
+	bool ConfigureLocalShell(const String& workspace, bool user_confirmed);
+	void DisableLocalShell();
+	bool IsLocalShellEnabled() const;
 
 private:
 	String store_path_;
+	Button local_shell_button_;
+	std::shared_ptr<PlaygroundLocalToolAccess> local_tool_access_;
+	void PromptLocalShellOptIn();
 };
 
 struct PlaygroundDebugThread : VfsValueExt {

@@ -20,8 +20,8 @@ public:
 	Function<SecretLookup ()> WhenSecrets;
 	// The tools JSON offered to the model for a conversation, empty = none.
 	Function<String (const Conversation& c)> WhenTools;
-	// Runs one tool call on the worker thread (rel = the conversation's store path); ok = false on failure.
-	Function<String (const String& rel, const ToolCall& call, bool& ok)> WhenToolCall;
+	// Runs one explicit tool call on the worker thread; rel is the conversation path and cancel is live.
+	Function<String (const String& rel, const ToolCall& call, bool& ok, std::atomic<bool>& cancel)> WhenToolCall;
 	// Request options for the built-in generation (temperature, max tokens...); model is set before.
 	Function<void (ChatOptions& o)> WhenOptions;
 	// Replaces the built-in generation after the user message `user_id` (e.g. an agent run).

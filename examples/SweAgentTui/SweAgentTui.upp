@@ -1,0 +1,38 @@
+description "CtrlCore TUI vertical slice for SweAgent";
+
+uses
+	CtrlLib,
+	SweAgent,
+	TerminalCore;
+
+file
+	main.cpp,
+	Markdown.cpp,
+	Markdown.h,
+	Theme.cpp,
+	Theme.h,
+	Popup.cpp,
+	Popup.h,
+	StartFlow.cpp,
+	StartFlow.h,
+	ThreadList.cpp,
+	ThreadList.h,
+	ThreadView.cpp,
+	ThreadView.h,
+	ConfigMenu.cpp,
+	ConfigMenu.h,
+	ToolApproval.cpp,
+	ToolApproval.h,
+	Transcript.cpp,
+	Transcript.h,
+	ExitSummary.cpp,
+	ExitSummary.h,
+	Picker.cpp,
+	Picker.h,
+	Commands.cpp,
+	Commands.h,
+	Recall.cpp,
+	Recall.h;
+
+mainconfig
+	"TUI" = "GUI TUI";

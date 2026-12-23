@@ -37,12 +37,14 @@ Vector<String> ShellTool::GetAliases() const {
 }
 
 String ShellTool::GetDescription() const {
-	return "Execute a shell command inside the workspace and return its output.";
+	return "Execute a shell command with the selected workspace as the working directory. "
+	       "Host access is unrestricted and not sandboxed.";
 }
 
 ValueMap ShellTool::GetParametersSchema() const {
 	ValueMap properties;
-	properties.Add("command", SweAgentStringParam("Shell command to execute inside the workspace."));
+	properties.Add("command", SweAgentStringParam("Shell command to execute; the selected workspace is only the working directory, "
+	                                             "with unrestricted host access and no sandbox."));
 	ValueArray required;
 	required.Add("command");
 	return SweAgentToolJsonSchema(properties, required);

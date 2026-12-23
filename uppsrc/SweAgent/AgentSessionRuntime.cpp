@@ -21,15 +21,44 @@ struct AgentSessionRuntime::RuntimeSession {
 	std::atomic<bool> shutdown = false;
 	std::atomic<bool> paused = true;
 	std::atomic<bool> needs_review = false;
+	std::mutex stream_mutex;
+	String stream_turn_id;
+	int64 stream_turn_count = 0;
+	int64 stream_sequence = 0;
+	String stream_error;
+	bool stream_active = false;
 	bool recovered = false;
+	// APPROVED_TOOLS: the tool call waiting for a decision; guarded by the runtime's mutex_.
+	std::condition_variable approval_wake;
+	bool approval_waiting = false;
+	int approval_decision = -1; // AgentToolDecision, -1 = none yet
+	AgentToolApproval approval;
+	ToolApprovalPolicy approval_policy; // APPROVE_FOR_SESSION, by tool name
+	// A compaction or a user's shell command waiting for the worker; guarded by the runtime's mutex_.
+	std::atomic<int> job{0};      // JOB_NONE, JOB_COMPACT, JOB_SHELL
+	String job_text;              // the shell command, or the compaction instructions
 
 	RuntimeSession() : agent(20) {}
 };
 
+enum { JOB_NONE, JOB_COMPACT, JOB_SHELL };
+
+// SWEAGENT_BROKER_SOCKET overrides the broker socket path so isolated test runs
+// do not collide with a live instance owning the default <catalog>/agent-runtime/sessions.sock.
+static String ResolveBrokerSocketPath(const String& catalog_path)
+{
+	String override_path = GetEnv("SWEAGENT_BROKER_SOCKET");
+	if(!override_path.IsEmpty())
+		return override_path;
+	return AppendFileName(AppendFileName(GetFileFolder(catalog_path), "agent-runtime"), "sessions.sock");
+}
+
 AgentSessionRuntime::AgentSessionRuntime(
-	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory)
+	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory,
+	AgentSessionToolPolicy tool_policy, AgentSessionTextStreamPolicy stream_policy)
 	: catalog_path_(catalog_path.IsEmpty() ? ConfigFile("neutral_agent_sessions.json") : catalog_path),
-	  broker_path_(AppendFileName(AppendFileName(GetFileFolder(catalog_path_), "agent-runtime"), "sessions.sock"))
+	  broker_path_(ResolveBrokerSocketPath(catalog_path_)),
+	  tool_policy_(tool_policy), stream_policy_(stream_policy)
 {
 	WhenProvider = pick(provider_factory);
 	StartBroker();
@@ -102,10 +131,14 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	Agent& agent = session->agent;
 	agent.config.session_id = info.id;
 	agent.config.workspace_dir = info.workspace_dir;
+	agent.config.tool_dir = info.linked_workspace;
 	agent.config.provider_endpoint = info.provider_endpoint;
 	agent.config.api_key = info.api_key_reference;
 	agent.config.model_name = info.model_name;
 	agent.config.use_environment_model = false;
+	agent.config.thinking_effort = info.thinking_effort;
+	agent.config.mode = info.approval_mode;
+	agent.tool_mode = info.agent_mode;
 	agent.config.max_steps = info.max_steps;
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt =
@@ -122,27 +155,31 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->provider.api_key = info.api_key_reference;
 	session->provider.allow_text_action_fallback = false;
 	session->provider.timeout_secs = agent.config.timeout_secs;
+	session->provider.thinking_effort = info.thinking_effort;
 	LlmProvider* provider = WhenProvider ? WhenProvider(info) : nullptr;
 	agent.SetProvider(provider ? provider : &session->provider);
 	agent.max_steps = info.max_steps;
-	ShellTool* shell = new ShellTool;
-	shell->SetEnvironment("SWEAGENT_SOCKET", broker_path_);
-	shell->SetEnvironment("SWEAGENT_SESSION_ID", info.id);
-	String path = GetEnv("PATH");
-	String executable_dir = GetFileFolder(GetExeFilePath());
-	String bin_dir = GetFileFolder(executable_dir);
-	String path_prefix;
-	if(!executable_dir.IsEmpty())
-		path_prefix << executable_dir << ":";
-	if(!bin_dir.IsEmpty() && bin_dir != executable_dir)
-		path_prefix << bin_dir << ":";
-	if(!path_prefix.IsEmpty())
-		shell->SetEnvironment("PATH", path_prefix + path);
-	agent.AddTool(shell);
-	agent.AddTool(new FileReadTool);
-	agent.AddTool(new FileWriteTool);
-	agent.AddTool(new FileEditTool);
-	agent.AddTool(new ListDirTool);
+	if(tool_policy_ == AgentSessionToolPolicy::STANDARD_TOOLS ||
+	   tool_policy_ == AgentSessionToolPolicy::APPROVED_TOOLS) {
+		ShellTool* shell = new ShellTool;
+		shell->SetEnvironment("SWEAGENT_SOCKET", broker_path_);
+		shell->SetEnvironment("SWEAGENT_SESSION_ID", info.id);
+		String path = GetEnv("PATH");
+		String executable_dir = GetFileFolder(GetExeFilePath());
+		String bin_dir = GetFileFolder(executable_dir);
+		String path_prefix;
+		if(!executable_dir.IsEmpty())
+			path_prefix << executable_dir << ":";
+		if(!bin_dir.IsEmpty() && bin_dir != executable_dir)
+			path_prefix << bin_dir << ":";
+		if(!path_prefix.IsEmpty())
+			shell->SetEnvironment("PATH", path_prefix + path);
+		agent.AddTool(shell);
+		agent.AddTool(new FileReadTool);
+		agent.AddTool(new FileWriteTool);
+		agent.AddTool(new FileEditTool);
+		agent.AddTool(new ListDirTool);
+	}
 
 	if(SessionStore::Exists(info.workspace_dir, info.id)) {
 		if(!agent.ResumeSession(info.id))
@@ -153,6 +190,33 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->snapshot = agent.conversation;
 
 	RuntimeSession* raw = session.get();
+	if(tool_policy_ == AgentSessionToolPolicy::APPROVED_TOOLS)
+		agent.WhenApproveTool = [this, raw](const ToolCall& call, const ValueMap& args) {
+			return WaitToolApproval(raw, call, args);
+		};
+	auto delta_event = [this, raw](AgentSessionStreamKind kind) {
+		return [this, raw, kind](const String& delta) {
+			if(delta.IsEmpty())
+				return;
+			AgentSessionStreamEvent event;
+			{
+				std::lock_guard<std::mutex> lock(raw->stream_mutex);
+				if(!raw->stream_active)
+					return;
+				event.session_id = raw->info.id;
+				event.turn_id = raw->stream_turn_id;
+				event.sequence = raw->stream_sequence++;
+				event.kind = kind;
+				event.text = delta;
+			}
+			if(WhenStream)
+				WhenStream(event);
+		};
+	};
+	if(stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING)
+		agent.WhenTextDelta = delta_event(AgentSessionStreamKind::TEXT_DELTA);
+	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS)
+		agent.WhenReasoningDelta = delta_event(AgentSessionStreamKind::REASONING_DELTA);
 	agent.WhenConversationChanged = [this, raw](const Conversation& conversation) {
 		{
 			std::lock_guard<std::mutex> snapshot_lock(raw->snapshot_mutex);
@@ -161,7 +225,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		String id = raw->info.id;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = raw->info.modified = Now();
 			raw->info.usage_report = raw->agent.UsageReport();
 			SaveCatalogLocked();
 		}
@@ -182,17 +246,22 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 				if(message.needs_review || message.rate_limited)
 					raw->info.needs_review = true;
 			raw->needs_review.store(raw->info.needs_review);
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
 	};
 	agent.WhenError = [this, raw](const String& error) {
+		{
+			std::lock_guard<std::mutex> stream_lock(raw->stream_mutex);
+			if(raw->stream_active)
+				raw->stream_error = error;
+		}
 		String id = raw->info.id;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			raw->info.last_error = error;
-			raw->info.updated = (int64)time(nullptr);
+			raw->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
@@ -265,10 +334,12 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
+	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
+	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
-	info.created = info.updated = (int64)time(nullptr);
+	info.created = info.updated = info.modified = info.accessed = Now();
 	std::unique_ptr<RuntimeSession> session = MakeSession(info, false);
 	if(!session) {
 		error = "failed to initialize agent session";
@@ -326,10 +397,12 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
+	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
+	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
 	info.max_steps = max(1, config.max_steps);
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
-	info.created = info.updated = (int64)time(nullptr);
+	info.created = info.updated = info.modified = info.accessed = Now();
 	std::unique_ptr<RuntimeSession> session = MakeSession(info, false);
 	if(!session) {
 		error = "failed to read the existing SweAgentCli conversation";
@@ -398,7 +471,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 		*message_id = pending.id;
 	pending.sender = sender;
 	pending.text = text;
-	pending.created = (int64)time(nullptr);
+	pending.created = Now();
 	pending.rate_limited = rate_limited;
 	pending.needs_review = recipient.recovered;
 	recipient.info.pending_messages.Add(pending);
@@ -407,7 +480,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 	                        rate_limited ? "rate limited" :
 	                        recipient.paused.load() ? "paused" :
 	                        recipient.agent.running.load() ? "running" : "queued";
-	recipient.info.updated = pending.created;
+	recipient.info.updated = recipient.info.modified = pending.created;
 	if(!SaveCatalogLocked()) {
 		recipient.info.pending_messages.Pop();
 		error = "failed to persist queued message";
@@ -454,7 +527,7 @@ bool AgentSessionRuntime::SendFrom(const String& sender_id, const String& recipi
 			error = "agent session runtime is shutting down";
 			return false;
 		}
-		int64 now = (int64)time(nullptr);
+		int64 now = Now();
 		String stable_request_id = TrimBoth(request_id);
 		if(stable_request_id.IsEmpty())
 			stable_request_id = SessionStore::GenerateId();
@@ -539,7 +612,7 @@ bool AgentSessionRuntime::ApprovePending(const String& recipient_id, const Strin
 			return false;
 		}
 		AgentPendingMessage& message = recipient->info.pending_messages[index];
-		int64 now = (int64)time(nullptr);
+		int64 now = Now();
 		if(message.rate_limited && !override_limit &&
 		   rate_limiter_.IsLimited(message.sender, recipient_id, now)) {
 			error = "pair rate limit is still active; approve with one-shot override to deliver now";
@@ -615,13 +688,17 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 		}
 		session->info.status = session->agent.running.load() ? "stopping" : "paused";
 		session->paused.store(true);
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			error = "failed to persist pause state";
 			return false;
 		}
 	}
 	session->agent.Cancel();
+	{
+		std::lock_guard<std::mutex> lock(mutex_); // a waiting tool call sees the cancel (denied)
+	}
+	session->approval_wake.notify_all();
 	session->wake.notify_one();
 	Notify(id);
 	return true;
@@ -662,7 +739,7 @@ bool AgentSessionRuntime::Resume(const String& id, bool approve_pending, String&
 		}
 		session->paused.store(false);
 		session->info.status = session->agent.HasQueuedInput() ? "queued" : "ready";
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			error = "failed to persist resume state";
 			return false;
@@ -697,7 +774,7 @@ bool AgentSessionRuntime::SetModel(const String& id, const String& model, String
 		String old_model = session->info.model_name;
 		session->info.model_name = selected;
 		session->agent.config.model_name = selected;
-		session->info.updated = (int64)time(nullptr);
+		session->info.updated = Now();
 		if(!SaveCatalogLocked()) {
 			session->info.model_name = old_model;
 			session->agent.config.model_name = old_model;
@@ -709,28 +786,329 @@ bool AgentSessionRuntime::SetModel(const String& id, const String& model, String
 	return true;
 }
 
+bool AgentSessionRuntime::SetThinkingEffort(const String& id, int effort, String& error)
+{
+	if(effort < 0 || effort > 3) {
+		error = "thinking effort must be 0 (model default), 1 (low), 2 (medium) or 3 (high)";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" ||
+		   session->agent.running.load()) {
+			error = "thinking effort cannot be changed while this agent is running";
+			return false;
+		}
+		if(session->info.thinking_effort == effort)
+			return true;
+		int old = session->info.thinking_effort;
+		int64 old_updated = session->info.updated;
+		session->info.thinking_effort = effort;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.thinking_effort = old;
+			session->info.updated = old_updated;
+			error = "failed to persist thinking effort";
+			return false;
+		}
+		session->agent.config.thinking_effort = effort;
+		session->provider.thinking_effort = effort;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::SetApprovalMode(const String& id, const String& mode, String& error)
+{
+	String selected = TrimBoth(mode);
+	if(selected.IsEmpty()) {
+		error = "approval mode is required";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.approval_mode == selected)
+			return true;
+		String old = session->info.approval_mode;
+		session->info.approval_mode = selected;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.approval_mode = old;
+			error = "failed to persist approval mode";
+			return false;
+		}
+		if(!session->agent.running.load())
+			session->agent.config.mode = selected;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::IsAgentMode(const String& mode)
+{
+	for(const char *m : { "code", "ask", "debug", "orchestrator", "plan" })
+		if(mode == m)
+			return true;
+	return false;
+}
+
+bool AgentSessionRuntime::SetViewState(const String& id, const String& key, const String& value, String& error)
+{
+	if(key.IsEmpty()) {
+		error = "empty view state key";
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session) {
+		error = "unknown agent session";
+		return false;
+	}
+	VectorMap<String, String>& view = session->info.view;
+	int i = view.Find(key);
+	if(value.IsEmpty() ? i < 0 : i >= 0 && view[i] == value)
+		return true;
+	VectorMap<String, String> old = clone(view);
+	if(value.IsEmpty()) view.Remove(i);
+	else view.GetAdd(key) = value;
+	if(!SaveCatalogLocked()) {
+		view = pick(old);
+		error = "failed to persist view state";
+		return false;
+	}
+	return true;
+}
+
+bool AgentSessionRuntime::SetAgentMode(const String& id, const String& mode, String& error)
+{
+	String selected = ToLower(TrimBoth(mode));
+	if(!IsAgentMode(selected)) {
+		error = "unknown agent mode '" + mode + "' (code, ask, debug, orchestrator or plan)";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.agent_mode == selected)
+			return true;
+		String old = session->info.agent_mode;
+		session->info.agent_mode = selected;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.agent_mode = old;
+			error = "failed to persist agent mode";
+			return false;
+		}
+		if(!session->agent.running.load())
+			session->agent.tool_mode = selected;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::QueueJob(const String& id, int job, const String& text, String& error)
+{
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(shutting_down_ || session->shutdown.load()) {
+			error = "agent session is shutting down";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" || session->info.status == "stopping" ||
+		   session->agent.running.load() || session->agent.HasQueuedInput() || session->job.load() != JOB_NONE) {
+			error = "the session is busy; wait for the current turn to end";
+			return false;
+		}
+		if(session->paused.load()) {
+			error = "the session is paused; resume it first";
+			return false;
+		}
+		if(job == JOB_SHELL && tool_policy_ == AgentSessionToolPolicy::NO_TOOLS) {
+			error = "this session has no shell tool";
+			return false;
+		}
+		session->job_text = text;
+		session->job.store(job);
+		session->info.status = "queued";
+		session->info.updated = Now();
+		SaveCatalogLocked();
+		if(!session->worker.joinable())
+			session->worker = std::thread([this, session] { RunSession(session); });
+	}
+	{
+		std::lock_guard<std::mutex> wait_lock(session->wait_mutex);
+	}
+	session->wake.notify_one();
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Compact(const String& id, String& error, const String& instructions)
+{
+	return QueueJob(id, JOB_COMPACT, instructions, error);
+}
+
+bool AgentSessionRuntime::RunShell(const String& id, const String& command, String& error)
+{
+	String cmd = TrimBoth(command);
+	if(cmd.IsEmpty()) {
+		error = "the command is empty";
+		return false;
+	}
+	return QueueJob(id, JOB_SHELL, cmd, error);
+}
+
+bool AgentSessionRuntime::GetToolApproval(const String& id, AgentToolApproval& approval) const
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session || !session->approval_waiting || session->approval_decision >= 0)
+		return false;
+	approval = session->approval;
+	return true;
+}
+
+bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& request_id,
+                                             AgentToolDecision decision, String& error)
+{
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(!session->approval_waiting || session->approval_decision >= 0 ||
+		   session->approval.request_id != request_id) {
+			error = "no tool call is waiting for this decision";
+			return false;
+		}
+		session->approval_decision = (int)decision;
+	}
+	session->approval_wake.notify_all();
+	return true;
+}
+
+// The APPROVED_TOOLS gate (Agent::WhenApproveTool), on the session's worker thread.
+bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& call, const ValueMap& args)
+{
+	AgentToolApproval request;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
+			return false;
+		if(raw->approval_policy.IsPreApproved(raw->info.approval_mode, call.name))
+			return true;
+		request.session_id = raw->info.id;
+		request.request_id = call.id;
+		request.tool = call.name;
+		request.arguments = call.arguments;
+		request.summary = ToolApprovalPolicy::Summary(args);
+		request.directory = Nvl(raw->info.linked_workspace, raw->info.workspace_dir);
+		request.created = Now();
+		raw->approval = request;
+		raw->approval_waiting = true;
+		raw->approval_decision = -1;
+	}
+	Notify(request.session_id);
+	if(WhenToolApproval)
+		WhenToolApproval(request);
+	bool run;
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		raw->approval_wake.wait(lock, [&] {
+			return raw->approval_decision >= 0 || shutting_down_ || raw->shutdown.load() ||
+			       raw->agent.cancel_requested.load();
+		});
+		int decision = raw->approval_decision;
+		if(raw->agent.cancel_requested.load() || shutting_down_ || raw->shutdown.load())
+			decision = (int)AgentToolDecision::DENY;
+		raw->approval_waiting = false;
+		raw->approval_decision = -1;
+		raw->approval = AgentToolApproval();
+		run = raw->approval_policy.Decide(call.name, decision < 0 ? AgentToolDecision::DENY
+		                                                          : (AgentToolDecision)decision);
+	}
+	Notify(request.session_id);
+	return run;
+}
+
 void AgentSessionRuntime::RunSession(RuntimeSession* session)
 {
 	for(;;) {
 		{
 			std::unique_lock<std::mutex> wait_lock(session->wait_mutex);
 			session->wake.wait(wait_lock, [&] {
-				return session->shutdown.load() || (!session->paused.load() && session->agent.HasQueuedInput());
+				return session->shutdown.load() ||
+				       (!session->paused.load() && (session->agent.HasQueuedInput() || session->job.load() != JOB_NONE));
 			});
 			if(session->shutdown.load())
 				return;
 		}
+		int job = JOB_NONE;
+		String job_text;
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if(session->paused.load())
 				continue;
+			job = session->job.exchange(JOB_NONE);
+			job_text = session->job_text;
+			session->job_text.Clear();
 			session->info.status = "running";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
+			session->agent.config.mode = session->info.approval_mode;
+			session->agent.tool_mode = session->info.agent_mode;
 			SaveCatalogLocked();
 		}
 		Notify(session->info.id);
-		bool ok = session->agent.ExecuteTask(String(), true);
+		bool stream_turn = stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING && job != JOB_SHELL;
+		if(stream_turn) {
+			std::lock_guard<std::mutex> lock(session->stream_mutex);
+			session->stream_turn_id = session->info.id + ":" + AsString(++session->stream_turn_count);
+			session->stream_sequence = 0;
+			session->stream_error.Clear();
+			session->stream_active = true;
+		}
+		bool ok = job == JOB_COMPACT ? session->agent.Compact(job_text, true)
+		        : job == JOB_SHELL   ? session->agent.RunLocalCommand(job_text, true)
+		        : session->agent.ExecuteTask(String(), true);
 		String id = session->info.id;
+		AgentSessionStreamEvent terminal;
+		String turn_error;
+		bool emit_terminal = false;
+		if(stream_turn) {
+			std::lock_guard<std::mutex> lock(session->stream_mutex);
+			if(session->stream_active) {
+				terminal.session_id = id;
+				terminal.turn_id = session->stream_turn_id;
+				terminal.sequence = session->stream_sequence++;
+				turn_error = session->stream_error;
+				session->stream_active = false;
+				session->stream_turn_id.Clear();
+				emit_terminal = true;
+			}
+		}
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if(session->paused.load() || session->agent.cancel_requested.load())
@@ -741,10 +1119,26 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				session->info.last_error.Clear();
 			else if(!session->agent.cancel_requested.load() && session->info.last_error.IsEmpty())
 				session->info.last_error = "agent turn failed";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
 			SaveCatalogLocked();
 		}
 		Notify(id);
+		if(emit_terminal) {
+			if(ok)
+				terminal.kind = AgentSessionStreamKind::COMPLETE;
+			else if(turn_error == "Task cancelled by user" ||
+			        (turn_error.IsEmpty() && (session->shutdown.load() ||
+			         (session->paused.load() && session->agent.cancel_requested.load())))) {
+				terminal.kind = AgentSessionStreamKind::CANCELLED;
+				terminal.error = turn_error.IsEmpty() ? String("Task cancelled") : turn_error;
+			}
+			else {
+				terminal.kind = AgentSessionStreamKind::ERROR;
+				terminal.error = turn_error.IsEmpty() ? String("agent turn failed") : turn_error;
+			}
+			if(WhenStream)
+				WhenStream(terminal);
+		}
 	}
 }
 
@@ -769,13 +1163,344 @@ bool AgentSessionRuntime::GetConversation(const String& id, Conversation& conver
 	return true;
 }
 
-Vector<AgentSessionInfo> AgentSessionRuntime::List() const
+Vector<AgentSessionInfo> AgentSessionRuntime::List(bool include_archived) const
 {
 	Vector<AgentSessionInfo> list;
 	std::lock_guard<std::mutex> lock(mutex_);
 	for(const auto& session : sessions_)
-		list.Add(session->info);
+		if(include_archived || !session->info.archived)
+			list.Add(session->info);
 	return list;
+}
+
+bool AgentSessionRuntime::SetArchivedLocked(const String& id, bool archived, String& error)
+{
+	RuntimeSession* session = FindLocked(id);
+	if(!session) {
+		error = "unknown agent session";
+		return false;
+	}
+	if(archived && (session->info.status == "running" || session->info.status == "queued")) {
+		error = "stop the session before archiving it";
+		return false;
+	}
+	if(session->info.archived == archived)
+		return true;
+	session->info.archived = archived;
+	session->info.updated = Now();
+	if(!SaveCatalogLocked()) {
+		session->info.archived = !archived;
+		error = "failed to persist agent catalog";
+		return false;
+	}
+	return true;
+}
+
+bool AgentSessionRuntime::Archive(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(!SetArchivedLocked(id, true, error))
+			return false;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Restore(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(!SetArchivedLocked(id, false, error))
+			return false;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::SetPinned(const String& id, bool pinned, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.pinned == pinned)
+			return true;
+		session->info.pinned = pinned;
+		if(!SaveCatalogLocked()) {
+			session->info.pinned = !pinned;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Rename(const String& id, const String& name, String& error)
+{
+	String clean = TrimBoth(name);
+	if(clean.IsEmpty()) {
+		error = "a session name is required";
+		return false;
+	}
+	WString wide = clean.ToWString();
+	if(wide.GetCount() > MAX_SESSION_NAME) {
+		error = Format("a session name can have at most %d characters", (int)MAX_SESSION_NAME);
+		return false;
+	}
+	for(wchar c : wide)
+		if(c < 32 || c == 127) {
+			error = "a session name cannot contain control characters";
+			return false;
+		}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.name == clean)
+			return true;
+		String old_name = session->info.name;
+		int64 old_updated = session->info.updated, old_modified = session->info.modified;
+		session->info.name = clean;
+		// A rename is a change the user made to the thread: Last Modified follows it (SI-TEST C5).
+		session->info.updated = session->info.modified = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.name = old_name;
+			session->info.updated = old_updated;
+			session->info.modified = old_modified;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
+{
+	String folder;
+	if(!TrimBoth(path).IsEmpty()) {
+		folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
+		while(folder.GetCount() > 1 && folder.EndsWith("/"))
+			folder.Trim(folder.GetCount() - 1);
+		if(!DirectoryExists(folder)) {
+			error = "the workspace must be an existing folder";
+			return false;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.status == "running" || session->info.status == "queued" ||
+		   session->agent.running.load()) {
+			error = "the workspace can be changed only while the thread is idle";
+			return false;
+		}
+		if(session->info.linked_workspace == folder)
+			return true;
+		String old = session->info.linked_workspace;
+		int64 old_updated = session->info.updated;
+		session->info.linked_workspace = folder;
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.linked_workspace = old;
+			session->info.updated = old_updated;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		session->agent.config.tool_dir = folder;
+	}
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::IsBusyLocked(const RuntimeSession& session) const
+{
+	const String& status = session.info.status;
+	return status == "running" || status == "queued" || status == "stopping" ||
+	       session.agent.running.load() || session.approval_waiting || session.job.load() != JOB_NONE ||
+	       (!session.paused.load() && session.agent.HasQueuedInput());
+}
+
+static String SessionFilePath(const String& workspace_dir, const String& id)
+{
+	return AppendFileName(SessionStore::GetSessionDir(workspace_dir), id + ".json");
+}
+
+bool AgentSessionRuntime::Delete(const String& id, String& error)
+{
+	std::unique_ptr<RuntimeSession> removed;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		size_t at = 0;
+		while(at < sessions_.size() && sessions_[at]->info.id != id)
+			at++;
+		if(at == sessions_.size()) {
+			error = "unknown agent session";
+			return false;
+		}
+		RuntimeSession& session = *sessions_[at];
+		if(IsBusyLocked(session)) {
+			error = "the thread is busy; stop it before deleting it";
+			return false;
+		}
+		String file = SessionFilePath(session.info.workspace_dir, id);
+		removed = std::move(sessions_[at]);
+		sessions_.erase(sessions_.begin() + at);
+		if(!SaveCatalogLocked()) {
+			sessions_.insert(sessions_.begin() + at, std::move(removed));
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		// The worker cannot start a turn now: it needs this lock and finds the session paused.
+		if(FileExists(file) && !FileDelete(file)) {
+			sessions_.insert(sessions_.begin() + at, std::move(removed));
+			SaveCatalogLocked();
+			error = "could not delete the conversation file " + file;
+			return false;
+		}
+		removed->shutdown.store(true);
+		removed->paused.store(true);
+	}
+	{
+		std::lock_guard<std::mutex> wait_lock(removed->wait_mutex);
+	}
+	removed->approval_wake.notify_all();
+	removed->wake.notify_one();
+	if(removed->worker.joinable())
+		removed->worker.join();
+	removed.reset();
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::Move(const String& id, const String& path, String& error)
+{
+	String folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
+	while(folder.GetCount() > 1 && folder.EndsWith("/"))
+		folder.Trim(folder.GetCount() - 1);
+	if(TrimBoth(path).IsEmpty() || !DirectoryExists(folder)) {
+		error = "the workspace must be an existing folder";
+		return false;
+	}
+	String left_behind;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		AgentSessionInfo& info = session->info;
+		bool same_storage = NormalizePath(info.workspace_dir) == folder;
+		if(same_storage && (info.linked_workspace.IsEmpty() || info.linked_workspace == folder))
+			return true;
+		if(IsBusyLocked(*session)) {
+			error = "the thread is busy; stop it before moving it";
+			return false;
+		}
+		String from = SessionFilePath(info.workspace_dir, id), to = SessionFilePath(folder, id);
+		bool copied = false;
+		if(!same_storage) {
+			if(FileExists(to)) {
+				error = "the folder already has a conversation file with this thread's id: " + to;
+				return false;
+			}
+			if(FileExists(from)) {
+				AgentSession check;
+				if(!RealizeDirectory(GetFileFolder(to)) || !FileCopy(from, to) ||
+				   !SessionStore::Load(folder, id, check)) {
+					FileDelete(to);
+					error = "could not copy the conversation to " + to;
+					return false;
+				}
+				copied = true;
+			}
+		}
+		String old_dir = info.workspace_dir, old_link = info.linked_workspace;
+		int64 old_updated = info.updated;
+		info.workspace_dir = folder;
+		info.linked_workspace = folder;
+		info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			info.workspace_dir = old_dir;
+			info.linked_workspace = old_link;
+			info.updated = old_updated;
+			if(copied)
+				FileDelete(to);
+			error = "failed to persist agent catalog";
+			return false;
+		}
+		session->agent.config.workspace_dir = folder;
+		session->agent.config.tool_dir = folder;
+		if(copied && !FileDelete(from))
+			left_behind = from;
+	}
+	error.Clear();
+	if(left_behind.GetCount())
+		error = "moved; the old conversation file could not be removed: " + left_behind;
+	Notify(id);
+	return true;
+}
+
+bool AgentSessionRuntime::MarkAccessed(const String& id, String& error)
+{
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		int64 old = session->info.accessed;
+		session->info.accessed = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.accessed = old;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
+void AgentSessionRuntime::SetClock(Function<int64()> clock)
+{
+	std::lock_guard<std::mutex> lock(clock_mutex_);
+	clock_ = pick(clock);
+}
+
+int64 AgentSessionRuntime::Now() const
+{
+	std::lock_guard<std::mutex> lock(clock_mutex_);
+	return clock_ ? clock_() : (int64)time(nullptr);
 }
 
 void AgentSessionRuntime::Shutdown()
@@ -791,14 +1516,16 @@ void AgentSessionRuntime::Shutdown()
 			session->shutdown.store(true);
 			session->paused.store(true);
 			session->info.status = "paused";
-			session->info.updated = (int64)time(nullptr);
+			session->info.updated = Now();
 			session->agent.Cancel();
 			sessions.push_back(session.get());
 		}
 		SaveCatalogLocked();
 	}
-	for(RuntimeSession* session : sessions)
+	for(RuntimeSession* session : sessions) {
+		session->approval_wake.notify_all();
 		session->wake.notify_one();
+	}
 	for(RuntimeSession* session : sessions)
 		if(session->worker.joinable())
 			session->worker.join();
@@ -1027,6 +1754,7 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 {
 	response.Clear();
 	error.Clear();
+#ifdef PLATFORM_LINUX
 	if(socket_path.IsEmpty() || socket_path.GetCount() >= (int)sizeof(sockaddr_un::sun_path)) {
 		error = "invalid local broker path";
 		return false;
@@ -1046,6 +1774,12 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 		error = one_error;
 	}
 	return false;
+#else
+	(void)socket_path;
+	(void)request;
+	error = "local agent messaging is currently supported on Linux";
+	return false;
+#endif
 }
 
 bool AgentSessionRuntime::SaveCatalogLocked()

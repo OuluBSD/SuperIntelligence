@@ -650,7 +650,7 @@ void ConversationCtrl::Generate(int parent)
 				on_text("\n\n");                 // the next round's text starts a new paragraph
 			for(const ToolCall& c : res->tool_calls) {
 				bool ok = false;
-				String out = run_tool(conv_path, c, ok);
+				String out = run_tool(conv_path, c, ok, cancel);
 				ChatMessage tm("tool", out);
 				tm.tool_call_id = c.id;
 				msgs.Add(tm);

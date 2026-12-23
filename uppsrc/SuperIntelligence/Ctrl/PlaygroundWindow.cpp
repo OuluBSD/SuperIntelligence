@@ -1,4 +1,5 @@
 #include "Ctrl.h"
+#include <mutex>
 
 NAMESPACE_UPP
 
@@ -66,11 +67,87 @@ void AgentPreviewCtrl::LoadPreview()
 		"The shell is ready for runtime integration."));
 }
 
+struct PlaygroundLocalToolAccess {
+	mutable std::mutex mutex;
+	bool enabled = false;
+	String workspace;
+	ShellTool shell;
+	FileReadTool file_read;
+	FileWriteTool file_write;
+	FileEditTool file_edit;
+	ListDirTool list_dir;
+
+	PlaygroundLocalToolAccess()
+	{
+		shell.timeout_seconds = 45;
+	}
+
+	String GetToolsJson()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if(!enabled)
+			return String();
+		Vector<Tool*> tools = { &shell, &file_read, &file_write, &file_edit, &list_dir };
+		return OpenAiCompatibleProvider::ToolsJson(tools);
+	}
+
+	String Run(const ToolCall& call, bool& ok, std::atomic<bool>& cancel)
+	{
+		String root;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if(!enabled) {
+				ok = false;
+				return "Error: local shell access is disabled.";
+			}
+			root = workspace;
+		}
+		if(cancel.load()) {
+			ok = false;
+			return "Error: tool cancelled before execution.";
+		}
+		Value parsed = ParseJSON(call.arguments);
+		if(!parsed.Is<ValueMap>()) {
+			ok = false;
+			return "Error: tool arguments must be a JSON object.";
+		}
+		ValueMap args = parsed;
+		Tool* tool = nullptr;
+		Vector<Tool*> tools = { &shell, &file_read, &file_write, &file_edit, &list_dir };
+		for(Tool* candidate : tools) {
+			if(call.name == candidate->GetName()) {
+				tool = candidate;
+				break;
+			}
+			for(const String& alias : candidate->GetAliases())
+				if(call.name == alias) {
+					tool = candidate;
+					break;
+				}
+			if(tool)
+				break;
+		}
+		if(!tool) {
+			ok = false;
+			return "Error: unknown local tool: " + call.name;
+		}
+		Value result = tool->ExecuteCancellable(args, root, &cancel);
+		String output = AsString(result);
+		ok = !output.StartsWith("Error:");
+		return output;
+	}
+};
+
 PlaygroundChatCtrl::PlaygroundChatCtrl()
+	: local_tool_access_(std::make_shared<PlaygroundLocalToolAccess>())
 {
 	Add(chat.SizePos());
 	chat.SetStore(String());
 	chat.SetLayout(CHAT_BUBBLES);
+	local_shell_button_.SetLabel("Enable Local Shell...");
+	local_shell_button_.Tip("Opt in to explicit shell and file-tool calls for one conversation.");
+	local_shell_button_.WhenAction = THISBACK(PromptLocalShellOptIn);
+	chat.AddHeaderCtrl(local_shell_button_, Zx(162));
 	chat.WhenProviders = [](Vector<AiProvider>& providers, String& default_id) {
 		AiProviderManager& manager = AiManager();
 		for(int i = 0; i < manager.GetCount(); i++) {
@@ -81,7 +158,18 @@ PlaygroundChatCtrl::PlaygroundChatCtrl()
 		if(AiProvider* provider = manager.GetDefaultProvider())
 			default_id = Nvl(provider->id, provider->name);
 	};
+	auto access = local_tool_access_;
+	chat.WhenTools = [access](const Conversation&) { return access->GetToolsJson(); };
+	chat.WhenToolCall = [access](const String&, const ToolCall& call, bool& ok, std::atomic<bool>& cancel) {
+		return access->Run(call, ok, cancel);
+	};
+	chat.WhenOpen = [this] { DisableLocalShell(); };
 	chat.FillProviders();
+}
+
+PlaygroundChatCtrl::~PlaygroundChatCtrl()
+{
+	DisableLocalShell();
 }
 
 void PlaygroundChatCtrl::Data()
@@ -94,9 +182,94 @@ void PlaygroundChatCtrl::SetStorePath(const String& path)
 {
 	if(store_path_ == path)
 		return;
+	DisableLocalShell();
 	store_path_ = path;
 	chat.SetStore(path);
 	chat.FillProviders();
+}
+
+bool PlaygroundChatCtrl::ConfigureLocalShell(const String& workspace, bool user_confirmed)
+{
+	if(!user_confirmed || !DirectoryExists(workspace))
+		return false;
+	{
+		std::lock_guard<std::mutex> lock(local_tool_access_->mutex);
+		local_tool_access_->workspace = workspace;
+		local_tool_access_->enabled = true;
+	}
+	local_shell_button_.SetLabel("Disable Local Shell");
+	chat.SetStatus("Local shell enabled for this conversation; host access is not sandboxed.");
+	return true;
+}
+
+void PlaygroundChatCtrl::DisableLocalShell()
+{
+	if(!local_tool_access_)
+		return;
+	bool was_enabled = false;
+	{
+		std::lock_guard<std::mutex> lock(local_tool_access_->mutex);
+		was_enabled = local_tool_access_->enabled;
+		local_tool_access_->enabled = false;
+		local_tool_access_->workspace.Clear();
+	}
+	if(was_enabled)
+		chat.Stop();
+	local_shell_button_.SetLabel("Enable Local Shell...");
+}
+
+bool PlaygroundChatCtrl::IsLocalShellEnabled() const
+{
+	std::lock_guard<std::mutex> lock(local_tool_access_->mutex);
+	return local_tool_access_->enabled;
+}
+
+void PlaygroundChatCtrl::PromptLocalShellOptIn()
+{
+	if(IsLocalShellEnabled()) {
+		DisableLocalShell();
+		chat.SetStatus("Local shell disabled.");
+		return;
+	}
+	TopWindow dialog;
+	dialog.Title("Enable Local Shell Access").SetRect(0, 0, Zx(620), Zy(250));
+	Label notice, workspace_label;
+	EditString workspace;
+	Option confirm;
+	Button browse, enable, cancel;
+	notice.SetText("Shell commands and file tools run as your operating-system user. "
+	               "They can access files outside the selected working directory; this is not a sandbox.");
+	workspace_label.SetText("Initial working directory");
+	workspace.SetData(GetCurrentDirectory());
+	confirm.SetLabel("I understand and explicitly enable host shell access for this conversation.");
+	browse.SetLabel("Browse...");
+	enable.SetLabel("Enable Local Shell");
+	cancel.SetLabel("Cancel");
+	dialog.Add(notice.HSizePosZ(12, 12).TopPosZ(14, 52));
+	dialog.Add(workspace_label.LeftPosZ(12, 164).TopPosZ(78, 24));
+	dialog.Add(workspace.HSizePosZ(182, 104).TopPosZ(78, 24));
+	dialog.Add(browse.RightPosZ(12, 82).TopPosZ(78, 24));
+	dialog.Add(confirm.HSizePosZ(12, 12).TopPosZ(118, 28));
+	dialog.Add(enable.RightPosZ(104, 92).BottomPosZ(10, 28));
+	dialog.Add(cancel.RightPosZ(12, 82).BottomPosZ(10, 28));
+	browse.WhenAction = [&] {
+		FileSel select;
+		if(select.ExecuteSelectDir("Choose Local Shell Working Directory"))
+			workspace.SetData(select.Get());
+	};
+	enable.Ok();
+	cancel.Cancel();
+	if(dialog.Execute() != IDOK)
+		return;
+	if(!confirm) {
+		PromptOK("Explicitly confirm host shell access before enabling local tools.");
+		return;
+	}
+	String selected = TrimBoth(~workspace);
+	if(!ConfigureLocalShell(selected, true)) {
+		PromptOK("Select an existing working directory first.");
+		return;
+	}
 }
 
 PlaygroundDebugLog::PlaygroundDebugLog()
@@ -718,7 +891,7 @@ void RegisterPlaygroundComponents()
 	VfsValueExtFactory::Register<AgentTeamThread>("AgentTeamThread", VFSEXT_COMPONENT, "agent_team", "AI Models");
 	VfsValueExtFactory::RegisterCtrl<AgentTeamThread, AgentTeamCtrl>("AgentTeamCtrl");
 
-	VfsValueExtFactory::Register<AgentPreviewThread>("AgentPreview", VFSEXT_COMPONENT, "agent_preview", "AI Models");
+	VfsValueExtFactory::Register<AgentPreviewThread>("AgentPreview", VFSEXT_COMPONENT, "agent_preview", "GUI Widget Demos");
 	VfsValueExtFactory::RegisterCtrl<AgentPreviewThread, AgentPreviewCtrl>("AgentPreviewCtrl");
 
 	VfsValueExtFactory::Register<PlaygroundChatThread>("PlaygroundChat", VFSEXT_COMPONENT, "playground_chat", "AI Models");
@@ -964,9 +1137,8 @@ bool PlaygroundWindow::LoadUserLayout()
 		return false;
 	StringStream input(data);
 	SerializeWindow(input);
-	if(workspace_dock_.IsDocked() && workspace_dock_.GetDockAlign() == DOCK_LEFT) {
+	if(workspace_dock_.IsDocked() && workspace_dock_.GetDockAlign() == DOCK_LEFT)
 		return true;
-	}
 	SetDefaultLayout();
 	return false;
 }
@@ -998,9 +1170,15 @@ void PlaygroundWindow::LoadAppState()
 	for(int i = 0; i < app.tree_nodes.GetCount(); i++) {
 		if(app.tree_nodes[i] && app.tree_nodes[i]->id == node_id) {
 			app.tree.SetCursor(i);
-			break;
+			return;
 		}
 	}
+	if(node_id == "Agents Preview")
+		for(int i = 0; i < app.tree_nodes.GetCount(); i++)
+			if(app.tree_nodes[i] && app.tree_nodes[i]->id == "Agents Preview (Preview)") {
+				app.tree.SetCursor(i);
+				break;
+			}
 }
 
 void PlaygroundWindow::SaveAppState()
@@ -1099,33 +1277,42 @@ void PlaygroundWindow::InitDemoWorkspace()
 	hash_t debug_type = TypedStringHasher<PlaygroundDebugThread>("PlaygroundDebug");
 	hash_t sessions_type = TypedStringHasher<AgentSessionsThread>("AgentSessions");
 
-	app.AddNode(&root, "Text Completion", completion_type);
-	if(root.sub.GetCount() > 0 && root.sub[0].ext) {
-		CompletionThread* thread = dynamic_cast<CompletionThread*>(&*root.sub[0].ext);
+	app.AddNode(&root, "AI Models", 0);
+	VfsValue& ai_models = root.sub.Top();
+	app.AddNode(&ai_models, "Text Completion", completion_type);
+	if(ai_models.sub.GetCount() > 0 && ai_models.sub[0].ext) {
+		CompletionThread* thread = dynamic_cast<CompletionThread*>(&*ai_models.sub[0].ext);
 		if(thread)
 			thread->prompt = "Write a quick C++ function to compute fibonacci numbers:";
 	}
 
-	app.AddNode(&root, "General Chat", chat_type);
-	if(root.sub.GetCount() > 1 && root.sub[1].ext) {
-		ChatThread* thread = dynamic_cast<ChatThread*>(&*root.sub[1].ext);
+	app.AddNode(&ai_models, "General Chat", chat_type);
+	if(ai_models.sub.GetCount() > 1 && ai_models.sub[1].ext) {
+		ChatThread* thread = dynamic_cast<ChatThread*>(&*ai_models.sub[1].ext);
 		if(thread) {
 			int user = thread->conversation.Add(-1, "user", "Hello AI!").id;
 			thread->conversation.Add(user, "assistant", "Hello! How can I assist you today?");
 		}
 	}
-	app.AddNode(&root, "Agent Team", agent_team_th);
-	app.AddNode(&root, "Agents Preview", preview_type);
-	app.AddNode(&root, "Chat", playground_chat_type);
-	app.AddNode(&root, "Debug", debug_type);
-	app.AddNode(&root, "Sessions", sessions_type);
+	app.AddNode(&ai_models, "Agent Team", agent_team_th);
+	app.AddNode(&ai_models, "Chat", playground_chat_type);
+	app.AddNode(&ai_models, "Sessions", sessions_type);
+
+	app.AddNode(&root, "GUI Widget Demos", 0);
+	VfsValue& demos = root.sub.Top();
+	app.AddNode(&demos, "Agents Preview (Preview)", preview_type);
+
+	app.AddNode(&root, "System", 0);
+	VfsValue& system = root.sub.Top();
+	app.AddNode(&system, "Debug", debug_type);
 
 	app.SyncTree();
-	int root_item = app.tree.GetChild(0, 0);
-	if(root_item >= 0 && app.tree.GetChildCount(root_item) > 0) {
-		app.tree.SetCursor(app.tree.GetChild(root_item, 0));
-		app.OnTreeCursor();
-	}
+	for(int i = 0; i < app.tree_nodes.GetCount(); i++)
+		if(app.tree_nodes[i] && app.tree_nodes[i]->id == "Text Completion") {
+			app.tree.SetCursor(i);
+			app.OnTreeCursor();
+			break;
+		}
 }
 
 void RunAiPlayground()

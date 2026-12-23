@@ -1,0 +1,7 @@
+{border:┌─┬────────┐}
+{border:│}{th:a}{border:│}{th:bbbbbbbb}{border:│}
+{border:│} {border:│}{th:bb}      {border:│}
+{border:├─┼────────┤}
+{border:│}1{border:│}two     {border:│}
+{border:│} {border:│}words   {border:│}
+{border:└─┴────────┘}

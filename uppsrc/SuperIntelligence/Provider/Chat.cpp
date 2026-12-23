@@ -341,7 +341,8 @@ bool ParseChatReply(const String& json, ChatResult& r)
 }
 
 ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, const Vector<ChatMessage>& messages,
-                          const ChatOptions& opt, Function<void (const String&)> on_text, std::atomic<bool> *cancel)
+                          const ChatOptions& opt, Function<void (const String&)> on_text, std::atomic<bool> *cancel,
+                          Function<void (const String&)> on_reasoning)
 {
 	ChatResult r;
 	int64 t0 = msecs();
@@ -406,8 +407,12 @@ ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, cons
 					if(IsValueArray(ch) && ch.GetCount()) {
 						Value delta = ch[0]["delta"];
 						AddToolCallDeltas(calls, delta["tool_calls"]);
-						if(!IsNull(delta["reasoning"]))
-							reasoning << AsString(delta["reasoning"]);
+						if(!IsNull(delta["reasoning"])) {
+							String piece = AsString(delta["reasoning"]);
+							reasoning << piece;
+							if(on_reasoning && piece.GetCount())
+								on_reasoning(piece);
+						}
 						String piece = delta["content"];
 						if(piece.GetCount()) {
 							text.Cat(piece);
@@ -475,6 +480,8 @@ ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, cons
 				budget--;
 				continue;          // OpenRouter reports provider failures with 200 and an error object
 			}
+			if(on_reasoning && reply.reasoning.GetCount())
+				on_reasoning(reply.reasoning);
 			if(on_text && reply.text.GetCount())
 				on_text(reply.text);
 			delivered = true;
