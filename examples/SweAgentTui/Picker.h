@@ -22,6 +22,7 @@ struct PickerItem : Moveable<PickerItem> {
 	String keywords;   // more text the filter matches (ranked below a name match)
 	bool   current = false; // "●" in the left gutter (the current model, session, ...)
 	bool   ok = false;      // "✓" in the gutter (a provider whose key is set), unless current
+	bool   browse = false;  // listed only while the query is empty (a "Recent" copy of another item)
 	int    value = 0;       // the caller's value
 
 	PickerItem() {}
@@ -33,12 +34,16 @@ struct PickerItem : Moveable<PickerItem> {
 // as kilo's session list (ctrl+d delete, ctrl+r rename; 154008.419). With a `confirm` text the
 // first press only marks the item: its row shows the text on the picker_danger bar; a second
 // press of the same key on it acts. Any other key or a cursor move drops the mark.
+// An `any` action needs no selected item (kilo's ctrl+a scope toggle): it closes the picker with
+// its code also when nothing matches (PickerResult::item is then -1).
 struct PickerAction : Moveable<PickerAction> {
 	dword  key = 0;
 	int    code = 0;
 	String confirm; // "Press ctrl+d again to confirm"; empty = act at once
+	bool   any = false;
 	PickerAction() {}
-	PickerAction(dword key, int code, const String& confirm = String()) : key(key), code(code), confirm(confirm) {}
+	PickerAction(dword key, int code, const String& confirm = String(), bool any = false)
+		: key(key), code(code), confirm(confirm), any(any) {}
 };
 
 struct PickerSpec {
@@ -170,9 +175,9 @@ public:
 };
 
 struct PickerResult {
-	int    item = -1;  // -1 = cancelled
+	int    item = -1;  // -1 = cancelled (or an `any` action with no item selected)
 	int    value = 0;  // the item's value
-	int    action = 0; // the PickerAction code that closed it; 0 = picked (Enter, click)
+	int    action = 0; // the PickerAction code that closed it; 0 = picked (Enter, click) or cancelled
 	String query;
 };
 // Shows the panel as a modal full-screen window until an item is picked (Enter, click) or ESC.

@@ -30,7 +30,9 @@ file
 	Picker.cpp,
 	Picker.h,
 	Commands.cpp,
-	Commands.h;
+	Commands.h,
+	Recall.cpp,
+	Recall.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

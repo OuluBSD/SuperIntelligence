@@ -1,4 +1,5 @@
 #include "Picker.h"
+#include "Recall.h"
 #include "Popup.h"
 #ifdef PLATFORM_TUI
 #include <CtrlCore/TuiFontSys.h>
@@ -61,6 +62,7 @@ Vector<int> PickerMatches(const PickerSpec& spec, const String& query)
 	Vector<int> score;
 	for(int i = 0; i < spec.items.GetCount(); i++) {
 		const PickerItem& it = spec.items[i];
+		if(it.browse && !TrimBoth(query).IsEmpty()) continue;
 		int s = PickerFuzzyScore(query, it.label);
 		if(s >= 0) s += 1000; // a name match ranks above a detail or keyword match
 		else if(!spec.dropdown) s = max(PickerFuzzyScore(query, it.detail), PickerFuzzyScore(query, it.keywords));
@@ -392,7 +394,7 @@ bool PickerPanel::Key(dword key, int count)
 		return !spec_.dropdown;
 	for(const PickerAction& a : spec_.actions)
 		if(a.key && a.key == key) {
-			if(state_.cursor < 0) return true;
+			if(state_.cursor < 0 && !a.any) return true;
 			if(a.confirm.GetCount() && !(state_.confirm == state_.cursor && confirm_key_ == key)) {
 				state_.confirm = state_.cursor;
 				state_.confirm_text = a.confirm;
@@ -530,7 +532,7 @@ PickerResult RunPicker(const PickerSpec& spec)
 	win.panel.CaptureBackdrop();
 	win.SetRect(0, 0, screen.cx * cs.cx, screen.cy * cs.cy);
 	int picked = -1, action = 0;
-	win.panel.WhenPick = [&](int item) { picked = item; win.Break(IDOK); };
+	win.panel.WhenPick = [&](int item) { picked = item; action = 0; win.Break(IDOK); };
 	win.panel.WhenAction = [&](int code, int item) { picked = item; action = code; win.Break(IDOK); };
 	win.panel.WhenCancel = [&] { win.Break(IDCANCEL); };
 	win.ActiveFocus(win.panel);
@@ -541,6 +543,8 @@ PickerResult RunPicker(const PickerSpec& spec)
 		result.value = spec.items[picked].value;
 		result.action = action;
 	}
+	else
+		result.action = action; // an `any` action without a selected item
 	return result;
 }
 
@@ -590,8 +594,11 @@ bool PopupAsPicker(const PopupSpec& popup, PickerSpec& picker, const Vector<bool
 		it.ok = !model && i < ready.GetCount() && ready[i];
 		it.value = i;
 	}
-	if(model)
+	if(model) {
+		// Task51: the models chosen most (frecency) first again under "Recent".
+		AddRecentSection(picker, [](const PickerItem& it) { return ModelRecallKey(it.label); });
 		picker.hints << "Choose" << "enter" << "Cancel" << "esc";
+	}
 	return true;
 }
 
@@ -599,11 +606,19 @@ PopupResult RunPopupOrPicker(const PopupSpec& spec, Function<PopupResult (const 
                              const Vector<bool>& ready)
 {
 	PickerSpec picker;
-	if(!PopupAsPicker(spec, picker, ready))
-		return popup(spec);
-	PickerResult r = RunPicker(picker);
 	PopupResult out;
-	out.choice = r.item < 0 ? -1 : r.value;
+	if(!PopupAsPicker(spec, picker, ready))
+		out = popup(spec);
+	else {
+		PickerResult r = RunPicker(picker);
+		out.choice = r.item < 0 ? -1 : r.value;
+	}
+	// Task51: a chosen model counts for the model picker's Recent section (both themes).
+	if(spec.id == "model" && out.choice >= 0 && out.choice < spec.rows.GetCount()) {
+		String label = spec.rows[out.choice];
+		if(label.EndsWith("*")) label.Trim(label.GetCount() - 1);
+		Recall().Touch(ModelRecallKey(label));
+	}
 	return out;
 }
 

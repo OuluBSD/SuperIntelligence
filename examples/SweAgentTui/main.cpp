@@ -17,6 +17,7 @@
 #include "ExitSummary.h"
 #include "Picker.h"
 #include "Commands.h"
+#include "Recall.h"
 
 using namespace Upp;
 
@@ -1672,6 +1673,7 @@ class SessionWindow : public TopWindow {
 	ToastCtrl toast_;
 	int64 toast_until_ = 0;                       // ClockMs() when the toast goes
 	BusyNote busy_note_;                          // the input bar's note after a refused send
+	VectorMap<String, HistoryBrowse> browse_;     // by session: Up/Down through its earlier prompts (Task51)
 	bool shell_mode_ = false;
 	VectorMap<String, String> job_kind_;          // by session: "compact" or "shell" while that job runs
 	VectorMap<String, String> turn_mode_;         // by group key: the agent mode its footer shows
@@ -2270,6 +2272,7 @@ class SessionWindow : public TopWindow {
 			return;
 		}
 		ClearComposer();
+		NoteCommandUse(cmd.id);
 		RunCommand(cmd.id);
 	}
 	// "/name args" typed out: run it (Enter, Ctrl-D).
@@ -2281,6 +2284,7 @@ class SessionWindow : public TopWindow {
 		if(id < 0) return false;
 		HideSlash();
 		ClearComposer();
+		NoteCommandUse(id);
 		RunCommand(id, 0, sp < 0 ? String() : TrimBoth(text.Mid(sp)));
 		return true;
 	}
@@ -2339,6 +2343,16 @@ class SessionWindow : public TopWindow {
 			if(block.GetCount()) ToggleBlock(block);
 			return true;
 		}
+		case CMD_HISTORY_PREV: return StepHistory(-1);
+		case CMD_HISTORY_NEXT: return StepHistory(1);
+		case CMD_STASH: StashDraft(); return true;
+		case CMD_STASH_POP: {
+			StashEntry e;
+			if(!Recall().Pop(e)) ShowToast("The stash is empty");
+			else RestoreDraft(e.text);
+			return true;
+		}
+		case CMD_STASH_LIST: ShowStash(); return true;
 		case CMD_PAGE_UP: transcript_.PageUpView(); UpdateSelectedStatus(); return true;
 		case CMD_END: transcript_.EndView(); UpdateSelectedStatus(); return true;
 		case CMD_NEW_THREAD: if(!search_) NewThread(); return true;
@@ -2359,17 +2373,89 @@ class SessionWindow : public TopWindow {
 		}
 		return false;
 	}
+	// ---- Task51: prompt history and the stash ----
+	// Up/Down in the Input pane (from its first / last line): the thread's earlier prompts
+	// (HistoryBrowse). Shell commands come back in shell mode (themes with composer_panel only).
+	bool StepHistory(int dir) {
+		if(!details_ || selected_id_.IsEmpty()) return false;
+		String text = ~composer_;
+		int cursor = composer_.GetCursor(), line = composer_.GetLine(cursor);
+		if(dir < 0 ? line > 0 : line < composer_.GetLineCount() - 1) return false;
+		bool shells = ActiveTheme().composer_panel;
+		HistoryBrowse& b = browse_.GetAdd(selected_id_);
+		if(b.back > 0 && text != b.shown) b.Reset();
+		// A shell mode the user switched on keeps its (empty) input as the draft.
+		if(b.back == 0 && shell_mode_) return false;
+		PromptEntry e;
+		if(!b.Step(Recall().Prompts(selected_id_, shells), dir, text, e)) return false;
+		HideSlash();
+		composer_.Set(e.text);
+		composer_.SetCursor(dir < 0 ? 0 : composer_.GetLength());
+		SetShellMode(shells && e.shell);
+		UpdateSelectedStatus();
+		return true;
+	}
+	void ResetHistory() { int i = browse_.Find(selected_id_); if(i >= 0) browse_[i].Reset(); }
+	void RestoreDraft(const String& text) {
+		HideSlash();
+		SetShellMode(false);
+		composer_.Set(text);
+		composer_.SetCursor(composer_.GetLength());
+		ResetHistory();
+		if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
+	}
+	// ctrl+s: the draft goes to the stash (Recall()) and the input is cleared.
+	void StashDraft() {
+		String text = ~composer_;
+		if(TrimBoth(text).IsEmpty()) { ShowToast("Nothing to stash"); return; }
+		Recall().Push(text, selected_id_);
+		ClearComposer();
+		SetShellMode(false);
+		ResetHistory();
+		ShowToast(Format("Draft stashed (%d)", Recall().Stash().GetCount()));
+	}
+	// ctrl+o, /stashes: the stashed drafts, newest first; the chosen one replaces the input.
+	// Picker themes: kilo's Stash dialog (ctrl+d twice deletes, the list comes back); others:
+	// a popup list.
+	void ShowStash() {
+		HideSlash();
+		for(;;) {
+			const Vector<StashEntry>& stash = Recall().Stash();
+			if(stash.IsEmpty()) { ShowToast("The stash is empty"); return; }
+			int index = -1;
+			bool remove = false;
+			if(ActiveTheme().picker_panels) {
+				Ptr<Ctrl> was = GetFocusCtrl();
+				popup_open_ = true;
+				PickerResult r = RunPicker(StashPickerSpec(stash, RecallNow()));
+				popup_open_ = false;
+				if(was && was->IsVisible()) was->SetFocus();
+				if(r.item < 0) return;
+				index = r.value;
+				remove = r.action == STASH_DELETE;
+			}
+			else {
+				PopupResult r = ShowPopup(StashPopupSpec(stash, RecallNow()));
+				index = StashPopupEntry(stash, r.choice);
+				if(index < 0) return;
+			}
+			if(remove) { Recall().Remove(index); continue; }
+			StashEntry e;
+			if(Recall().Take(index, e)) RestoreDraft(e.text);
+			return;
+		}
+	}
 	// ctrl+p, /help (themes with picker_panels): every command of this view with its keys; the
 	// picked one runs where the focus was.
 	void ShowPalette() {
 		HideSlash();
 		Ptr<Ctrl> focus = GetFocusCtrl();
 		popup_open_ = true;
-		PickerResult r = RunPicker(CommandPaletteSpec(details_ ? CW_THREAD : CW_LIST, ActiveTheme()));
+		PickerResult r = RunPicker(CommandPaletteSpec(details_ ? CW_THREAD : CW_LIST, ActiveTheme(), true));
 		popup_open_ = false;
 		if(focus) focus->SetFocus();
 		else if(details_) composer_.SetFocus();
-		if(r.item >= 0) RunCommand(r.value);
+		if(r.item >= 0) { NoteCommandUse(r.value); RunCommand(r.value); }
 	}
 	// Task50, 'd' (or ctrl+d twice in the sessions picker): the runtime refuses a busy thread, and
 	// keeps the thread if its file cannot be removed; both are shown in an error popup.
@@ -2379,7 +2465,8 @@ class SessionWindow : public TopWindow {
 		if(ask && ShowPopup(DeleteThreadSpec(info.name)).choice != 0) return false;
 		String error;
 		if(!runtime_->Delete(id, error)) { ShowPopup(ThreadErrorSpec("Delete failed: " + error)); return false; }
-		drafts_.RemoveKey(id); view_positions_.RemoveKey(id); view_follow_.RemoveKey(id);
+		drafts_.RemoveKey(id); view_positions_.RemoveKey(id); view_follow_.RemoveKey(id); browse_.RemoveKey(id);
+		Recall().ForgetThread(id);
 		if(last_opened_ == id) last_opened_.Clear();
 		if(details_ && selected_id_ == id) { selected_id_.Clear(); ShowList(); }
 		else if(!details_) UpdateList();
@@ -2415,15 +2502,28 @@ class SessionWindow : public TopWindow {
 	void ShowSessions() {
 		HideSlash();
 		String focus = details_ ? selected_id_ : table_.SelectedId();
+		bool every = false; // Task51: ctrl+a lists the threads of all workspaces
 		for(;;) {
 			Vector<AgentSessionInfo> all = runtime_->List();
 			Ptr<Ctrl> was = GetFocusCtrl();
 			popup_open_ = true;
-			PickerResult r = RunPicker(SessionsPickerSpec(all, details_ ? selected_id_ : String(), focus, Now()));
+			PickerResult r = RunPicker(SessionsPickerSpec(all, details_ ? selected_id_ : String(), focus, Now(),
+			                                              every ? String() : config_.workspace_dir));
 			popup_open_ = false;
 			if(was && was->IsVisible()) was->SetFocus();
+			if(r.action == SESSION_SCOPE) {
+				every = !every;
+				if(r.item >= 0 && r.value >= 0 && r.value < all.GetCount()) focus = all[r.value].id;
+				continue;
+			}
 			if(r.item < 0 || r.value < 0 || r.value >= all.GetCount()) return;
 			String id = all[r.value].id;
+			if(r.action == SESSION_PIN) {
+				String error;
+				if(!runtime_->SetPinned(id, !all[r.value].pinned, error)) ShowPopup(ThreadErrorSpec("Pin failed: " + error));
+				focus = id;
+				continue;
+			}
 			if(r.action == SESSION_DELETE) {
 				DeleteThread(id, false);
 				if(!details_ && table_.IsCursor()) focus = table_.SelectedId();
@@ -2461,6 +2561,8 @@ class SessionWindow : public TopWindow {
 		if(command.IsEmpty()) return;
 		if(IsSessionBusy()) { RejectBusy(BUSY_RUN_TEXT); return; }
 		if(!runtime_->RunShell(selected_id_, command, error)) { ShowToast("Shell failed: " + error); return; }
+		Recall().AddPrompt(selected_id_, command, true);
+		ResetHistory();
 		job_kind_.GetAdd(selected_id_) = "shell";
 		ClearComposer();
 		SetShellMode(false);
@@ -2690,9 +2792,12 @@ class SessionWindow : public TopWindow {
 			started_shown_ = true;
 			ShowHelpOnce(THREAD_STARTED_HELP, ThreadStartedSpec());
 		}
-		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, ~composer_, error)) {
+		String text = ~composer_;
+		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, text, error)) {
 			status_.SetText("Send failed: " + error); return;
 		}
+		Recall().AddPrompt(selected_id_, text, false);
+		ResetHistory();
 		composer_.Set(String());
 		TextCtrl::EditPos empty;
 		composer_.SetEditPos(empty);
@@ -2943,6 +3048,7 @@ public:
 		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), tools,
 		                                                AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS);
 		if(fake_) runtime_->SetClock([] { return s_fake_now.load(); });
+		if(fake_) SetRecallClock([] { return s_fake_now.load(); }); // stash ages and frecency (Task51)
 		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
 		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
 		s_session_window = this; Ctrl::InstallKeyHook(SessionKeyHook);
@@ -3234,7 +3340,8 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /exit /help /rename /workspace ", "the slash popup lists every command");
+	ok &= Check(names("") == "/compact /copy /config /exit /help /rename /workspace /unstash /stashes ",
+	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
 	ok &= Check(FindSlashCommand("/compact") >= 0 && FindSlashCommand("/help") >= 0 && FindSlashCommand("/nope") < 0 &&
@@ -3244,8 +3351,8 @@ static bool RunComposerModeTests()
 	PickerState st;
 	st.cursor = 0;
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
-	ok &= Check(rows.GetCount() == 7 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace"),
-	            "the slash popup: seven rows right above the input bar");
+	ok &= Check(rows.GetCount() == 9 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
+	            rows[8].StartsWith("\xe2\x94\x83 /stashes"), "the slash popup: nine rows right above the input bar (Task51: two stash commands)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&
@@ -3349,6 +3456,10 @@ GUI_APP_MAIN
 		SetExitCode(RunCommandTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-recall") >= 0) {
+		SetExitCode(RunRecallTests() ? 0 : 1);
+		return;
+	}
 	if(FindArgument(arguments, "--test-session-actions") >= 0) {
 		SetExitCode(RunSessionActionTests() ? 0 : 1);
 		return;
@@ -3423,7 +3534,10 @@ GUI_APP_MAIN
 	bool kilo_replay = FindArgument(arguments, "--kilo-transcript-replay") >= 0;
 	// --kilo-composer-replay: the kilo composer with a fake provider (a short answer of 21.4K
 	// tokens; /compact's summary held until F6), approvals on for '!' shell commands.
-	bool composer_replay = FindArgument(arguments, "--kilo-composer-replay") >= 0;
+	// --recall-replay (Task51): the same fake provider in any theme, for the prompt history, the
+	// stash and the Recent sections (their files in the caller's fake HOME).
+	bool composer_replay = FindArgument(arguments, "--kilo-composer-replay") >= 0 ||
+	                       FindArgument(arguments, "--recall-replay") >= 0;
 	// --session-actions-replay (Task50): the --sessions-replay fake provider in the workspace the
 	// caller names (SWEAGENT_WORKSPACE), so its move popup lists the same folders in every run.
 	bool actions_replay = FindArgument(arguments, "--session-actions-replay") >= 0;
@@ -3465,7 +3579,7 @@ GUI_APP_MAIN
 			String env, command;
 			// A replay reopens with its own switch (its fake provider and clock) and workspace.
 			static const char *replay_switches[] = {
-				"--kilo-transcript-replay", "--kilo-composer-replay", "--session-actions-replay", "--noctium-flow-replay", "--tools-replay",
+				"--kilo-transcript-replay", "--kilo-composer-replay", "--recall-replay", "--session-actions-replay", "--noctium-flow-replay", "--tools-replay",
 				"--thread-view-replay", "--start-flow-replay", "--markdown-replay", "--viewport-replay", "--sessions-replay",
 			};
 			if(sessions_replay)

@@ -412,30 +412,55 @@ String SessionDayLabel(int64 t, int64 now)
 	return sp > 0 ? text.Left(sp) : text;
 }
 
+static String WorkspaceKey(const String& folder)
+{
+	String f = NormalizePath(folder);
+	while(f.GetCount() > 1 && f.EndsWith("/")) f.Trim(f.GetCount() - 1);
+	return f;
+}
+
+bool ThreadInWorkspace(const AgentSessionInfo& info, const String& folder)
+{
+	String f = WorkspaceKey(folder);
+	return (info.workspace_dir.GetCount() && WorkspaceKey(info.workspace_dir) == f) ||
+	       (info.linked_workspace.GetCount() && WorkspaceKey(info.linked_workspace) == f);
+}
+
 PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
-                              int64 now)
+                              int64 now, const String& scope)
 {
 	PickerSpec s;
 	s.id = "sessions";
-	s.title = "Threads";
+	s.title = scope.GetCount() ? "Threads (this workspace)" : "Threads (all workspaces)";
 	s.large = true;
 	Vector<int> order;
-	for(int i = 0; i < all.GetCount(); i++)
-		if(!all[i].archived) order.Add(i);
+	for(int i = 0; i < all.GetCount(); i++) {
+		const AgentSessionInfo& info = all[i];
+		if(info.archived) continue;
+		if(scope.GetCount() && !info.pinned && info.id != current && info.id != focus && !ThreadInWorkspace(info, scope))
+			continue;
+		order.Add(i);
+	}
 	auto when = [&](int i) { return all[i].modified > 0 ? all[i].modified : all[i].updated; };
-	StableSort(order, [&](int a, int b) { return when(a) > when(b); });
+	StableSort(order, [&](int a, int b) {
+		if(all[a].pinned != all[b].pinned) return all[a].pinned;
+		return when(a) > when(b);
+	});
 	for(int i : order) {
 		const AgentSessionInfo& info = all[i];
 		bool busy = info.status == "running" || info.status == "queued";
 		PickerItem& it = s.items.Add(PickerItem(info.name, busy ? String("running") : String(),
-		                                        SessionDayLabel(when(i), now)));
+		                                        info.pinned ? String("Pinned") : SessionDayLabel(when(i), now)));
 		it.current = info.id == current;
 		it.value = i;
 		if(info.id == focus) s.focus = s.items.GetCount() - 1;
 	}
-	s.hints << "delete" << "ctrl+d" << "rename" << "ctrl+r";
+	s.hints << "delete" << "ctrl+d" << "rename" << "ctrl+r" << "pin" << "ctrl+f" << (scope.GetCount() ? "all" : "this workspace")
+	        << "ctrl+a";
 	s.actions.Add(PickerAction(K_CTRL_D, SESSION_DELETE, "Press ctrl+d again to confirm"));
 	s.actions.Add(PickerAction(K_CTRL_R, SESSION_RENAME));
+	s.actions.Add(PickerAction(K_CTRL_F, SESSION_PIN));
+	s.actions.Add(PickerAction(K_CTRL_A, SESSION_SCOPE, String(), true));
 	return s;
 }
 
@@ -589,8 +614,8 @@ bool RunSessionActionTests()
 		                       (sp.items[r.item].detail.GetCount() ? "(" + sp.items[r.item].detail + ")" : String())
 		                     : r.heading.GetCount() ? "#" + r.heading : String("-")) << "|";
 	ok &= ListExpect(shape == "#Today|alpha|gamma*(running)|-|#Yesterday|beta|", "sessions picker rows: " + shape);
-	ok &= ListExpect(sp.title == "Threads" && sp.large && sp.items[sp.focus].label == "beta" &&
-	                 sp.items[sp.focus].value == 1 && sp.actions.GetCount() == 2 &&
+	ok &= ListExpect(sp.title == "Threads (all workspaces)" && sp.large && sp.items[sp.focus].label == "beta" &&
+	                 sp.items[sp.focus].value == 1 && sp.actions.GetCount() == 4 &&
 	                 sp.actions[0].key == K_CTRL_D && sp.actions[0].code == SESSION_DELETE &&
 	                 sp.actions[0].confirm == "Press ctrl+d again to confirm" &&
 	                 sp.actions[1].key == K_CTRL_R && sp.actions[1].confirm.IsEmpty(),
@@ -598,10 +623,40 @@ bool RunSessionActionTests()
 	PickerState st;
 	st.cursor = 0;
 	Vector<String> text = PickerText(sp, st, pane);
-	ok &= ListExpect(text.GetCount() >= 12 && text[1] == "    Threads" + String(' ', 70) + "esc" && text[5] == "    Today" &&
-	                 text[6] == "    alpha" && text[7].StartsWith("  \xe2\x97\x8f gamma running") &&
-	                 text[text.GetCount() - 2] == "    delete ctrl+d  rename ctrl+r",
+	ok &= ListExpect(text.GetCount() >= 12 && text[1] == "    Threads (all workspaces)" + String(' ', 53) + "esc" &&
+	                 text[5] == "    Today" && text[6] == "    alpha" && text[7].StartsWith("  \xe2\x97\x8f gamma running") &&
+	                 text[text.GetCount() - 2] == "    delete ctrl+d  rename ctrl+r  pin ctrl+f  this workspace ctrl+a",
 	                 "sessions picker text: " + (text.GetCount() >= 8 ? text[1] + "|" + text[6] + "|" + text[7] : String()));
+	// Task51: ctrl+f pins (at once), ctrl+a switches the scope even with nothing selected; a pinned
+	// thread comes first under "Pinned"; the scope keeps the open, focused and pinned threads.
+	ok &= ListExpect(sp.actions[2].key == K_CTRL_F && sp.actions[2].code == SESSION_PIN && sp.actions[2].confirm.IsEmpty() &&
+	                 sp.actions[3].key == K_CTRL_A && sp.actions[3].code == SESSION_SCOPE && sp.actions[3].any,
+	                 "sessions picker: ctrl+f pins, ctrl+a switches the scope");
+	all[1].pinned = true;
+	auto picker_shape = [&](const PickerSpec& p) {
+		String out;
+		for(const PickerRow& r : PickerRows(p, String()))
+			out << (r.IsItem() ? p.items[r.item].label : r.heading.GetCount() ? "#" + r.heading : String("-")) << "|";
+		return out;
+	};
+	String pinned = picker_shape(SessionsPickerSpec(all, "2", "1", now));
+	ok &= ListExpect(pinned == "#Pinned|beta|-|#Today|alpha|gamma|", "a pinned thread first: " + pinned);
+	all[0].workspace_dir = a; all[1].workspace_dir = a; all[2].workspace_dir = a;
+	all[0].linked_workspace.Clear(); all[2].linked_workspace.Clear();
+	all[0].workspace_dir = b;
+	all[2].linked_workspace = b + "/";
+	PickerSpec scoped = SessionsPickerSpec(all, "", "", now, b);
+	ok &= ListExpect(scoped.title == "Threads (this workspace)" && picker_shape(scoped) == "#Pinned|beta|-|#Today|alpha|gamma|" &&
+	                 scoped.hints[6] == "all", "scope b: stored or linked there, and the pinned one: " + picker_shape(scoped));
+	all[1].pinned = false;
+	String none = AppendFileName(root, "none");
+	scoped = SessionsPickerSpec(all, "", "", now, none);
+	ok &= ListExpect(scoped.items.IsEmpty(), "a folder without threads: none listed");
+	scoped = SessionsPickerSpec(all, "2", "0", now, none);
+	ok &= ListExpect(picker_shape(scoped) == "#Today|alpha|gamma|", "the open and the focused thread stay listed: " +
+	                 picker_shape(scoped));
+	ok &= ListExpect(ThreadInWorkspace(all[2], b) && !ThreadInWorkspace(all[1], b) && ThreadInWorkspace(all[1], a + "/"),
+	                 "ThreadInWorkspace: stored or linked, a trailing / is the same folder");
 	// The move popup as kilo's "Move session" picker: Current, Other, then Another folder.
 	String theme = ActiveThemeName();
 	PickerSpec mp;

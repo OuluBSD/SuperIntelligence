@@ -13,6 +13,8 @@ enum CommandId {
 	// The thread view
 	CMD_SEND, CMD_STOP, CMD_COMPACT, CMD_COPY, CMD_CONFIG, CMD_BACK, CMD_PALETTE, CMD_RENAME, CMD_WORKSPACE,
 	CMD_MODE, CMD_SHELL, CMD_FOCUS_INPUT, CMD_FOCUS_HISTORY, CMD_BLOCK, CMD_PAGE_UP, CMD_END,
+	// The composer's prompt history and stash (Task51)
+	CMD_HISTORY_PREV, CMD_HISTORY_NEXT, CMD_STASH, CMD_STASH_POP, CMD_STASH_LIST,
 	// The thread list
 	CMD_NEW_THREAD, CMD_QUICK_THREAD, CMD_OPEN, CMD_SESSIONS, CMD_SEARCH, CMD_ARCHIVE, CMD_UNARCHIVE, CMD_DELETE,
 	CMD_MOVE, CMD_PREV, CMD_NEXT,
@@ -62,8 +64,13 @@ String            CommandKeyText(const CommandDef& c, int view);
 // The slash popup above the composer: the commands with a slash name, in table order.
 PickerSpec        SlashSpec();
 // The command palette of a view (CW_LIST or CW_THREAD): its commands in sections, the keys
-// right-aligned, the slash name as the detail; the item value is the command id.
-PickerSpec        CommandPaletteSpec(int view, const Theme& theme);
+// right-aligned, the slash name as the detail; the item value is the command id. With frecency
+// data (Task51) the most used commands come first again under "Recent" while nothing is typed.
+PickerSpec        CommandPaletteSpec(int view, const Theme& theme, bool recent = false);
+// The frecency key of a command ("command:<title>"); NoteCommandUse counts a run from the palette
+// or a slash command (Recall()).
+String            CommandRecallKey(int id);
+void              NoteCommandUse(int id);
 
 bool              RunCommandTests();
 

@@ -110,9 +110,16 @@ String SessionDayLabel(int64 t, int64 now);
 // are not archived, newest first, under their day; "●" on `current` (the open thread); the
 // selection on `focus`; "running" after a busy one. Item values index `all`. Actions: ctrl+d
 // deletes (a second ctrl+d confirms), ctrl+r renames.
-enum { SESSION_DELETE = 1, SESSION_RENAME = 2 };
+// Task51 (kilo's pin/unpin and worktree scope): pinned threads come first under "Pinned"; ctrl+f
+// pins or unpins the selected one. With a `scope` folder only the threads stored in or linked
+// to it are listed (and the open, focused and pinned ones), titled "Threads (this workspace)";
+// an empty scope lists all, "Threads (all workspaces)". ctrl+a switches (SESSION_SCOPE, also
+// with nothing selected).
+enum { SESSION_DELETE = 1, SESSION_RENAME = 2, SESSION_PIN = 3, SESSION_SCOPE = 4 };
 PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
-                              int64 now);
+                              int64 now, const String& scope = String());
+// A thread belongs to `folder`: it is stored there or linked to it.
+bool       ThreadInWorkspace(const AgentSessionInfo& info, const String& folder);
 
 bool RunThreadListTests();
 bool RunSessionActionTests();

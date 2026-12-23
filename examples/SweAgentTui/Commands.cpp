@@ -1,4 +1,5 @@
 #include "Commands.h"
+#include "Recall.h"
 
 namespace Upp {
 
@@ -36,6 +37,16 @@ static const CommandDef COMMANDS[] = {
 	  { { K_F7, "f7", CW_THREAD }, {} }, nullptr, false, 0, true },
 	{ CMD_END, "Jump to the end", "View", "Follow the newest message",
 	  { { K_F8, "f8", CW_THREAD }, {} }, nullptr, false, 0, true },
+	{ CMD_HISTORY_PREV, "Previous prompt", "Prompt", "An earlier prompt of this thread (from an empty input)",
+	  { { K_UP, "up", CW_INPUT }, {} }, nullptr, false, 0, true },
+	{ CMD_HISTORY_NEXT, "Next prompt", "Prompt", "Back towards the newest prompt and the empty input",
+	  { { K_DOWN, "down", CW_INPUT }, {} }, nullptr, false, 0, true },
+	{ CMD_STASH, "Stash the draft", "Prompt", "Put the input aside and clear it",
+	  { { K_CTRL_S, "ctrl+s", CW_INPUT }, {} }, nullptr, false, 0, true },
+	{ CMD_STASH_POP, "Restore the last stash", "Prompt", "The newest stashed draft back into the input",
+	  { {}, {} }, "/unstash", false, 0, true },
+	{ CMD_STASH_LIST, "Stashed drafts", "Prompt", "Restore or delete a stashed draft",
+	  { { K_CTRL_O, "ctrl+o", CW_THREAD }, {} }, "/stashes", false, 0, true },
 	{ CMD_NEW_THREAD, "New thread", "Threads", "Name a new thread",
 	  { { 'n', "n", CW_LIST }, {} }, nullptr, false, 0, true },
 	{ CMD_QUICK_THREAD, "New thread, default name", "Threads", "Session N",
@@ -64,7 +75,7 @@ static const CommandDef COMMANDS[] = {
 	  { { K_ESCAPE, "esc", CW_LIST }, { K_F10, "f10", CW_ANY } }, nullptr, false, 0, true },
 };
 
-static const char *SECTIONS[] = { "Thread", "Agent", "View", "Threads", "App" };
+static const char *SECTIONS[] = { "Thread", "Prompt", "Agent", "View", "Threads", "App" };
 
 int CommandCount()
 {
@@ -122,7 +133,17 @@ PickerSpec SlashSpec()
 	return s;
 }
 
-PickerSpec CommandPaletteSpec(int view, const Theme& theme)
+String CommandRecallKey(int id)
+{
+	return id >= 0 && id < CommandCount() ? String("command:") + COMMANDS[id].title : String();
+}
+
+void NoteCommandUse(int id)
+{
+	if(id >= 0 && id < CommandCount() && COMMANDS[id].listed) Recall().Touch(CommandRecallKey(id));
+}
+
+PickerSpec CommandPaletteSpec(int view, const Theme& theme, bool recent)
 {
 	PickerSpec s;
 	s.id = "commands";
@@ -138,6 +159,8 @@ PickerSpec CommandPaletteSpec(int view, const Theme& theme)
 			it.keywords = c.description;
 			it.value = c.id;
 		}
+	if(recent)
+		AddRecentSection(s, [](const PickerItem& it) { return CommandRecallKey(it.value); });
 	return s;
 }
 
@@ -240,7 +263,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /exit /help /rename /workspace ", "slash popup: " + names);
+	ok &= CommandExpect(names == "/compact /copy /config /exit /help /rename /workspace /unstash /stashes ", "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/exit") == CMD_BACK &&
 	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args,
 	                    "/help opens the palette, /exit goes back, /rename takes an argument");
@@ -249,13 +272,16 @@ bool RunCommandTests()
 	String want_thread =
 		"#Thread|Send [ctrl+d, f5]|Interrupt [f6]|Compact the conversation|Copy the last answer|"
 		"Back to the thread list [esc, f4]|Rename the thread [n]|Workspace [w]|-|"
+		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
+		"Stashed drafts [ctrl+o]|-|"
 		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
 		"#View|Focus the input [i, shift+tab]|Focus the history [esc]|Open or close a block [e]|Page up [f7]|"
 		"Jump to the end [f8]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
 		"#App|Configuration|Quit [f10]|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
-	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty(),
+	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty() &&
+	                    thread.items[10].detail == "/unstash",
 	                    "the slash name is the detail of a slash command");
 	PickerSpec list = CommandPaletteSpec(CW_LIST, kilo);
 	String want_list =
