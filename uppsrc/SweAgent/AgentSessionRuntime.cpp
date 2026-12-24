@@ -1794,6 +1794,12 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 
 bool AgentSessionRuntime::SaveCatalogLocked()
 {
+#ifdef PLATFORM_LINUX
+	// Only the process that owns the broker may persist: a second instance loads nothing and
+	// would otherwise save its empty catalog over the owner's file (the Dec-24 thread-list loss).
+	if(!broker_ready_)
+		return false;
+#endif
 	AgentSessionCatalog catalog;
 	for(const auto& session : sessions_)
 		catalog.sessions.Add(session->info);

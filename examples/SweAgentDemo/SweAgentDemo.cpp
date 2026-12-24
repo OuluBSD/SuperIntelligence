@@ -6031,6 +6031,15 @@ static bool RunTest53()
 		      info.pin_order == 3, "pinning it again changes nothing");
 		check(LoadFile(catalog).Find("\"pinned\":true") >= 0 && LoadFile(catalog).Find("\"pin_order\":3") >= 0,
 		      "the catalog stores the flag and the order");
+		// A second runtime against the same catalog has no broker, so nothing it does may reach
+		// the file (a Dec-24 crash left such an instance saving its empty catalog over the real one).
+		{
+			AgentSessionRuntime intruder(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+			String iid, ierror;
+			check(!intruder.Create("Intruder", config, iid, ierror), "an unowned runtime cannot create: " + ierror);
+			check(LoadFile(catalog).Find("Intruder") < 0 && LoadFile(catalog).Find("\"name\":\"Alpha\"") >= 0,
+			      "and never persists over the owner's catalog");
+		}
 		runtime.Shutdown();
 	}
 	{
