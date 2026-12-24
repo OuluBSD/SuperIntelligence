@@ -52,8 +52,9 @@ KC = args.kilo_composer
 SA = args.session_actions
 WIDE = (args.start_flow or args.thread_list or args.thread_view or args.config or args.tools or args.noctium_flow or KILO or
         KC or SA)
-# The noctium flow always names its theme (noctium by default); the kilo transcript kilo.
-THEME = args.theme or ('noctium' if args.noctium_flow or SA else 'kilo' if KILO or KC else None)
+# Every variant names its theme explicitly now that the binary defaults to kilo: the noctium
+# flow and the session actions are noctium references, the kilo flows run kilo, --theme wins.
+THEME = args.theme or ('kilo' if KILO or KC else 'noctium')
 WIDTH, HEIGHT = (104, 54) if WIDE else (80, 25)
 # A fake key: it must never appear on screen or in any capture.
 FAKE_KEY = 'sk-or-v1-FAKE-replay-0123456789abcdef'

@@ -70,7 +70,7 @@ The golden test reads `examples/SweAgentTui/markdown-goldens` relative to the ch
 
 `--dump-theme <name>` prints one theme's role table as JSON (`{"theme": ..., "roles": {role: {"color": null | "slot:<n>" | "#rrggbb", "bold", "underline", "italic"}}}`) and exits; the replays read their expected colors from it, so `replay.py` holds no colors per theme.
 
-`--theme noctium` (default) reproduces the earlier palette-slot look exactly; `--theme kilo` uses the truecolor values from the kilo 7.9.0 captures. An unknown or missing name prints the available themes and exits with code 2. With the default theme, all replay variants are byte-identical to the pre-theme build.
+The **kilo** theme is the default frontend: the app starts with the truecolor values from the kilo 7.9.0 captures and the kilo widget set (message panels, picker panels, composer panel). `--theme noctium` reproduces the earlier palette-slot look exactly. An unknown or missing name prints the available themes and exits with code 2. Every replay variant names its theme explicitly, so no run depends on the binary's default; the noctium captures stay the reference only for noctium runs.
 
 ## Start flow (Task41)
 

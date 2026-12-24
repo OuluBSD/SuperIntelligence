@@ -206,16 +206,32 @@ static const Array<NamedTheme>& Themes()
 	return themes;
 }
 
-static int s_active = 0;
+// The kilo look is the product's default frontend; "--theme noctium" picks the other one.
+static const char *s_default_theme = "kilo";
+
+static int& Active()
+{
+	static int idx = -1;
+	if(idx < 0) {
+		idx = 0;
+		const Array<NamedTheme>& t = Themes();
+		for(int i = 0; i < t.GetCount(); i++)
+			if(String(t[i].name) == s_default_theme) {
+				idx = i;
+				break;
+			}
+	}
+	return idx;
+}
 
 const Theme& ActiveTheme()
 {
-	return Themes()[s_active].theme;
+	return Themes()[Active()].theme;
 }
 
 String ActiveThemeName()
 {
-	return Themes()[s_active].name;
+	return Themes()[Active()].name;
 }
 
 bool SelectTheme(const String& name)
@@ -223,7 +239,7 @@ bool SelectTheme(const String& name)
 	const Array<NamedTheme>& t = Themes();
 	for(int i = 0; i < t.GetCount(); i++)
 		if(name == t[i].name) {
-			s_active = i;
+			Active() = i;
 			return true;
 		}
 	return false;
