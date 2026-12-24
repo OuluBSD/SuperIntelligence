@@ -32,120 +32,123 @@ struct ThemeRole {
 // Color::Special(n) palette slots or RGB, so the same table serves GUI and TUI
 // builds (the TUI backend maps RGB to TuiCapabilities.colors; ThemeColor maps the
 // slots to RGB in GUI builds).
+//
+// Common core: the SWEAGENT_THEME_* macros below are the single source of truth
+// for the table. The Theme struct fields and both visitors in Theme.cpp
+// (--dump-theme, which the deterministic replays read expected colors from) are
+// generated from these lists, so adding a role or a flag touches exactly one
+// definition and cannot drift out of the dump. Every theme starts from the
+// defaults (Null inheritance, literal Markdown, no panels/toasts/scanner,
+// backdrop_alpha 0) and overrides only its own deltas; see the two blocks in
+// Theme.cpp: noctium (terminal palette slots, literal transcript) and kilo
+// (truecolor values captured from kilo 7.9.0, full presentation flags on).
+
+/* Paper, plain transcript text and the source labels. */
+#define SWEAGENT_THEME_ROLE_BASE(X) \
+	X(screen_bg) X(text) X(user_label) X(assistant_label) X(assistant_text) X(code_text)
+
+/* The chrome bars: header, the status bar above the composer, the bottom navigation. */
+#define SWEAGENT_THEME_ROLE_BARS(X) \
+	X(header_bg) X(header_text) X(status_bg) X(status_text) \
+	X(nav_bg) X(nav_text) X(nav_key)
+
+/* Popup boxes and their focused row (noctium's look; themes with picker_panels draw the
+   slash popup and the pickers with the picker roles instead). popup_bg Null: the default
+   paper, screen_bg. */
+#define SWEAGENT_THEME_ROLE_POPUPS(X) \
+	X(popup_bg) X(popup_border) X(popup_text) X(focus_bg) X(focus_text) X(input_text)
+
+/* The thread table: column header, rows and the selected row (each _bg paints behind its
+   _text). composer_text: text typed in the thread view's Input pane (Null: terminal default
+   ink). */
+#define SWEAGENT_THEME_ROLE_TABLE(X) \
+	X(table_header_bg) X(table_header_text) X(table_bg) X(table_text) \
+	X(table_cursor_bg) X(table_cursor_text) X(composer_text)
+
+/* Transcript look (used where the flags turn it on): the message panels with their left
+   bars, secondary text, and the Markdown styling (headings, emphasis, code, lists, quotes,
+   links, tables). */
+#define SWEAGENT_THEME_ROLE_TRANSCRIPT(X) \
+	X(transcript_bg) X(panel_bg) X(user_bar) X(tool_bar) X(muted) \
+	X(md_heading) X(md_bold) X(md_italic) X(md_code) X(md_list_marker) \
+	X(md_quote_bar) X(md_quote_text) X(md_link_text) X(md_link_url) \
+	X(md_table_border) X(md_table_header)
+
+/* Diff lines (+/- marker, added/removed text and their papers), thought blocks (closed
+   label, open label, reasoning text) and the assistant footer (mode glyph, mode name,
+   muted " · model · time"). */
+#define SWEAGENT_THEME_ROLE_DIFF_THOUGHT_FOOTER(X) \
+	X(diff_marker) X(diff_add_text) X(diff_add_bg) X(diff_del_text) X(diff_del_bg) \
+	X(thought_label) X(thought_open) X(thought_text) \
+	X(footer_mode) X(footer_text) X(footer_muted)
+
+/* The working scanner shown in the input bar while a turn runs (bright head cell, four
+   fading tail cells, unlit idle cells) and the exit summary (BZR logo, session name,
+   session id and reopen command). */
+#define SWEAGENT_THEME_ROLE_SCANNER_EXIT(X) \
+	X(scanner_head) X(scanner_tail1) X(scanner_tail2) X(scanner_tail3) X(scanner_tail4) \
+	X(scanner_idle) X(exit_logo) X(exit_text) X(exit_muted)
+
+/* Picker panels (themes with picker_panels): the shared panel of the slash popup and the
+   provider and model pickers - title, item names, muted hints/shortcuts, section headings,
+   the selection bar (its text role also paints the current-item dot), the ready-item
+   "✓", the side bars, and the danger bar of an item waiting for a confirming key. */
+#define SWEAGENT_THEME_ROLE_PICKERS(X) \
+	X(picker_bg) X(picker_title) X(picker_text) X(picker_muted) X(picker_section) \
+	X(picker_selected_bg) X(picker_selected_text) X(picker_ok) X(picker_border) X(picker_danger)
+
+/* Composer panel (themes with composer_panel): the bar, its margins/edge and the mode word
+   roles - the bar and the mode word share the mode's role; mode_shell is the '!' shell
+   mode; divider paints the "──── Compaction ────" line. */
+#define SWEAGENT_THEME_ROLE_COMPOSER(X) \
+	X(composer_bg) X(composer_screen) X(composer_variant) \
+	X(mode_code) X(mode_ask) X(mode_debug) X(mode_orchestrator) X(mode_plan) X(mode_shell) \
+	X(divider)
+
+/* Toasts (themes with toasts: info notices in the top-right corner with side bars) and
+   the transcript selection (themes with copy_on_select: a mouse selection is copied and
+   shown inverted). */
+#define SWEAGENT_THEME_ROLE_TOASTS_SELECTION(X) \
+	X(toast_bg) X(toast_bar) X(toast_text) \
+	X(selection_bg) X(selection_text)
+
+/* Every semantic role, in table order. */
+#define SWEAGENT_THEME_ROLES(X) \
+	SWEAGENT_THEME_ROLE_BASE(X) \
+	SWEAGENT_THEME_ROLE_BARS(X) \
+	SWEAGENT_THEME_ROLE_POPUPS(X) \
+	SWEAGENT_THEME_ROLE_TABLE(X) \
+	SWEAGENT_THEME_ROLE_TRANSCRIPT(X) \
+	SWEAGENT_THEME_ROLE_DIFF_THOUGHT_FOOTER(X) \
+	SWEAGENT_THEME_ROLE_SCANNER_EXIT(X) \
+	SWEAGENT_THEME_ROLE_PICKERS(X) \
+	SWEAGENT_THEME_ROLE_COMPOSER(X) \
+	SWEAGENT_THEME_ROLE_TOASTS_SELECTION(X)
+
+/* The presentation flags with their defaults: Markdown as typed (Task28) instead of
+   styled; Thought and tool output as +/- blocks; user panels with left bars, assistant
+   footers and message times; the working scanner; the shared picker panel; the composer
+   panel with its mode bar, Tab modes, '!' shell mode and the '/' popup; toasts; copy-on-
+   select with inverted selection. */
+#define SWEAGENT_THEME_FLAGS(X) \
+	X(markdown_literal, true) \
+	X(collapsible_blocks, false) \
+	X(message_panels, false) \
+	X(scanner, false) \
+	X(picker_panels, false) \
+	X(composer_panel, false) \
+	X(toasts, false) \
+	X(copy_on_select, false)
+
 struct Theme {
-	ThemeRole screen_bg;       // the default paper that Null paper roles show: in GUI builds this
-	                           // role (Null = the Chameleon paper), in TUI builds the terminal's own
-	ThemeRole text;            // plain transcript text (user message body)
-	ThemeRole user_label;      // "You:" source label
-	ThemeRole assistant_label; // assistant source label
-	ThemeRole assistant_text;  // assistant message body
-	ThemeRole code_text;       // fenced code in assistant messages
-	ThemeRole header_bg;       // top header bar paper
-	ThemeRole header_text;     // top header bar text
-	ThemeRole status_bg;       // status bar above the composer, paper
-	ThemeRole status_text;     // status bar text and end cap
-	ThemeRole nav_bg;          // bottom navigation bar paper
-	ThemeRole nav_text;        // navigation labels
-	ThemeRole nav_key;         // navigation shortcut keys
-	ThemeRole popup_bg;        // popup box paper (Null = the default paper, screen_bg)
-	ThemeRole popup_border;    // popup box border lines
-	ThemeRole popup_text;      // popup message text and unfocused rows
-	ThemeRole focus_bg;        // focused popup row, paper
-	ThemeRole focus_text;      // focused popup row, text
-	ThemeRole input_text;      // popup input field text (masked key)
-	ThemeRole table_header_bg;   // thread table column header, paper (behind its text)
-	ThemeRole table_header_text; // thread table column header, text
-	ThemeRole table_bg;          // thread table rows, paper (Null = the default paper)
-	ThemeRole table_text;        // thread table rows, text
-	ThemeRole table_cursor_bg;   // selected thread row, paper (behind its text)
-	ThemeRole table_cursor_text; // selected thread row, text
-	ThemeRole composer_text;     // text typed in the thread view's Input pane (Null = terminal default ink)
-
-	// Transcript look (used where the flags below turn it on).
-	ThemeRole transcript_bg;     // transcript paper (Null = the default paper)
-	ThemeRole panel_bg;          // user message panel and tool block paper
-	ThemeRole user_bar;          // left bar of a user message panel
-	ThemeRole tool_bar;          // left bar of a tool block
-	ThemeRole muted;             // secondary text: "Click to expand", message times
-	ThemeRole md_heading;        // Markdown heading
-	ThemeRole md_bold;           // **bold**
-	ThemeRole md_italic;         // *italic*
-	ThemeRole md_code;           // `inline code`
-	ThemeRole md_list_marker;    // "- " and "1. "
-	ThemeRole md_quote_bar;      // "│" of a quote
-	ThemeRole md_quote_text;     // quoted text
-	ThemeRole md_link_text;      // link text
-	ThemeRole md_link_url;       // " (url)" after the link text
-	ThemeRole md_table_border;   // box-drawing grid of a table
-	ThemeRole md_table_header;   // header cells of a table
-	ThemeRole diff_marker;       // leading +/- of a diff line
-	ThemeRole diff_add_text;     // added diff line
-	ThemeRole diff_add_bg;       // added diff line, paper
-	ThemeRole diff_del_text;     // removed diff line
-	ThemeRole diff_del_bg;       // removed diff line, paper
-	ThemeRole thought_label;     // "+ Thought: 1.2s" / "+ Thinking" (closed)
-	ThemeRole thought_open;      // "- Thought: 1.2s" / "- Thinking" (open)
-	ThemeRole thought_text;      // reasoning text of an open Thought block
-	ThemeRole footer_mode;       // "▣" of an assistant footer
-	ThemeRole footer_text;       // mode name in the footer
-	ThemeRole footer_muted;      // " · model · 1.9s" in the footer
-	ThemeRole scanner_head;      // the bright cell of the working scanner
-	ThemeRole scanner_tail1;     // the fading tail, brightest first
-	ThemeRole scanner_tail2;
-	ThemeRole scanner_tail3;
-	ThemeRole scanner_tail4;
-	ThemeRole scanner_idle;      // unlit scanner cells
-	ThemeRole exit_logo;         // BZR logo of the exit summary
-	ThemeRole exit_text;         // session name in the exit summary
-	ThemeRole exit_muted;        // session id and reopen command in the exit summary
-
-	// Picker panels (themes with picker_panels): the shared panel of the slash popup and the
-	// provider and model pickers (Picker.h).
-	ThemeRole picker_bg;            // panel paper
-	ThemeRole picker_title;         // "Select model"
-	ThemeRole picker_text;          // item names
-	ThemeRole picker_muted;         // "esc", the "Search" placeholder, details, shortcuts, hint keys
-	ThemeRole picker_section;       // section headings
-	ThemeRole picker_selected_bg;   // the selection bar, paper
-	ThemeRole picker_selected_text; // the selection bar, text (and the current-item dot on it)
-	ThemeRole picker_ok;            // "✓" before a ready item (a provider with a key)
-	ThemeRole picker_border;        // the side bars of the slash popup
-	ThemeRole picker_danger;        // the selection bar of an item waiting for a confirming key
-	                                // ("Press ctrl+d again to confirm"), paper
-
-	// Composer panel (themes with composer_panel): the bar and the mode word share the mode's role.
-	ThemeRole composer_bg;       // panel paper (and the ink of its bottom edge)
-	ThemeRole composer_screen;   // paper of the composer's margins and edge (Null: the window's)
-	ThemeRole composer_variant;  // reasoning effort after the model in the mode line
-	ThemeRole mode_code;
-	ThemeRole mode_ask;
-	ThemeRole mode_debug;
-	ThemeRole mode_orchestrator;
-	ThemeRole mode_plan;
-	ThemeRole mode_shell;        // '!' shell mode
-	ThemeRole divider;           // "──── Compaction ────" in the transcript
-
-	// Toasts (themes with toasts) and the transcript selection (themes with copy_on_select).
-	ThemeRole toast_bg;
-	ThemeRole toast_bar;         // the side bars of an info toast
-	ThemeRole toast_text;
-	ThemeRole selection_bg;      // selected transcript text, paper
-	ThemeRole selection_text;    // selected transcript text, ink
-
-	// Presentation flags, values of the same table (code never asks for a theme name).
-	bool markdown_literal = true;    // assistant Markdown as typed (Task28) instead of styled
-	bool collapsible_blocks = false; // Thought and tool output as +/- blocks
-	bool message_panels = false;     // user panels with a left bar, assistant footers, message times option
-	bool scanner = false;            // working scanner in the input bar while a turn runs
-	bool picker_panels = false;      // the shared Picker panel for the slash popup and the provider/model
-	                                 // pickers (off: noctium's popup boxes)
-	bool composer_panel = false;     // the composer as a panel with a mode bar: Tab modes, '!' shell
-	                                 // mode, the '/' popup (off: noctium's plain Input pane)
-	bool toasts = false;             // notices in the top-right corner
-	bool copy_on_select = false;     // a mouse selection in the transcript is copied (OSC 52 or the
-	                                 // platform clipboard) and shown inverted
+#define THEME_ROLE_FIELD(r) ThemeRole r;
+	SWEAGENT_THEME_ROLES(THEME_ROLE_FIELD)
+#undef THEME_ROLE_FIELD
+#define THEME_FLAG_FIELD(f, d) bool f = d;
+	SWEAGENT_THEME_FLAGS(THEME_FLAG_FIELD)
+#undef THEME_FLAG_FIELD
 	// Black over the background behind a picker panel, 0..255 (0 = no dimming); a value of the
-	// same table, like the flags.
+	// same table, like the flags. Not a presentation flag: --dump-theme reports it beside them.
 	int  backdrop_alpha = 0;
 };
 

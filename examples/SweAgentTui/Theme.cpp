@@ -52,6 +52,11 @@ struct NamedTheme {
 
 static const Array<NamedTheme>& Themes()
 {
+	// Common core: both frontends live in this one table and every widget reads it through
+	// ActiveTheme(); code never asks which theme is active. Each theme starts from the Theme{}
+	// defaults (Null inheritance, literal Markdown, flags off, backdrop_alpha 0) and lists
+	// only its own deltas, so the difference between the frontends stays visible here and
+	// nowhere else.
 	static Array<NamedTheme> themes = [] {
 		Array<NamedTheme> t;
 		{
@@ -226,39 +231,17 @@ bool SelectTheme(const String& name)
 
 void VisitThemeRoles(const Theme& t, Function<void(const char *, const ThemeRole&)> fn)
 {
-#define ROLE(r) fn(#r, t.r)
-	ROLE(screen_bg); ROLE(text); ROLE(user_label); ROLE(assistant_label); ROLE(assistant_text); ROLE(code_text);
-	ROLE(header_bg); ROLE(header_text); ROLE(status_bg); ROLE(status_text);
-	ROLE(nav_bg); ROLE(nav_text); ROLE(nav_key);
-	ROLE(popup_bg); ROLE(popup_border); ROLE(popup_text); ROLE(focus_bg); ROLE(focus_text); ROLE(input_text);
-	ROLE(table_header_bg); ROLE(table_header_text); ROLE(table_bg); ROLE(table_text);
-	ROLE(table_cursor_bg); ROLE(table_cursor_text); ROLE(composer_text);
-	ROLE(transcript_bg); ROLE(panel_bg); ROLE(user_bar); ROLE(tool_bar); ROLE(muted);
-	ROLE(md_heading); ROLE(md_bold); ROLE(md_italic); ROLE(md_code); ROLE(md_list_marker);
-	ROLE(md_quote_bar); ROLE(md_quote_text); ROLE(md_link_text); ROLE(md_link_url);
-	ROLE(md_table_border); ROLE(md_table_header);
-	ROLE(diff_marker); ROLE(diff_add_text); ROLE(diff_add_bg); ROLE(diff_del_text); ROLE(diff_del_bg);
-	ROLE(thought_label); ROLE(thought_open); ROLE(thought_text); ROLE(footer_mode); ROLE(footer_text); ROLE(footer_muted);
-	ROLE(scanner_head); ROLE(scanner_tail1); ROLE(scanner_tail2); ROLE(scanner_tail3); ROLE(scanner_tail4);
-	ROLE(scanner_idle); ROLE(exit_logo); ROLE(exit_text); ROLE(exit_muted);
-	ROLE(picker_bg); ROLE(picker_title); ROLE(picker_text); ROLE(picker_muted); ROLE(picker_section);
-	ROLE(picker_selected_bg); ROLE(picker_selected_text); ROLE(picker_ok); ROLE(picker_border); ROLE(picker_danger);
-	ROLE(composer_bg); ROLE(composer_screen); ROLE(composer_variant); ROLE(mode_code); ROLE(mode_ask); ROLE(mode_debug);
-	ROLE(mode_orchestrator); ROLE(mode_plan); ROLE(mode_shell); ROLE(divider);
-	ROLE(toast_bg); ROLE(toast_bar); ROLE(toast_text); ROLE(selection_bg); ROLE(selection_text);
-#undef ROLE
+#define VISIT_ROLE(r) fn(#r, t.r);
+	SWEAGENT_THEME_ROLES(VISIT_ROLE)
+#undef VISIT_ROLE
 }
 
 void VisitThemeFlags(const Theme& t, Function<void(const char *, bool)> fn)
 {
-	fn("markdown_literal", t.markdown_literal);
-	fn("collapsible_blocks", t.collapsible_blocks);
-	fn("message_panels", t.message_panels);
-	fn("scanner", t.scanner);
-	fn("picker_panels", t.picker_panels);
-	fn("composer_panel", t.composer_panel);
-	fn("toasts", t.toasts);
-	fn("copy_on_select", t.copy_on_select);
+	// backdrop_alpha is not a flag; ThemeJson reports it beside the flags.
+#define VISIT_FLAG(f, d) fn(#f, t.f);
+	SWEAGENT_THEME_FLAGS(VISIT_FLAG)
+#undef VISIT_FLAG
 }
 
 static int Xterm256(Color c)
