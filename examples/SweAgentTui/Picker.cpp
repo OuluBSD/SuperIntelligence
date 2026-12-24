@@ -224,6 +224,15 @@ Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state,
 		if(shortcut.GetCount())
 			l.runs.Add(Run(right - CellsOf(shortcut), shortcut, muted));
 	}
+	// Overflow cues at the inner right edge when the list is taller than the viewport, as
+	// kilo keeps a scrollbar glyph there: "▲" with rows above, "▼" with rows below.
+	if(rows.GetCount() > g.list_rows) {
+		int gx = b.right - 2;
+		if(state.top > 0)
+			row(g.list_top).runs.Add(Run(gx, WString(0x25b2, 1), PK_MUTED));
+		if(state.top + g.list_rows < rows.GetCount())
+			row(g.list_top + g.list_rows - 1).runs.Add(Run(gx, WString(0x25bc, 1), PK_MUTED));
+	}
 	if(spec.hints.GetCount()) {
 		PickerLine& h = row(b.bottom - 2);
 		int x = left;
@@ -411,8 +420,10 @@ bool PickerPanel::Key(dword key, int count)
 	switch(key) {
 	case K_UP:       Move(-1); return true;
 	case K_DOWN:     Move(1); return true;
-	case K_PAGEUP:   Move(-page, false); return true;
-	case K_PAGEDOWN: Move(page, false); return true;
+	// Whole-page moves wrap at the ends, as kilo's palette does (its note: at the end of the
+	// list the next Page down returns to the top).
+	case K_PAGEUP:   Move(-page, true); return true;
+	case K_PAGEDOWN: Move(page, true); return true;
 	case K_HOME:     Move(-(int)rows_.GetCount(), false); return true;
 	case K_END:      Move(rows_.GetCount(), false); return true;
 	case K_ENTER:

@@ -257,7 +257,7 @@ The role table carries five more presentation values: `picker_panels`, `composer
 
 The footer of a turn names the mode it ran in.
 
-**Slash popup.** `/` at the start of the composer opens the commands above it: `/compact`, `/copy`, `/config`, `/exit`, `/help`, `/rename <name>` and `/workspace`, with name and description columns, filtered by name as you type. Enter or Tab runs a command, or pre-fills one that takes an argument. Esc closes the popup. `/name args` with Enter or Ctrl-D runs the same commands. `/help` opens the command palette (Task49).
+**Slash popup.** `/` at the start of the composer opens the commands above it: `/compact`, `/copy`, `/config`, `/exit`, `/help`, `/rename <name>`, `/workspace`, `/unstash` and `/stashes`, with name and description columns, filtered by name as you type. Enter or Tab runs a command, or pre-fills one that takes an argument. Esc closes the popup. `/name args` with Enter or Ctrl-D runs the same commands. `/help` opens the command palette (Task49).
 
 **Shell mode.** `!` on an empty composer enters shell mode: an amber bar, `Shell` and `esc exit shell mode` (Esc, or Backspace on an empty input, leaves it). Enter runs the line through `AgentSessionRuntime::RunShell` in the thread's workspace. The runtime uses the agent's `shell` tool, so the Task45 approval setting and popup apply. The command and its output are stored as local messages (`ConversationMessage::local`). They show as the tool block (`$ cmd`, 10 lines, `Click to expand`) with a footer without a duration. Local messages are never sent to the model, and the counter does not change.
 
@@ -313,7 +313,7 @@ It checks the roles of the popup, divider, mode bars and words, panel paper and 
 - thread list: Threads, App;
 - thread view: Thread, Agent, View, Threads (Switch thread, Move the thread), App.
 
-Each row has the title, the slash name as a muted detail, and the keys that work in this view, right-aligned ("ctrl+d, f5"). The first command is selected (the amber bar). Typing filters with the fuzzy subsequence match; the description is searched too. Enter runs the command where the focus was, and Esc closes the palette. In noctium, ctrl+p does nothing, as before, and the noctium screens are unchanged.
+Each row has the title, the slash name as a muted detail, and the keys that work in this view, right-aligned ("ctrl+d, f5"). The first command is selected (the amber bar). Typing filters with the fuzzy subsequence match; the description is searched too. Enter runs the command where the focus was, and Esc closes the palette. When the list is taller than the viewport, the panel scrolls windowed like kilo's does (kilo-151535.730): Page up/Page down move by whole pages and wrap at the ends, Up/Down step one row (also wrapping), and a muted "▲"/"▼" cue at the inner right edge shows that rows are above or below the window. A filtered list shortens to its matches, anchored at the top. In noctium, ctrl+p does nothing, as before, and the noctium screens are unchanged.
 
 `--test-commands` checks the table (no key bound twice in one place), every key the window used to hard-code (in both themes), the slash order, both palettes, the filter and the panel rows at 104×54. The `--kilo-composer` replay (step 9 above) checks the palette's roles, its keys and that it runs a command.
 

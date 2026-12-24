@@ -80,6 +80,12 @@ def picker_search_row(query, large=True):
     return b'\n' + b' ' * (12 if large else 26) + query.encode()
 
 
+# A step marker proving the step by absence instead: the wait ends when every forbidden text is
+# gone (the search-row cells share their terminal rows with dimmed history text, so a marker
+# anchored to spaces before the query is not reliable once the picker grew more sections).
+FILTER_APPLIED = object()
+
+
 # The noctium popup texts of the vendor and model choosers as the picker panel shows them.
 _PICKED = {b'Choose an LLM vendor:': b'Connect a provider', b'OpenRouter*': '\u25cf OpenRouter'.encode(),
            b'Choose a OpenRouter model:': b'Select model', b'openai/gpt-6.1-terra*': '\u25cf openai/gpt-6.1-terra'.encode(),
@@ -631,7 +637,8 @@ def wait_state(sock, dump, marker, selected=None, avoid=()):
             time.sleep(.1)
             continue
         state = (screen, ansi, text, attrs)
-        if (marker in screen and marker in text and state == last and not any(a in screen for a in avoid) and
+        if ((marker is None or (marker in screen and marker in text)) and state == last and
+                not any(a in screen for a in avoid) and
                 (selected is None or selected_name(ansi) == selected)):
             stable += 1
             if stable >= 3:
@@ -1027,11 +1034,13 @@ def kilo_composer_steps():
                           (b'ctrl+d, f5',))),
         (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Search threads',), 'kilo')),
         (None, ('Enter', b'Rename:n', (b'Thread: kilo', mode_line('Code')), (b'Thread#',))),
-        # In the thread (History focus, as it was left): its commands in sections with their keys;
-        # typing filters (fuzzy); Enter runs the picked command (Tab's mode cycle: Code -> Ask).
-        ('palette thread', ('C-p', b'ctrl+d, f5', (b'Commands', b'Cycle the agent mode', b'/compact', b'Jump to the end'),
-                            (b'Search threads',))),
-        ('palette filtered', ('TEXT:mode', b' ' * 16 + b'mode', (b'Cycle the agent mode', b'Shell mode'),
+        # In the thread (History focus, as it was left): its commands in sections with their keys.
+        # The list is taller than the viewport and kilo scrolls it: the top shows Recent/Thread/Prompt
+        # with a ▼ cue; Page down (wrapping at the ends) reaches View/Threads with a ▲ cue above.
+        ('palette thread', ('C-p', b'ctrl+d, f5', (b'Commands', b'/compact'), (b'Search threads',)),),
+        ('palette paged', ('NPage', b'Jump to the end', (b'Jump to the end', b'Switch thread'), ()),),
+        # Typing filters (fuzzy); Enter runs the picked command (Tab's mode cycle: Code -> Ask).
+        ('palette filtered', ('TEXT:mode', FILTER_APPLIED, (b'Cycle the agent mode', b'Shell mode'),
                               (b'ctrl+d, f5', b'Jump to the end'))),
         ('palette ran', ('Enter', mode_line('Ask'), (), (b'Cycle the agent mode', mode_line('Code')))),
         # /help is the same palette.
@@ -1228,23 +1237,26 @@ def kilo_composer_checks(result, root, drag):
         report.append(line)
         if bad:
             failures.append(line)
-    # 1. The slash popup: rows 40..46 above the input bar (row 47), bars at 2 and 101.
+    # 1. The slash popup: rows 38..46 above the input bar (row 47), bars at 2 and 101. The panel
+    # grows up from the bar, so with the nine commands (/unstash and /stashes came with the stash
+    # work) the first row sits two rows higher than the old seven-command layout.
     t = text('slash')
-    if [l[4:14].rstrip() for l in t[40:47]] != ['/compact', '/copy', '/config', '/exit', '/help', '/rename', '/workspace']:
-        failures.append(f'slash popup rows: {t[40:47]!r}')
-    for y in range(40, 47):
+    if [l[4:14].rstrip() for l in t[38:47]] != ['/compact', '/copy', '/config', '/exit', '/help',
+                                                '/rename', '/workspace', '/unstash', '/stashes']:
+        failures.append(f'slash popup rows: {t[38:47]!r}')
+    for y in range(38, 47):
         expect('slash', y, 2, 2, 'picker_border', None, 'left bar')
         expect('slash', y, 101, 101, 'picker_border', None, 'right bar')
     # The dropdown's selected row: dark text, not bold (153839.186), on the amber bar.
-    expect('slash', 40, 3, 100, None, 'picker_selected_bg', 'selected /compact')
-    row = cells('slash')[40]
+    expect('slash', 38, 3, 100, None, 'picker_selected_bg', 'selected /compact')
+    row = cells('slash')[38]
     plain = [c for c in row[4:51] if c[0] != ' ' and (c[1] != role_color('picker_selected_text', 'fg') or c[3])]
-    report.append(f'slash row 40 selected /compact text: ' + ('dark, not bold: match' if not plain else f'differs {plain[0]!r}'))
+    report.append(f'slash row 38 selected /compact text: ' + ('dark, not bold: match' if not plain else f'differs {plain[0]!r}'))
     if plain:
         failures.append(report[-1])
-    expect('slash', 41, 3, 100, None, 'picker_bg', 'row paper')
-    expect('slash', 41, 4, 8, 'picker_text', 'picker_bg', 'name')
-    expect('slash', 41, 36, 72, 'picker_muted', 'picker_bg', 'description')
+    expect('slash', 39, 3, 100, None, 'picker_bg', 'row paper')
+    expect('slash', 39, 4, 8, 'picker_text', 'picker_bg', 'name')
+    expect('slash', 39, 36, 72, 'picker_muted', 'picker_bg', 'description')
     t = text('slash filtered')
     if not (t[46].startswith('  \u2503 /compact') and '/copy' not in '\n'.join(t[:47])):
         failures.append(f'filtered slash popup: {t[44:47]!r}')
@@ -1347,7 +1359,9 @@ def kilo_composer_checks(result, root, drag):
         if t[y][75:78] != 'esc':
             failures.append(f'{name}: title row {t[y]!r}')
         expect(name, y + 2, 26, 31, 'picker_muted', 'picker_bg', 'search placeholder')
-        heading = 'Threads' if name == 'palette list' else 'Thread'
+        # The replay seeds frecency, so the thread's palette opens on its Recent section (Task51);
+        # the thread list has no recall data and still starts with Threads.
+        heading = 'Threads' if name == 'palette list' else 'Recent'
         if t[y + 4][26:].rstrip() != heading:
             failures.append(f'{name}: first heading {t[y + 4]!r}')
         expect(name, y + 4, 26, 25 + len(heading), 'picker_section', 'picker_bg', 'section heading')
@@ -1884,9 +1898,12 @@ for run in (1, 2):
                     tmux(sock, 'send-keys', '-t', 'probe', key)
             marker, required, absent = presented(marker), [presented(x) for x in required], [presented(x) for x in absent]
             # --session-actions: a state is taken only once the texts that must be gone are gone
-            # (a picker that comes back after an action shows the same marker as before it).
-            state = wait_state(sock, launch_dump(current), marker, selected[0] if selected else None,
-                               avoid=absent if SA else ())
+            # (a picker that comes back after an action shows the same marker as before it). The
+            # FILTER_APPLIED marker proves its step the same way, wherever absence is the proof.
+            waiting_on_absence = marker is FILTER_APPLIED
+            state = wait_state(sock, launch_dump(current), None if waiting_on_absence else marker,
+                               selected[0] if selected else None,
+                               avoid=absent if (SA or waiting_on_absence) else ())
             for expected in required:
                 if isinstance(expected, tuple):
                     if not row_has(state[0], *expected):
