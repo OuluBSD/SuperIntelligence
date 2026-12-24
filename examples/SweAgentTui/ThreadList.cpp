@@ -462,7 +462,8 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 		PickerItem& it = s.items.Add(PickerItem(info.name, busy ? String("running") : String(),
 		                                        info.pinned ? String("Pinned") : SessionDayLabel(when(i), now)));
 		it.current = info.id == current;
-		it.pin_slot = info.pinned ? slot.Get(info.id) : 0;
+		int at = slot.Find(info.id); // past the ninth pin there is no number
+		it.pin_slot = info.pinned && at >= 0 ? slot[at] : 0;
 		it.value = i;
 		if(info.id == focus) s.focus = s.items.GetCount() - 1;
 	}
@@ -699,7 +700,8 @@ bool RunSessionActionTests()
 		ok &= ListExpect(top == 9, "only nine slots get numbers: " + AsString(top));
 	}
 	// The ctrl+x N quick switch resolves the same pin order outside the picker.
-	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2).IsEmpty() && PinnedSlotId(all, 0).IsEmpty(),
+	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2) == "0" && PinnedSlotId(all, 3).IsEmpty() &&
+	                 PinnedSlotId(all, 0).IsEmpty(),
 	                 "slots resolve in pin order, past the pins nothing");
 	all[0].pinned = true; all[0].pin_order = 2; // alpha pinned after beta despite the catalog order
 	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2) == "0", "the pin order decides, not the catalog order");

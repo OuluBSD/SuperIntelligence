@@ -145,6 +145,13 @@ String InputBarWithReasoning(const String& bar, const String& reasoning, int max
 Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens)
 {
 	Vector<String> s;
+	if(ActiveTheme().composer_panel) {
+		// Kilo's bottom line carries no nav-key hints -- the mode word lives in the composer
+		// frame and the edit explains its own keys; only the turn counters ride along.
+		if(!tokens.IsEmpty())
+			s << " " + tokens;
+		return s;
+	}
 	s << "Nav:" << "↑" << "/" << "↓" << "/" << "→" << "/" << "←" << "/" << "PgUp" << "/" << "PgDn"
 	  << "/" << "Home" << "/" << "End" << " Send:" << "Ctrl-d";
 	if(history_focus)
@@ -417,6 +424,10 @@ bool RunThreadViewTests()
 		SelectTheme("kilo"); // kilo's composer invites inside the edit, keeping the bar clear
 		bool hint = InputBarText(false, false, 0).IsEmpty() &&
 		            ComposerIdleHint() == "Ask anything... \"Fix a TODO in the codebase\"";
+		ok &= ViewExpect(JoinSegments(ThreadViewFooterSegments(false, String())).IsEmpty() &&
+		                 JoinSegments(ThreadViewFooterSegments(true, "[tokens:{in:7.08K out:94}]")) ==
+		                 " [tokens:{in:7.08K out:94}]",
+		                 "kilo's bottom line carries no nav-key hints, only the counters");
 		SelectTheme("noctium");
 		ok &= ViewExpect(hint && ComposerIdleHint() == "What can I help with?",
 		                 "the theme's ask_hint is the composer's idle hint; kilo's bar stays empty");

@@ -20,7 +20,7 @@ static const CommandDef COMMANDS[] = {
 	{ CMD_PALETTE, "Commands", "App", "Commands and keys",
 	  { { K_CTRL_P, "ctrl+p", CW_ANY }, {} }, "/help", false, CN_PICKERS, false },
 	{ CMD_RENAME, "Rename the thread", "Thread", "Rename this thread",
-	  { { 'n', "n", CW_HISTORY }, {} }, "/rename", true, 0, true },
+	  { { 'n', "n", CW_HISTORY }, { 'r', "r", CW_LIST } }, "/rename", true, 0, true },
 	{ CMD_WORKSPACE, "Workspace", "Thread", "Link this thread to a git repository",
 	  { { 'w', "w", CW_HISTORY }, {} }, "/workspace", false, 0, true },
 	{ CMD_MODE, "Cycle the agent mode", "Agent", "Code, Ask, Debug, Orchestrator, Plan",
@@ -242,6 +242,7 @@ bool RunCommandTests()
 		{ K_F8, CW_HISTORY, &noctium, CMD_END, "f8 in a thread" }, { K_TAB, CW_HISTORY, &kilo, CMD_MODE, "kilo: tab cycles the mode" },
 		{ '!', CW_INPUT, &kilo, CMD_SHELL, "kilo: ! shell mode" }, { K_CTRL_P, CW_LIST, &kilo, CMD_PALETTE, "kilo: ctrl+p in the list" },
 		{ K_CTRL_P, CW_INPUT, &kilo, CMD_PALETTE, "kilo: ctrl+p in a thread" },
+		{ 'r', CW_LIST, &noctium, CMD_RENAME, "r in the list renames" },
 		// Not commands there: typed text, or keys of other places and themes.
 		{ 'n', CW_INPUT, &kilo, -1, "n in the Input pane is text" }, { 'i', CW_INPUT, &noctium, -1, "i in the Input pane" },
 		{ K_ENTER, CW_INPUT, &noctium, -1, "enter in the Input pane" }, { K_TAB, CW_INPUT, &noctium, -1, "noctium: tab is text" },
@@ -285,6 +286,7 @@ bool RunCommandTests()
 	                    "the slash name is the detail of a slash command");
 	PickerSpec list = CommandPaletteSpec(CW_LIST, kilo);
 	String want_list =
+		"#Thread|Rename the thread [r]|-|"
 		"#Threads|New thread [n]|New thread, default name [f2]|Open the thread [enter, f3]|Switch thread [l]|"
 		"Search threads [/]|Archive [a]|Unarchive [u]|Delete [d]|Move the thread [m]|Previous thread [f7]|"
 		"Next thread [f8]|Import a session [f9]|-|"

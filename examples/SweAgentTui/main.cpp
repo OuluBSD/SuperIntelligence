@@ -2359,6 +2359,7 @@ class SessionWindow : public TopWindow {
 		case CMD_PALETTE: ShowPalette(); return true;
 		case CMD_RENAME: {
 			AgentSessionInfo info;
+			if(!details_) { RenameSelectedInList(); return true; } // 'r' in the list renames its selection
 			if(args.IsEmpty()) RenameThread();
 			else if(!runtime_->Rename(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
 			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
@@ -2842,6 +2843,18 @@ private:
 		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
 		if(!runtime_->Rename(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Rename failed: " + error)); return; }
 		if(runtime_->GetInfo(info.id, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+	}
+	// 'r' in the thread list: rename the selected one with the same box (the sessions picker's
+	// ctrl+r does it for any of them).
+	void RenameSelectedInList() {
+		String id = table_.SelectedId();
+		AgentSessionInfo info;
+		if(id.IsEmpty() || !runtime_->GetInfo(id, info)) return;
+		PopupResult r = ShowPopup(RenameThreadSpec(info.name));
+		String error;
+		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
+		if(!runtime_->Rename(id, r.input, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
+		UpdateList(id);
 	}
 	bool LinkWorkspace(const String& id, const String& folder) {
 		String error;

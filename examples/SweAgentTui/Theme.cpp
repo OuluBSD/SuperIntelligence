@@ -50,6 +50,116 @@ struct NamedTheme {
 	Theme       theme;
 };
 
+// The full presentation table captured from kilo 7.9.0 (roles, flags, backdrop, ask_hint), with
+// its amber accent parameterized: the codex and claude themes are this same structure over each
+// brand's accent until their own captures replace it.
+static void ApplyKiloTable(Theme& m, Color accent)
+{
+	Color text(250, 250, 249), muted(166, 160, 155), green(137, 209, 133), panel(28, 25, 23),
+	      raised(41, 37, 36), screen(12, 10, 9), dark_yellow(204, 167, 0), blue(55, 148, 255);
+	m.screen_bg       = R(screen);
+	m.text            = R(text);
+	m.user_label      = R(muted, true);
+	m.assistant_label = R(accent, true);
+	m.assistant_text  = R(text);
+	m.code_text       = R(green);
+	m.header_bg       = R(panel);
+	m.header_text     = R(text);
+	m.status_bg       = R(raised);
+	m.status_text     = R(muted);
+	m.nav_bg          = R(screen);
+	m.nav_text        = R(muted);
+	m.nav_key         = R(text);
+	m.popup_bg        = R(panel);
+	m.popup_border    = R(Color(68, 64, 59));
+	m.popup_text      = R(text);
+	m.focus_bg        = R(accent);
+	m.focus_text      = R(screen, true);
+	m.input_text      = R(text);
+	m.table_header_bg   = R(raised);
+	m.table_header_text = R(muted, true);
+	m.table_bg          = R(Null);
+	m.table_text        = R(text);
+	m.table_cursor_bg   = R(accent);
+	m.table_cursor_text = R(screen, true);
+	m.composer_text     = R(text);
+	// Transcript look (152353, 152441, 153628, 155243, 155405, 155450).
+	m.transcript_bg     = R(screen);
+	m.panel_bg          = R(panel);
+	m.user_bar          = R(muted);
+	m.tool_bar          = R(screen);
+	m.muted             = R(muted);
+	m.md_heading        = R(accent, true);
+	m.md_bold           = R(accent, true);
+	m.md_italic         = R(dark_yellow, false, false, true);
+	m.md_code           = R(green);
+	m.md_list_marker    = R(accent);
+	m.md_quote_bar      = R(muted);
+	m.md_quote_text     = R(text, false, false, true);
+	m.md_link_text      = R(blue, false, true);
+	m.md_link_url       = R(accent, false, true);
+	m.md_table_border   = R(muted);
+	m.md_table_header   = R(accent, true);
+	m.diff_marker       = R(blue);
+	m.diff_add_text     = R(green);
+	m.diff_add_bg       = R(Color(18, 35, 24));
+	m.diff_del_text     = R(Color(255, 100, 103));
+	m.diff_del_bg       = R(Color(42, 18, 20));
+	m.thought_label     = R(dark_yellow);
+	m.thought_open      = R(Color(151, 123, 3));
+	m.thought_text      = R(Color(184, 183, 182));
+	m.footer_mode       = R(muted);
+	m.footer_text       = R(text);
+	m.footer_muted      = R(muted);
+	m.scanner_head      = R(Color(173, 167, 161));
+	m.scanner_tail1     = R(Color(112, 108, 104));
+	m.scanner_tail2     = R(Color(77, 74, 71));
+	m.scanner_tail3     = R(Color(54, 51, 49));
+	m.scanner_tail4     = R(Color(40, 37, 35));
+	m.scanner_idle      = R(Color(69, 65, 63));
+	m.exit_logo         = R(accent, true);
+	m.exit_text         = R(text, true);
+	m.exit_muted        = R(muted);
+	// Pickers, composer, toast and selection (151718, 154117, 153839, 152025, 154533, 155503).
+	m.picker_bg            = R(panel);
+	m.picker_title         = R(text, true);
+	m.picker_text          = R(text);
+	m.picker_muted         = R(muted);
+	m.picker_section       = R(accent, true);
+	m.picker_selected_bg   = R(accent);
+	m.picker_selected_text = R(screen, true);
+	m.picker_ok            = R(green);
+	m.picker_border        = R(Color(68, 64, 59));
+	m.picker_danger        = R(Color(255, 100, 103)); // kilo's error color (diff_del_text)
+	m.composer_bg          = R(raised);
+	m.composer_screen      = R(screen);
+	m.composer_variant     = R(dark_yellow, true);
+	m.mode_code            = R(muted);
+	m.mode_ask             = R(accent);
+	m.mode_debug           = R(dark_yellow);
+	m.mode_orchestrator    = R(blue);
+	m.mode_plan            = R(muted);
+	m.mode_shell           = R(accent);
+	m.divider              = R(accent);
+	m.toast_bg             = R(panel);
+	m.toast_bar            = R(blue);
+	m.toast_text           = R(text);
+	m.selection_bg         = R(text);
+	m.selection_text       = R(screen);
+	m.markdown_literal   = false;
+	m.collapsible_blocks = true;
+	m.message_panels     = true;
+	m.scanner            = true;
+	m.picker_panels      = true;
+	m.composer_panel     = true;
+	m.toasts             = true;
+	m.copy_on_select     = true;
+	m.front_page         = true;
+	m.backdrop_alpha     = 150;
+	// Kilo's composer invites with an example question (kilo-20261219-151109.139).
+	m.ask_hint           = "Ask anything... \"Fix a TODO in the codebase\"";
+}
+
 static const Array<NamedTheme>& Themes()
 {
 	// Common core: both frontends live in this one table and every widget reads it through
@@ -95,114 +205,21 @@ static const Array<NamedTheme>& Themes()
 			m.exit_logo         = R(P(6));
 		}
 		{
-			// Kilo: truecolor values from the kilo 7.9.0 captures.
-			Color text(250, 250, 249), muted(166, 160, 155), amber(255, 221, 0),
-			      green(137, 209, 133), panel(28, 25, 23), raised(41, 37, 36),
-			      screen(12, 10, 9), dark_yellow(204, 167, 0), blue(55, 148, 255);
+			// Kilo: truecolor values from the kilo 7.9.0 captures, amber accent.
 			NamedTheme& n = t.Add();
 			n.name = "kilo";
-			Theme& m = n.theme;
-			m.screen_bg       = R(screen);
-			m.text            = R(text);
-			m.user_label      = R(muted, true);
-			m.assistant_label = R(amber, true);
-			m.assistant_text  = R(text);
-			m.code_text       = R(green);
-			m.header_bg       = R(panel);
-			m.header_text     = R(text);
-			m.status_bg       = R(raised);
-			m.status_text     = R(muted);
-			m.nav_bg          = R(screen);
-			m.nav_text        = R(muted);
-			m.nav_key         = R(text);
-			m.popup_bg        = R(panel);
-			m.popup_border    = R(Color(68, 64, 59));
-			m.popup_text      = R(text);
-			m.focus_bg        = R(amber);
-			m.focus_text      = R(screen, true);
-			m.input_text      = R(text);
-			m.table_header_bg   = R(raised);
-			m.table_header_text = R(muted, true);
-			m.table_bg          = R(Null);
-			m.table_text        = R(text);
-			m.table_cursor_bg   = R(amber);
-			m.table_cursor_text = R(screen, true);
-			m.composer_text     = R(text);
-			// Transcript look (152353, 152441, 153628, 155243, 155405, 155450).
-			m.transcript_bg     = R(screen);
-			m.panel_bg          = R(panel);
-			m.user_bar          = R(muted);
-			m.tool_bar          = R(screen);
-			m.muted             = R(muted);
-			m.md_heading        = R(amber, true);
-			m.md_bold           = R(amber, true);
-			m.md_italic         = R(dark_yellow, false, false, true);
-			m.md_code           = R(green);
-			m.md_list_marker    = R(amber);
-			m.md_quote_bar      = R(muted);
-			m.md_quote_text     = R(text, false, false, true);
-			m.md_link_text      = R(blue, false, true);
-			m.md_link_url       = R(amber, false, true);
-			m.md_table_border   = R(muted);
-			m.md_table_header   = R(amber, true);
-			m.diff_marker       = R(blue);
-			m.diff_add_text     = R(green);
-			m.diff_add_bg       = R(Color(18, 35, 24));
-			m.diff_del_text     = R(Color(255, 100, 103));
-			m.diff_del_bg       = R(Color(42, 18, 20));
-			m.thought_label     = R(dark_yellow);
-			m.thought_open      = R(Color(151, 123, 3));
-			m.thought_text      = R(Color(184, 183, 182));
-			m.footer_mode       = R(muted);
-			m.footer_text       = R(text);
-			m.footer_muted      = R(muted);
-			m.scanner_head      = R(Color(173, 167, 161));
-			m.scanner_tail1     = R(Color(112, 108, 104));
-			m.scanner_tail2     = R(Color(77, 74, 71));
-			m.scanner_tail3     = R(Color(54, 51, 49));
-			m.scanner_tail4     = R(Color(40, 37, 35));
-			m.scanner_idle      = R(Color(69, 65, 63));
-			m.exit_logo         = R(amber, true);
-			m.exit_text         = R(text, true);
-			m.exit_muted        = R(muted);
-			// Pickers, composer, toast and selection (151718, 154117, 153839, 152025, 154533, 155503).
-			m.picker_bg            = R(panel);
-			m.picker_title         = R(text, true);
-			m.picker_text          = R(text);
-			m.picker_muted         = R(muted);
-			m.picker_section       = R(amber, true);
-			m.picker_selected_bg   = R(amber);
-			m.picker_selected_text = R(screen, true);
-			m.picker_ok            = R(green);
-			m.picker_border        = R(Color(68, 64, 59));
-			m.picker_danger        = R(Color(255, 100, 103)); // kilo's error color (diff_del_text)
-			m.composer_bg          = R(raised);
-			m.composer_screen      = R(screen);
-			m.composer_variant     = R(dark_yellow, true);
-			m.mode_code            = R(muted);
-			m.mode_ask             = R(amber);
-			m.mode_debug           = R(dark_yellow);
-			m.mode_orchestrator    = R(blue);
-			m.mode_plan            = R(muted);
-			m.mode_shell           = R(amber);
-			m.divider              = R(amber);
-			m.toast_bg             = R(panel);
-			m.toast_bar            = R(blue);
-			m.toast_text           = R(text);
-			m.selection_bg         = R(text);
-			m.selection_text       = R(screen);
-			m.markdown_literal   = false;
-			m.collapsible_blocks = true;
-			m.message_panels     = true;
-			m.scanner            = true;
-			m.picker_panels      = true;
-			m.composer_panel     = true;
-			m.toasts             = true;
-			m.copy_on_select     = true;
-			m.front_page         = true;
-			m.backdrop_alpha     = 150;
-			// Kilo's composer invites with an example question (kilo-20261219-151109.139).
-			m.ask_hint           = "Ask anything... \"Fix a TODO in the codebase\"";
+			ApplyKiloTable(n.theme, Color(255, 221, 0));
+		}
+		{
+			// Codex and Claude stubs (placeholder looks until their own captures exist): the
+			// full presentation over each brand's accent -- codex blue, claude terracotta.
+			const char *names[2] = { "codex", "claude" };
+			Color accents[2] = { Color(55, 148, 255), Color(217, 119, 87) };
+			for(int i = 0; i < 2; i++) {
+				NamedTheme& n = t.Add();
+				n.name = names[i];
+				ApplyKiloTable(n.theme, accents[i]);
+			}
 		}
 		return t;
 	}();
