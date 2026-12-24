@@ -398,6 +398,9 @@ static Rect At(const PopupSpec& spec, Size screen)
 
 bool RunConfigTests()
 {
+	// The geometry here pins noctium's captures (150514..150843); message-panel themes such as
+	// kilo add a "Show message times" row to Preferences, checked separately below.
+	SelectTheme("noctium");
 	String home = AppendFileName(GetTempPath(), "sweagent_tui_config_" + SessionStore::GenerateId());
 	RealizeDirectory(home);
 	SetHomeDirectory(home);
@@ -591,6 +594,28 @@ bool RunConfigTests()
 		ok &= ConfigExpect(line.Find("FAKE") < 0, "traces never contain a key");
 	ok &= ConfigExpect(LoadFile(AuthStore::GetSettingsPath()).Find("FAKE") < 0 && LoadFile(GetTuiConfigPath()).Find("FAKE") < 0,
 	             "no key text in settings.yaml or sweagenttui.json");
+
+	// Message-panel themes add the "Show message times" row; Back slides down with it.
+	{
+		SelectTheme("kilo");
+		AgentConfig kc;
+		TuiConfig kt; // pristine values: the walk above left its marks in tui
+		PopupSpec kprefs = PreferencesSpec(kc, kt);
+		ok &= ConfigExpect(kprefs.rows.GetCount() == prefs.rows.GetCount() + 1 &&
+		             kprefs.rows[6] == "Show message times [off]" && At(kprefs, pane) == RectC(23, 20, 58, 13),
+		             "message-panel themes insert Show message times between wrapping and help modals");
+		ScriptedAnswers kwalk;
+		kwalk.Pick(1)         // configuration: Preferences
+		     .Pick(6).Pick(0) // the new row's yes/no question: Yes
+		     .Pick(8)         // back (now row 8)
+		     .Pick(3);        // configuration: Back
+		trace.Clear();
+		RunConfigMenu(kwalk.Runner(), &trace);
+		ok &= ConfigExpect(Join(trace, " ") == "configuration:1 preferences:6 message-times:0 preferences:8 configuration:3" &&
+		             LoadTuiConfig().show_message_times,
+		             "the kilo row asks its question, saves the answer and leaves through the moved Back");
+		SelectTheme("noctium");
+	}
 
 	// Applying a new model and effort to idle sessions that follow the old settings.
 	{

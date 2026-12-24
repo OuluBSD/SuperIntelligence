@@ -65,8 +65,11 @@ public:
 		int lx = max(0, (cx - 14) / 2), ly = max(1, cy / 3 - 3);
 		for(int i = 0; i < logo.GetCount(); i++)
 			Line(w, cs, lx, ly + i, logo[i], logo_role);
-		// The composer panel below it, as wide as kilo's is relative to the screen.
-		int bw = min(64, cx - 8), bx = (cx - bw) / 2, by = ly + logo.GetCount() + 2;
+		// The composer panel below it insets as kilo's front page does (kilo-20261219-151109.139:
+		// walls at 15 and 89 on 104 columns, one seventh of the width per side). Only the front
+		// page insets; the thread view's composer stays full-bleed there (kilo-...-153839.186).
+		int m = max(2, (cx + 3) / 7);
+		int bw = max(20, cx - 2 * m + 1), bx = m, by = ly + logo.GetCount() + 2;
 		const ThemeRole& border = IsNull(t.picker_border.color) ? t.popup_border : t.picker_border;
 		const ThemeRole& muted = IsNull(t.picker_muted.color) ? t.popup_text : t.picker_muted;
 		const ThemeRole& input = IsNull(t.input_text.color) ? t.popup_text : t.input_text;

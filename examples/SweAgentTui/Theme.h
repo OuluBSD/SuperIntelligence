@@ -151,6 +151,9 @@ struct Theme {
 	// Black over the background behind a picker panel, 0..255 (0 = no dimming); a value of the
 	// same table, like the flags. Not a presentation flag: --dump-theme reports it beside them.
 	int  backdrop_alpha = 0;
+	// The idle input bar's text when a theme owns its own wording (kilo's "Ask anything…" with
+	// an example); empty keeps the noctium sentence. Reported by --dump-theme as ask_hint.
+	String ask_hint;
 };
 
 const Theme&   ActiveTheme();

@@ -99,8 +99,10 @@ const char *BUSY_COMPACT_TEXT = "Busy: wait or stop with F6 before /compact.";
 
 String InputBarText(bool running, bool answering, int64 phase_secs)
 {
-	if(!running)
-		return "What can I help with?";
+	if(!running) {
+		const String& hint = ActiveTheme().ask_hint; // kilo owns its own wording; empty keeps noctium's
+		return hint.IsEmpty() ? String("What can I help with?") : hint;
+	}
 	return String(answering ? "Processing" : "Thinking") + "(" + AsString(max<int64>(0, phase_secs)) + "s)...";
 }
 
@@ -322,6 +324,9 @@ static bool ViewExpect(bool condition, const char *what)
 
 bool RunThreadViewTests()
 {
+	// The bar texts and popup boxes pin noctium's wording and geometry; themes with their own
+	// ask_hint (kilo) replace the idle text, checked separately below.
+	SelectTheme("noctium");
 	bool ok = true;
 	ok &= ViewExpect(ThreadTitle("testi", String()) == "Thread: testi | workspace: (not configured)",
 	             "title without a workspace matches the capture");
@@ -399,6 +404,12 @@ bool RunThreadViewTests()
 	             InputBarRight(true, 2, ConversationProgress(c, false)) == "[time:2s req:1 tools:1]" &&
 	             InputBarRight(false, 2, p).IsEmpty(),
 	             "input bar texts follow the captures");
+	{
+		SelectTheme("kilo"); // kilo's composer invites with its own example question
+		bool hint = InputBarText(false, false, 0) == "Ask anything... \"Fix a TODO in the codebase\"";
+		SelectTheme("noctium");
+		ok &= ViewExpect(hint, "a theme's ask_hint replaces the idle input bar text");
+	}
 	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
 	p = ConversationProgress(c, true);
 	ok &= ViewExpect(InputBarWithReasoning("Processing(2s)...", p.reasoning) == "Processing(2s)... First step: list files." &&

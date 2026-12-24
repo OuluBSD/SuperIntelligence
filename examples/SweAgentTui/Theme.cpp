@@ -201,6 +201,8 @@ static const Array<NamedTheme>& Themes()
 			m.copy_on_select     = true;
 			m.front_page         = true;
 			m.backdrop_alpha     = 150;
+			// Kilo's composer invites with an example question (kilo-20261219-151109.139).
+			m.ask_hint           = "Ask anything... \"Fix a TODO in the codebase\"";
 		}
 		return t;
 	}();
@@ -301,8 +303,10 @@ String ThemeJson(const String& name)
 		});
 		Json flags;
 		VisitThemeFlags(n.theme, [&](const char *flag, bool value) { flags(flag, value); });
-		// backdrop_alpha: how dark a picker panel makes the screen behind it (0: not at all).
-		return Json("theme", n.name)("roles", roles)("flags", flags)("backdrop_alpha", n.theme.backdrop_alpha);
+		// backdrop_alpha: how dark a picker panel makes the screen behind it (0: not at all);
+		// ask_hint: the theme's own idle input bar text (empty: the noctium sentence).
+		return Json("theme", n.name)("roles", roles)("flags", flags)("backdrop_alpha", n.theme.backdrop_alpha)
+		       ("ask_hint", n.theme.ask_hint);
 	}
 	return String();
 }
