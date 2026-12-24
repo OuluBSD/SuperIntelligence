@@ -1484,6 +1484,12 @@ public:
 	// first line one pixel down and scrolls to fit two more pixels than its lines, so the pane
 	// is two rows and two pixels high and this frame covers those pixels on the mode line.
 	ComposerFrame() { IgnoreMouse(); NoWantFocus(); Transparent(); }
+	// The front page's box floats on the dark screen instead of hanging under the status bar:
+	// the full-width paper strips (the padding row above the edit, the band behind the mode
+	// line) become floating bars there, so with the look on they are not painted -- every row
+	// keeps only its margins, wall cells and the edit's own paper.
+	bool front_look_ = false;
+	void FrontLook(bool on) { if(front_look_ != on) { front_look_ = on; Refresh(); } }
 	// The margins and the edge: kilo paints them in the screen color (154603.313).
 	void Margin(Draw& w, Size sz) {
 		PaintRoleBackground(w, sz, ActiveTheme().composer_screen);
@@ -1519,7 +1525,7 @@ public:
 				w.DrawRect(3 * cs.cx, y * cs.cy, 2 * cs.cx, cs.cy, paper);
 				w.DrawRect((cols - 3) * cs.cx, y * cs.cy, cs.cx, cs.cy, paper);
 			}
-			else
+			else if(!front_look_) // the floating box keeps the screen colour between its walls
 				w.DrawRect(3 * cs.cx, y * cs.cy, (cols - 5) * cs.cx, cs.cy, paper);
 		}
 		int y = (rows - 2) * cs.cy, x = 5 * cs.cx;
@@ -2728,7 +2734,7 @@ class SessionWindow : public TopWindow {
 		busy_note_.Clear(); shell_mode_ = false; message_.Clear();
 		front_panel_.Show();
 		composer_.Show();
-		if(ActiveTheme().composer_panel) composer_frame_.Show();
+		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(true); composer_frame_.Show(); }
 		navigation_.Plain(); navigation_.Segments(Vector<String>(), String());
 		composer_.Set(String());
 		composer_.GhostHint(ActiveTheme().composer_panel ? ComposerIdleHint() : String());
@@ -2756,7 +2762,7 @@ class SessionWindow : public TopWindow {
 		}
 		details_ = false;
 		header_.Hide(); status_.Hide(); transcript_.Hide(); composer_.Hide(); history_scroll_.Hide();
-		composer_frame_.Hide(); HideSlash(); HideToast();
+		composer_frame_.FrontLook(false); composer_frame_.Hide(); HideSlash(); HideToast();
 		busy_note_.Clear();
 		shell_mode_ = false;
 		table_header_.Show(); table_.Show();
@@ -2865,7 +2871,7 @@ private:
 		}
 		table_.Hide(); table_header_.Hide();
 		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
-		if(ActiveTheme().composer_panel) composer_frame_.Show();
+		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(false); composer_frame_.Show(); }
 		shell_mode_ = false;
 		int draft = drafts_.Find(info.id);
 		SessionDraft initial_draft;
