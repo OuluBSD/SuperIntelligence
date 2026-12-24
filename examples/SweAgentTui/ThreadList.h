@@ -115,7 +115,10 @@ String SessionDayLabel(int64 t, int64 now);
 // to it are listed (and the open, focused and pinned ones), titled "Threads (this workspace)";
 // an empty scope lists all, "Threads (all workspaces)". ctrl+a switches (SESSION_SCOPE, also
 // with nothing selected).
-enum { SESSION_DELETE = 1, SESSION_RENAME = 2, SESSION_PIN = 3, SESSION_SCOPE = 4 };
+// Since the thread list became this picker alone: ctrl+e archives or unarchives the selected
+// one (SESSION_ARCHIVE), and typing filters -- the archived threads stay listed only while a
+// query is typed, under "Archived", as the old list's search mode showed them.
+enum { SESSION_DELETE = 1, SESSION_RENAME = 2, SESSION_PIN = 3, SESSION_SCOPE = 4, SESSION_ARCHIVE = 5 };
 PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
                               int64 now, const String& scope = String());
 // A thread belongs to `folder`: it is stored there or linked to it.

@@ -595,9 +595,9 @@ bool RunRecallTests()
 	SelectTheme("kilo");
 	Theme kilo = ActiveTheme();
 	ok &= RecallExpect(FindKeyCommand(K_UP, CW_INPUT, kilo) == CMD_HISTORY_PREV && FindKeyCommand(K_DOWN, CW_INPUT, kilo) == CMD_HISTORY_NEXT &&
-	                   FindKeyCommand(K_UP, CW_HISTORY, kilo) < 0 && FindKeyCommand(K_UP, CW_LIST, kilo) < 0 &&
+	                   FindKeyCommand(K_UP, CW_HISTORY, kilo) < 0 && FindKeyCommand(K_UP, CW_OTHER, kilo) < 0 &&
 	                   FindKeyCommand(K_CTRL_S, CW_INPUT, kilo) == CMD_STASH && FindKeyCommand(K_CTRL_S, CW_HISTORY, kilo) < 0 &&
-	                   FindKeyCommand(K_CTRL_O, CW_HISTORY, kilo) == CMD_STASH_LIST && FindKeyCommand(K_CTRL_O, CW_LIST, kilo) < 0 &&
+	                   FindKeyCommand(K_CTRL_O, CW_HISTORY, kilo) == CMD_STASH_LIST && FindKeyCommand(K_CTRL_O, CW_OTHER, kilo) == CMD_STASH_LIST &&
 	                   FindSlashCommand("/unstash") == CMD_STASH_POP && FindSlashCommand("/stashes") == CMD_STASH_LIST,
 	                   "keys: up, down, ctrl+s, ctrl+o; /unstash, /stashes");
 
@@ -608,7 +608,6 @@ bool RunRecallTests()
 	NoteCommandUse(CMD_MODE);
 	NoteCommandUse(CMD_COMPACT);
 	NoteCommandUse(CMD_PALETTE); // not listed: not counted
-	NoteCommandUse(CMD_NEW_THREAD); // not in this view: not shown
 	PickerSpec pal = CommandPaletteSpec(CW_THREAD, kilo, true);
 	String shape = Shape(pal, String());
 	ok &= RecallExpect(shape.StartsWith("#Recent|Cycle the agent mode|Compact the conversation|-|#Thread|Send|") &&

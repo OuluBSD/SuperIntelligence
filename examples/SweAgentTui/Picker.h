@@ -25,6 +25,7 @@ struct PickerItem : Moveable<PickerItem> {
 	int    pin_slot = 0;    // a pinned item's quick-switch slot number, shown in the gutter instead
 	                        // of the dot or check (kilo numbers the first nine pins); 0 = none
 	bool   browse = false;  // listed only while the query is empty (a "Recent" copy of another item)
+	bool   search_only = false; // listed only while typing (the sessions picker's archived threads)
 	int    value = 0;       // the caller's value
 
 	PickerItem() {}

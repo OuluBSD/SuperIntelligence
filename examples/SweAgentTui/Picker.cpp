@@ -63,6 +63,7 @@ Vector<int> PickerMatches(const PickerSpec& spec, const String& query)
 	for(int i = 0; i < spec.items.GetCount(); i++) {
 		const PickerItem& it = spec.items[i];
 		if(it.browse && !TrimBoth(query).IsEmpty()) continue;
+		if(it.search_only && TrimBoth(query).IsEmpty()) continue;
 		int s = PickerFuzzyScore(query, it.label);
 		if(s >= 0) s += 1000; // a name match ranks above a detail or keyword match
 		else if(!spec.dropdown) s = max(PickerFuzzyScore(query, it.detail), PickerFuzzyScore(query, it.keywords));

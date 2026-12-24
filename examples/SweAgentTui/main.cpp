@@ -1052,8 +1052,8 @@ static bool RunComposerWorkflowTests()
 	            "draft restoration preserves multiline text and cursor across resize and re-entry");
 	const Theme& theme = ActiveTheme();
 	ok &= Check(FindKeyCommand(K_F5, CW_INPUT, theme) == CMD_SEND && FindKeyCommand(K_F6, CW_HISTORY, theme) == CMD_STOP &&
-	            FindKeyCommand(K_SHIFT_TAB, CW_HISTORY, theme) == CMD_FOCUS_INPUT && FindKeyCommand(K_F5, CW_LIST, theme) < 0,
-	            "the command table maps send, stop and focus in a thread and not in the list");
+	            FindKeyCommand(K_SHIFT_TAB, CW_HISTORY, theme) == CMD_FOCUS_INPUT,
+	            "the command table maps send, stop and focus in a thread");
 	ok &= Check(IsModifierKey(K_CTRL_KEY | K_CTRL) && IsModifierKey(K_SHIFT_KEY | K_SHIFT) && IsModifierKey(K_ALT_KEY) &&
 	            IsModifierKey(K_CTRL_KEY | K_KEYUP) && !IsModifierKey(K_CTRL_D) && !IsModifierKey('!') && !IsModifierKey(K_F6),
 	            "the fake clock skips pure modifier keys (Task78)");
@@ -1663,11 +1663,12 @@ public:
 	}
 };
 
-// The commands the pre-session screen answers to: send (which creates the thread), back,
-// config, the agent mode, quit and the palette itself. Everything else needs a thread.
+// The commands the pre-session screen answers to: send (which creates the thread), the front
+// page itself (a no-op refresh), config, the agent mode, quit, the palette, and switching to an
+// existing thread. Everything else needs a thread.
 static bool FrontPageCommand(int id) {
 	switch(id) {
-	case CMD_SEND: case CMD_BACK: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
+	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE: case CMD_SESSIONS:
 		return true;
 	}
 	return false;
@@ -1679,11 +1680,9 @@ class SessionWindow : public TopWindow {
 	std::unique_ptr<AgentSessionRuntime> runtime_;
 	AgentConfig config_;
 	TuiDocEdit transcript_, composer_;
-	ThreadHeader table_header_;
-	ThreadTable table_;
 	TimeCallback tick_;
-	String query_, message_;
-	bool search_ = false, popup_open_ = false;
+	String message_; // the last failed action, in the front page's footer until a key clears it
+	bool popup_open_ = false;
 	bool leader_ = false; // the ctrl+x chord is waiting for its follow-up key (kilo's <leader>)
 	int64 quit_armed_ = 0; // ClockMs of the first Ctrl-D on an empty input (a second one quits)
 	NoctiumScrollOverlay history_scroll_;
@@ -1750,18 +1749,20 @@ class SessionWindow : public TopWindow {
 		return info.status;
 	}
 	int64 Now() const { return fake_ ? s_fake_now.load() : (int64)time(nullptr); }
-	void UpdateListFooter() {
-		if(details_ || front_) return;
-		navigation_.Segments(ThreadFooterSegments(search_, table_.IsCursor(), table_.SelectedArchived()),
-		                     message_.IsEmpty() ? String("SweAgent") : message_);
+	// The thread list is gone -- its footer with it. The front page's footer carries no
+	// navigation keys; its right-hand text is the last failed action's message, or the app name.
+	void UpdateFrontFooter() {
+		navigation_.Segments(Vector<String>(), message_.IsEmpty() ? String("SweAgent") : message_);
 	}
-	void UpdateList() { UpdateList(table_.SelectedId()); }
-	void UpdateList(const String& keep_id) {
-		if(!runtime_) return;
-		Vector<ThreadRow> rows = BuildThreadRows(runtime_->List(),
-			[this](const AgentSessionInfo& info) { return StatusFor(info); }, Now(), search_, query_);
-		table_.SetRows(rows, keep_id);
-		UpdateListFooter();
+	// The front page's mode line names the default agent and the stored model until a thread
+	// exists; the configuration menu refreshes it when it changes them there.
+	void RefreshFrontModeLine() {
+		if(!front_ || !ActiveTheme().composer_panel) return;
+		AgentSessionInfo none;
+		none.agent_mode = "code";
+		none.provider_endpoint = config_.provider_endpoint;
+		none.model_name = config_.model_name;
+		UpdateComposerFrame(none);
 	}
 	PopupResult ShowPopup(const PopupSpec& spec) {
 		popup_open_ = true;
@@ -1824,35 +1825,6 @@ class SessionWindow : public TopWindow {
 		auto guard = alive_;
 		PostCallback([this, guard] { if(guard->load()) ShowRunningCommandsHint(); });
 	}
-	void MoveCursor(int delta) {
-		if(table_.GetCount())
-			table_.SetCursor(minmax(table_.GetCursor() + delta, 0, table_.GetCount() - 1));
-		UpdateListFooter();
-	}
-	void NewThread() {
-		bool first = runtime_->List().IsEmpty();
-		PopupResult r = ShowPopup(NewThreadSpec());
-		String name = TrimBoth(r.input), id, error;
-		if(r.choice < 0 || name.IsEmpty()) return;
-		if(!runtime_->Create(name, config_, id, error)) { message_ = CreateError(error); UpdateList(); return; }
-		UpdateList(id);
-		if(first && !IsHelpDismissed("first-thread") && ShowPopup(FirstThreadSpec()).choice == 1)
-			DismissHelp("first-thread");
-	}
-	void SearchThreads() {
-		PopupResult r = ShowPopup(SearchThreadsSpec());
-		if(r.choice < 0) return;
-		search_ = true;
-		query_ = r.input; // case-sensitive substring, as typed
-		UpdateList();
-	}
-	void SetArchived(bool archive) {
-		String id = table_.SelectedId(), error;
-		if(id.IsEmpty() || table_.SelectedArchived() == archive) return;
-		if(!(archive ? runtime_->Archive(id, error) : runtime_->Restore(id, error)))
-			message_ = (archive ? "Archive failed: " : "Unarchive failed: ") + error;
-		UpdateList(id);
-	}
 	String CreateError(const String& error) const {
 		return "Create failed: " + error + (config_.model_name.IsEmpty() ? " (press c, LLM config, Model)" : "");
 	}
@@ -1878,7 +1850,7 @@ class SessionWindow : public TopWindow {
 			for(const AgentSessionInfo& info : runtime_->List())
 				runtime_->SetApprovalMode(info.id, after.mode, error);
 		}
-		UpdateList();
+		RefreshFrontModeLine();
 	}
 	static TranscriptPresentation FormatTranscript(const Conversation& conversation, int width = 70,
                                    int override_id = -1, const String& override_text = String()) {
@@ -2351,10 +2323,10 @@ class SessionWindow : public TopWindow {
 		RunCommand(id, 0, sp < 0 ? String() : TrimBoth(text.Mid(sp)));
 		return true;
 	}
-	// Where a key was pressed (CommandWhere): the list, or the focused pane of the thread view.
+	// Where a key was pressed (CommandWhere): the front page has its one pane, the thread view
+	// its Input, History and neither-focused positions.
 	int KeyWhere() const {
-		if(front_) return composer_.HasFocus() ? CW_INPUT : CW_OTHER; // one pane, no history
-		if(!details_) return CW_LIST;
+		if(front_) return composer_.HasFocus() ? CW_INPUT : CW_OTHER;
 		return composer_.HasFocus() ? CW_INPUT : transcript_.HasFocus() ? CW_HISTORY : CW_OTHER;
 	}
 	// Runs a command of the table (Commands.h): from its key (`key`), the palette or the slash
@@ -2405,18 +2377,17 @@ class SessionWindow : public TopWindow {
 			if(details_) { String id = selected_id_; Configure(); OpenSession(id); }
 			else Configure();
 			return true;
-		case CMD_BACK: ShowList(); return true;
+		case CMD_FRONT: if(!front_) ShowFront(); return true;
 		case CMD_PALETTE: ShowPalette(); return true;
 		case CMD_RENAME: {
 			AgentSessionInfo info;
-			if(!details_) { RenameSelectedInList(); return true; } // 'r' in the list renames its selection
 			if(args.IsEmpty()) RenameThread();
 			else if(!runtime_->Rename(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
 			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
 			return true;
 		}
 		case CMD_WORKSPACE: Workspace(); return true;
-		case CMD_MOVE: MoveThread(details_ ? selected_id_ : table_.SelectedId()); return true;
+		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
@@ -2424,7 +2395,7 @@ class SessionWindow : public TopWindow {
 			SetShellMode(true);
 			return true;
 		case CMD_FOCUS_INPUT: composer_.SetFocus(); FocusChanged(false); return true;
-		case CMD_FOCUS_HISTORY: transcript_.SetFocus(); FocusChanged(true); return true;
+		case CMD_FOCUS_HISTORY: if(!details_) return false; transcript_.SetFocus(); FocusChanged(true); return true;
 		case CMD_BLOCK: {
 			String block = transcript_.ToggleNearCursor();
 			if(block.GetCount()) ToggleBlock(block);
@@ -2442,21 +2413,8 @@ class SessionWindow : public TopWindow {
 		case CMD_STASH_LIST: ShowStash(); return true;
 		case CMD_PAGE_UP: transcript_.PageUpView(); UpdateSelectedStatus(); return true;
 		case CMD_END: transcript_.EndView(); UpdateSelectedStatus(); return true;
-		case CMD_NEW_THREAD: if(!search_) NewThread(); return true;
-		case CMD_QUICK_THREAD: CreateSession(); return true;
-		case CMD_OPEN: OpenSession(); return true;
 		case CMD_SESSIONS: ShowSessions(); return true;
-		case CMD_SEARCH: if(!search_) SearchThreads(); return true;
-		case CMD_ARCHIVE: SetArchived(true); return true;
-		case CMD_UNARCHIVE: SetArchived(false); return true;
-		case CMD_DELETE: DeleteThread(table_.SelectedId(), true); return true;
-		case CMD_PREV: MoveCursor(-1); return true;
-		case CMD_NEXT: MoveCursor(1); return true;
-		case CMD_IMPORT: ImportSession(); return true;
-		case CMD_QUIT:
-			if(key == K_ESCAPE && search_) { search_ = false; query_.Clear(); UpdateList(); }
-			else Break();
-			return true;
+		case CMD_QUIT: Break(); return true;
 		}
 		return false;
 	}
@@ -2538,7 +2496,7 @@ class SessionWindow : public TopWindow {
 		HideSlash();
 		Ptr<Ctrl> focus = GetFocusCtrl();
 		popup_open_ = true;
-		PickerResult r = RunPicker(CommandPaletteSpec((details_ || front_) ? CW_THREAD : CW_LIST, ActiveTheme(), true));
+		PickerResult r = RunPicker(CommandPaletteSpec(CW_THREAD, ActiveTheme(), true));
 		popup_open_ = false;
 		if(focus) focus->SetFocus();
 		else if(details_) composer_.SetFocus();
@@ -2555,8 +2513,7 @@ class SessionWindow : public TopWindow {
 		drafts_.RemoveKey(id); view_positions_.RemoveKey(id); view_follow_.RemoveKey(id); browse_.RemoveKey(id);
 		Recall().ForgetThread(id);
 		if(last_opened_ == id) last_opened_.Clear();
-		if(details_ && selected_id_ == id) { selected_id_.Clear(); ShowList(); }
-		else if(!details_) UpdateList();
+		if(details_ && selected_id_ == id) { selected_id_.Clear(); ShowFront(); } // the open thread is gone: the front page
 		return true;
 	}
 	// Task50, 'm': move the thread to another workspace folder (AgentSessionRuntime::Move): the
@@ -2582,13 +2539,14 @@ class SessionWindow : public TopWindow {
 			if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
 			ShowToast("Moved to " + ThreadWorkspace(info));
 		}
-		if(!details_) UpdateList(id);
 	}
-	// Task50, 'l' (themes with picker_panels; kilo's ctrl+x l): the threads as a picker. Enter
-	// opens one; ctrl+d (twice) deletes, ctrl+r renames, and the picker comes back.
+	// The thread list as a popup -- it is the list now. Opened by 'l', the ctrl+x l leader chord
+	// and the palette's "Switch thread"; Enter opens one, ctrl+d (twice) deletes, ctrl+r renames,
+	// ctrl+e archives or unarchives, ctrl+f pins, ctrl+a switches the scope, typing filters (the
+	// archived threads appear under "Archived"), and after an action the picker comes back.
 	void ShowSessions() {
 		HideSlash();
-		String focus = details_ ? selected_id_ : table_.SelectedId();
+		String focus = details_ ? selected_id_ : String();
 		bool every = false; // Task51: ctrl+a lists the threads of all workspaces
 		for(;;) {
 			Vector<AgentSessionInfo> all = runtime_->List();
@@ -2611,9 +2569,16 @@ class SessionWindow : public TopWindow {
 				focus = id;
 				continue;
 			}
+			if(r.action == SESSION_ARCHIVE) {
+				String error;
+				bool arch = all[r.value].archived;
+				if(!(arch ? runtime_->Restore(id, error) : runtime_->Archive(id, error)))
+					ShowPopup(ThreadErrorSpec((arch ? "Unarchive failed: " : "Archive failed: ") + error));
+				focus = id;
+				continue;
+			}
 			if(r.action == SESSION_DELETE) {
 				DeleteThread(id, false);
-				if(!details_ && table_.IsCursor()) focus = table_.SelectedId();
 				continue;
 			}
 			if(r.action == SESSION_RENAME) {
@@ -2623,13 +2588,11 @@ class SessionWindow : public TopWindow {
 					if(!runtime_->Rename(id, name.input, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
 					else if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(TrimBoth(name.input), all[r.value].linked_workspace));
 				}
-				if(!details_) UpdateList(id);
 				focus = id;
 				continue;
 			}
 			if(details_ && selected_id_ == id) return;
-			if(details_) ShowList();
-			OpenSession(id);
+			OpenSession(id); // from the front page or another thread alike; OpenSession leaves the front page
 			return;
 		}
 	}
@@ -2723,60 +2686,37 @@ class SessionWindow : public TopWindow {
 		return details_ && runtime_ && runtime_->GetInfo(selected_id_, info) &&
 		       (info.status == "running" || info.status == "queued");
 	}
+	// What leaving an open conversation owes it: the draft, the view position and the access
+	// time. The old thread list did this in ShowList(); the two states that remain owe it the
+	// same when they take over from a conversation.
+	void LeaveConversation() {
+		if(!details_ || selected_id_.IsEmpty()) return;
+		drafts_.GetAdd(selected_id_) = CaptureSessionDraft(composer_);
+		view_positions_.GetAdd(selected_id_) = transcript_.GetEditPos();
+		view_follow_.GetAdd(selected_id_, false) = transcript_.AtBottom();
+		String error;
+		runtime_->MarkAccessed(selected_id_, error); // leaving counts as an access, as in noctium
+	}
 	void ShowFront() {
 		// The session-less conversation: the logo panel above the composer, everything that
 		// belongs to a thread hidden. Ctrl-D sends -- StartThreadFromMessage creates the
-		// thread named after the prompt; Esc leaves to the thread list like CMD_BACK.
+		// thread named after the prompt. Esc stays here: the thread list is the sessions
+		// picker now, opened from the palette, 'l' or the ctrl+x l chord.
+		LeaveConversation();
 		front_ = true; details_ = false;
-		table_header_.Hide(); table_.Hide(); header_.Hide(); status_.Hide();
+		header_.Hide(); status_.Hide();
 		transcript_.Hide(); history_scroll_.Hide();
 		HideSlash(); HideToast();
 		busy_note_.Clear(); shell_mode_ = false; message_.Clear();
-		front_panel_.Show();
+		if(ActiveTheme().front_page) front_panel_.Show();
 		composer_.Show();
 		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(true); composer_frame_.Show(); }
-		navigation_.Plain(); navigation_.Segments(Vector<String>(), String());
+		UpdateFrontFooter();
 		composer_.Set(String());
 		composer_.GhostHint(ActiveTheme().composer_panel ? ComposerIdleHint() : String());
-		if(ActiveTheme().composer_panel) {
-			// The mode line shows the default agent and the stored model until a thread exists.
-			AgentSessionInfo none;
-			none.agent_mode = "code";
-			none.provider_endpoint = config_.provider_endpoint;
-			none.model_name = config_.model_name;
-			UpdateComposerFrame(none);
-		}
+		RefreshFrontModeLine();
 		composer_.SetFocus();
 		Layout(); // the front page centres the composer; the rects wait for no resize
-	}
-	void ShowList() {
-		front_ = false; front_panel_.Hide();
-		String keep = table_.SelectedId();
-		if(details_ && !selected_id_.IsEmpty()) {
-			drafts_.GetAdd(selected_id_) = CaptureSessionDraft(composer_);
-			view_positions_.GetAdd(selected_id_) = transcript_.GetEditPos();
-			view_follow_.GetAdd(selected_id_, false) = transcript_.AtBottom();
-			String error;
-			runtime_->MarkAccessed(selected_id_, error); // leaving counts as an access, as in noctium
-			keep = selected_id_;
-		}
-		details_ = false;
-		header_.Hide(); status_.Hide(); transcript_.Hide(); composer_.Hide(); history_scroll_.Hide();
-		composer_frame_.FrontLook(false); composer_frame_.Hide(); HideSlash(); HideToast();
-		busy_note_.Clear();
-		shell_mode_ = false;
-		table_header_.Show(); table_.Show();
-		navigation_.Plain();
-		UpdateList(keep);
-		table_.SetFocus();
-		Layout(); // back from the centred front-page composer to the list's rects
-	}
-	void CreateSession() {
-		// F2: quick create with a default name (the n key asks for a name).
-		String id, error;
-		String name = Format("Session %d", runtime_->List().GetCount() + 1);
-		if(!runtime_->Create(name, config_, id, error)) { message_ = CreateError(error); UpdateList(); return; }
-		UpdateList(id);
 	}
 public:
 	// A prompt sent from the front page: create the thread named after it, open it and send the
@@ -2784,23 +2724,14 @@ public:
 	void StartThreadFromMessage(const String& text) {
 		String id, error;
 		if(!runtime_->Create(FrontPageThreadName(text), config_, id, error)) {
-			front_ = false; ShowList();
-			message_ = CreateError(error); UpdateList();
+			message_ = CreateError(error); UpdateFrontFooter(); // the front page keeps the error in its footer
 			return;
 		}
-		front_ = false; front_panel_.Hide();
-		OpenSession(id);
+		OpenSession(id); // leaves the front page
 		composer_.Set(text);
 		Send();
 	}
 private:
-	void ImportSession() {
-		String id, error, existing = GetEnv("SWEAGENT_SESSION");
-		if(existing.IsEmpty()) { message_ = "Import: set SWEAGENT_SESSION to an existing session ID"; UpdateList(); return; }
-		if(!runtime_->Import("Imported session", existing, config_, id, error)) { message_ = "Import failed: " + error; UpdateList(); return; }
-		UpdateList(id);
-	}
-	void OpenSession() { OpenSession(table_.SelectedId()); }
 	// The ctrl+x N quick switch: the thread of slot N (its number in the picker's gutter).
 	void QuickSwitchSlot(int slot) {
 		String id = PinnedSlotId(runtime_->List(), slot + 1);
@@ -2814,8 +2745,8 @@ private:
 	// models with its name muted, marks and preselects the current thread's model (●), and groups
 	// the frequently chosen ones under "Recent". Chosen, it applies to this thread from its next
 	// request and becomes the stored default too -- idle threads still following the old model
-	// pick it up through ApplyConfigToSessions, as 'c' does. From the thread list it only moves
-	// the default.
+	// pick it up through ApplyConfigToSessions, as 'c' does. Outside a thread it only moves the
+	// stored default.
 	void SwitchModel() {
 		if(fake_) return; // fake-provider replays keep their fake endpoint and model
 		AgentConfig before;
@@ -2854,11 +2785,13 @@ private:
 		if(!runtime_->GetInfo(open_id, info)) return;
 		String error;
 		if(info.status == "paused" || info.status == "needs review") {
-			if(!runtime_->Resume(info.id, false, error)) { message_ = "Resume failed: " + error; UpdateList(); return; }
+			if(!runtime_->Resume(info.id, false, error)) { ShowToast(String("Resume failed: ") + error); return; }
 		}
+		LeaveConversation(); // the conversation we are in, if any, keeps its draft and view position
 		runtime_->MarkAccessed(info.id, error);
 		runtime_->GetInfo(info.id, info);
 		LoadView(info);
+		front_ = false; front_panel_.Hide(); // opening a thread leaves the front page behind
 		selected_id_ = info.id; details_ = true;
 		last_opened_ = info.id;
 		tokens_.Clear();
@@ -2869,7 +2802,6 @@ private:
 			runtime_->GetConversation(info.id, snapshot);
 			known_tool_calls_.GetAdd(info.id) = ConversationProgress(snapshot, false).tool_calls;
 		}
-		table_.Hide(); table_header_.Hide();
 		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
 		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(false); composer_frame_.Show(); }
 		shell_mode_ = false;
@@ -2919,18 +2851,6 @@ private:
 		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
 		if(!runtime_->Rename(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Rename failed: " + error)); return; }
 		if(runtime_->GetInfo(info.id, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
-	}
-	// 'r' in the thread list: rename the selected one with the same box (the sessions picker's
-	// ctrl+r does it for any of them).
-	void RenameSelectedInList() {
-		String id = table_.SelectedId();
-		AgentSessionInfo info;
-		if(id.IsEmpty() || !runtime_->GetInfo(id, info)) return;
-		PopupResult r = ShowPopup(RenameThreadSpec(info.name));
-		String error;
-		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
-		if(!runtime_->Rename(id, r.input, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
-		UpdateList(id);
 	}
 	bool LinkWorkspace(const String& id, const String& folder) {
 		String error;
@@ -3021,7 +2941,6 @@ private:
 			}
 			if(info.status == "ready" || info.status == "error" || info.status == "paused")
 				EndJob(info.id);
-			UpdateList();
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
 				header_.SetText(ThreadTitle(info.name, info.linked_workspace));
@@ -3138,8 +3057,6 @@ public:
 		Size cs = CellSize(), sz = GetSize();
 		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
 		header_.SetRect(0, 0, sz.cx, row);
-		table_header_.SetRect(0, 0, sz.cx, row);
-		table_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
 		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
 		// The front page's panel spans the window behind the centred composer (minus the bottom
 		// bar, which it would paint over); in other states it stays out of the way entirely.
@@ -3174,10 +3091,9 @@ public:
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
 	              bool thread_view_test = false, bool tools_test = false, bool kilo_test = false,
-	              const String& open_id = String(), bool composer_test = false, bool front = false)
+	              const String& open_id = String(), bool composer_test = false)
 		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test),
-		  tools_test_(tools_test), kilo_test_(kilo_test), composer_test_(composer_test), front_(front) {
-		const bool want_front = front_; // ShowList() clears the member; the intent outlives it
+		  tools_test_(tools_test), kilo_test_(kilo_test), composer_test_(composer_test), front_(true) {
 		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_ && !kilo_test_ && !composer_test_;
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		transcript_.SetReadOnly();
@@ -3209,9 +3125,6 @@ public:
 		// The front panel is the backmost layer: on the front page it spans the window behind
 		// the centred composer, so nothing may be added after it over its area.
 		Add(front_panel_); front_panel_.Hide();
-		Add(table_header_); Add(table_);
-		table_.WhenSel = [this] { UpdateListFooter(); };
-		table_.WhenLeftDouble = [this] { if(!details_) OpenSession(); };
 		Add(transcript_.HSizePosZ(8, 8).VSizePosZ(8, 132));
 		Add(composer_.HSizePosZ(8, 8).BottomPosZ(8, 72));
 		if(theme.composer_panel) { Add(composer_frame_); composer_frame_.Hide(); }
@@ -3267,9 +3180,13 @@ public:
 		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
 		s_session_window = this; Ctrl::InstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::InstallMouseHook(SessionPointerHook);
+		// Two states remain -- the front page and the conversation -- and every launch opens on
+		// the front page; --session <id> posts its thread behind this one. ShowFront goes first
+		// so the startup warnings below survive its fresh-page clear of the message.
+		ShowFront();
 		if(!runtime_->IsBrokerReady()) message_ = "Session broker unavailable; close the other owner";
 		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
-		ShowList();
+		if(!message_.IsEmpty()) UpdateFrontFooter();
 		// --session <id>: open that thread directly (the exit summary prints this command).
 		if(!open_id.IsEmpty()) {
 			AgentSessionInfo info;
@@ -3279,7 +3196,7 @@ public:
 				auto guard = alive_;
 				PostCallback([this, guard, open_id] { if(guard->load()) OpenSession(open_id); });
 			}
-			else { message_ = "No thread with session id " + open_id; UpdateList(); }
+			else { message_ = "No thread with session id " + open_id; UpdateFrontFooter(); }
 		}
 		// The working scanner moves with a UI timer; replays step it with the fake clock.
 		if(ActiveTheme().scanner)
@@ -3288,19 +3205,11 @@ public:
 				scanner_ticks_++;
 				status_.Scanner(scanner_ticks_);
 			});
-		// The front page opens once the window runs (as --session does), so its composer
-		// really takes the focus; here, in the constructor, SetFocus has no window yet.
-		// (The intent lives in this local: ShowList above already cleared the member.)
-		if(want_front) {
-			auto guard = alive_;
-			PostCallback([this, guard] { if(guard->load()) ShowFront(); });
-		}
-		// Live times: "Today 02:54pm" turns into "Yesterday ..." without a key press.
-		// In the thread view the busy input bar counts seconds.
+		// Live times turn over without a key press; in the thread view the busy input bar
+		// counts seconds. The front page has nothing to tick.
 		tick_.Set(-1000, [this] {
 			if(popup_open_) return;
-			if(!details_) { if(!front_) UpdateList(); } // the front page hides the table
-			else if(!diagnostics_) UpdateSelectedStatus();
+			if(details_ && !diagnostics_) UpdateSelectedStatus();
 		});
 	}
 	bool HandleKey(dword key) {
@@ -3308,21 +3217,17 @@ public:
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
 		// The leader chord (kilo's <leader>, ctrl+x here): ctrl+x arms it, then 1-9 opens the nth
-		// pinned thread (the picker's gutter slot numbers) and m switches the model; any other
-		// follow-up cancels silently.
+		// pinned thread (the picker's gutter slot numbers), l opens the sessions picker -- the
+		// thread list as its popup -- and m switches the model; any other follow-up cancels silently.
 		if(leader_) {
 			leader_ = false;
 			if(key >= '1' && key <= '9') QuickSwitchSlot(key - '1');
+			else if(key == 'l') ShowSessions();
 			else if(key == 'm') SwitchModel();
 			return true;
 		}
 		if(key == K_CTRL_X) {
 			leader_ = true;
-			return true;
-		}
-		// The front page: Esc leaves to the thread list, as CMD_BACK does in a thread.
-		if(front_ && key == K_ESCAPE) {
-			ShowList();
 			return true;
 		}
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and
@@ -3350,30 +3255,20 @@ public:
 			auto guard = alive_; // after the composer has the key
 			PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
 		}
-		if(!details_ && key != K_F10) message_.Clear();
+		// A key on the front page dismisses the footer's error message, as it always did.
+		if(!details_ && key != K_F10 && !message_.IsEmpty()) { message_.Clear(); UpdateFrontFooter(); }
 		// The readline line cuts in the input edit: U before the cursor, K after it.
 		if((key == K_CTRL_U || key == K_CTRL_K) && composer_.HasFocus()) {
 			composer_.ReadlineCut(key == K_CTRL_U);
 			return true;
 		}
-		// The command table (Commands.h): every command key of the list and the thread view.
+		// The command table (Commands.h): every command key of the view.
 		int command = FindKeyCommand(key, KeyWhere(), ActiveTheme());
 		if(command >= 0 && RunCommand(command, key)) return true;
 		if(details_ && key == K_TAB && composer_.HasFocus()) {
 			composer_.InsertTab();
 			if(markdown_test_ && String(~composer_).Find('\t') >= 0)
 				status_.SetText("Composer tab inserted");
-			return true;
-		}
-		if(!details_ && fake_ && key == K_F11) {
-			AgentSessionInfo info;
-			if(runtime_->GetInfo(table_.SelectedId(), info)) {
-				String error;
-				if(!runtime_->Pause(info.id, error) || !runtime_->Send(info.id, "Prompt " + info.name, error)) {
-					message_ = "Queue failed: " + error;
-					UpdateList();
-				}
-			}
 			return true;
 		}
 		if(details_ && fake_ && key == K_F9) {
@@ -3589,7 +3484,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /exit /help /rename /workspace /unstash /stashes ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /unstash /stashes ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -3809,11 +3704,6 @@ GUI_APP_MAIN
 			SetModelCatalogNetwork(false); // the replay's model step reads its fake models file
 		if(start_flow && !RunStartFlowUi())
 			return;
-		// The kilo-style front page: a live launch (never a replay, never --session <id>) opens
-		// on a conversation without a session yet -- the same window, its composer focused;
-		// Ctrl-D creates the thread named after the prompt and sends it.
-		bool front_launch = ActiveTheme().front_page && !sessions_replay && open_id.IsEmpty() &&
-		                    FindArgument(arguments, "--no-front-page") < 0;
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
 		// A replay keeps a workspace the caller names (and its catalog, see ReplayCatalog), so the exit
@@ -3826,7 +3716,7 @@ GUI_APP_MAIN
 		String last_id, last_name;
 		{
 			SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay,
-			                     kilo_replay, open_id, composer_replay, front_launch);
+			                     kilo_replay, open_id, composer_replay);
 			window.Run();
 			window.LastThread(last_id, last_name);
 		}

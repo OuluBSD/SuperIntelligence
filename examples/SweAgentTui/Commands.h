@@ -9,25 +9,26 @@ namespace Upp {
 // (SessionWindow::HandleKey), the slash popup and the command palette (ctrl+p, /help) all read
 // it. Test hooks of the fake replays (F9 failure, F11, F12) are not commands and stay out.
 
+// The ids follow the COMMANDS[] table order exactly (GetCommand asserts it). The thread list is
+// gone -- its commands moved into the sessions picker (Switch thread) or died with the view:
+// what stays of the "Threads" section is the picker itself and the move.
 enum CommandId {
 	// The thread view
-	CMD_SEND, CMD_STOP, CMD_COMPACT, CMD_COPY, CMD_CONFIG, CMD_BACK, CMD_PALETTE, CMD_RENAME, CMD_WORKSPACE,
+	CMD_SEND, CMD_STOP, CMD_COMPACT, CMD_COPY, CMD_CONFIG, CMD_FRONT, CMD_PALETTE, CMD_RENAME, CMD_WORKSPACE,
 	CMD_MODE, CMD_SHELL, CMD_FOCUS_INPUT, CMD_FOCUS_HISTORY, CMD_BLOCK, CMD_PAGE_UP, CMD_END,
 	// The composer's prompt history and stash (Task51)
 	CMD_HISTORY_PREV, CMD_HISTORY_NEXT, CMD_STASH, CMD_STASH_POP, CMD_STASH_LIST,
-	// The thread list
-	CMD_NEW_THREAD, CMD_QUICK_THREAD, CMD_OPEN, CMD_SESSIONS, CMD_SEARCH, CMD_ARCHIVE, CMD_UNARCHIVE, CMD_DELETE,
-	CMD_MOVE, CMD_PREV, CMD_NEXT,
-	CMD_IMPORT, CMD_QUIT,
+	// Threads and app
+	CMD_SESSIONS, CMD_MOVE, CMD_QUIT,
 	CMD_COUNT
 };
 
-// Where a key works: the thread list, or the thread view with the Input pane, the History pane
-// or neither focused.
+// Where a key works: the thread view with the Input pane, the History pane or neither focused.
+// (The front page reports CW_INPUT while its composer has the focus and CW_OTHER otherwise.)
 enum CommandWhere {
-	CW_LIST = 1, CW_INPUT = 2, CW_HISTORY = 4, CW_OTHER = 8,
+	CW_INPUT = 2, CW_HISTORY = 4, CW_OTHER = 8,
 	CW_THREAD = CW_INPUT | CW_HISTORY | CW_OTHER,
-	CW_ANY = CW_LIST | CW_THREAD,
+	CW_ANY = CW_THREAD,
 };
 
 // The theme flags a command needs (Theme: picker_panels, composer_panel, collapsible_blocks).
@@ -58,12 +59,12 @@ bool              CommandAvailable(const CommandDef& c, const Theme& theme);
 int               FindKeyCommand(dword key, int where, const Theme& theme);
 // "/compact" -> its command, or -1.
 int               FindSlashCommand(const String& name);
-// The keys of a command that work in a view (CW_LIST or CW_THREAD), "ctrl+d, f5"; "" if none.
+// The keys of a command that work in a view (CW_THREAD), "ctrl+d, f5"; "" if none.
 String            CommandKeyText(const CommandDef& c, int view);
 
 // The slash popup above the composer: the commands with a slash name, in table order.
 PickerSpec        SlashSpec();
-// The command palette of a view (CW_LIST or CW_THREAD): its commands in sections, the keys
+// The command palette (CW_THREAD -- the one view there is): its commands in sections, the keys
 // right-aligned, the slash name as the detail; the item value is the command id. With frecency
 // data (Task51) the most used commands come first again under "Recent" while nothing is typed.
 PickerSpec        CommandPaletteSpec(int view, const Theme& theme, bool recent = false);

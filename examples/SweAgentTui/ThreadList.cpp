@@ -433,21 +433,23 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 	s.id = "sessions";
 	s.title = scope.GetCount() ? "Threads (this workspace)" : "Threads (all workspaces)";
 	s.large = true;
-	Vector<int> order;
+	auto when = [&](int i) { return all[i].modified > 0 ? all[i].modified : all[i].updated; };
+	// The archived threads no longer have the list's search mode to fall back on: they join the
+	// picker as search-only rows under "Archived", listed while a query is typed.
+	Vector<int> order, archived_order;
 	for(int i = 0; i < all.GetCount(); i++) {
 		const AgentSessionInfo& info = all[i];
-		if(info.archived) continue;
 		if(scope.GetCount() && !info.pinned && info.id != current && info.id != focus && !ThreadInWorkspace(info, scope))
 			continue;
-		order.Add(i);
+		(info.archived ? archived_order : order).Add(i);
 	}
-	auto when = [&](int i) { return all[i].modified > 0 ? all[i].modified : all[i].updated; };
 	StableSort(order, [&](int a, int b) {
 		if(all[a].pinned != all[b].pinned) return all[a].pinned;
 		// Both pinned: the pin order decides (kilo lists pins in the order they were pinned).
 		if(all[a].pinned && all[a].pin_order != all[b].pin_order) return all[a].pin_order < all[b].pin_order;
 		return when(a) > when(b);
 	});
+	StableSort(archived_order, [&](int a, int b) { return when(a) > when(b); });
 	// Kilo numbers the first nine pins as quick-switch slots and shows the number in the row's
 	// gutter. The numbering follows the pin order whatever the scope or query leaves visible.
 	VectorMap<String, int> slot;
@@ -467,12 +469,19 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 		it.value = i;
 		if(info.id == focus) s.focus = s.items.GetCount() - 1;
 	}
-	s.hints << "delete" << "ctrl+d" << "rename" << "ctrl+r" << "pin" << "ctrl+f" << (scope.GetCount() ? "all" : "this workspace")
-	        << "ctrl+a";
+	for(int i : archived_order) {
+		const AgentSessionInfo& info = all[i];
+		PickerItem& it = s.items.Add(PickerItem(info.name, String("archived"), String("Archived")));
+		it.search_only = true; // hidden until a query is typed, then filtered like any other row
+		it.value = i;
+	}
+	s.hints << "delete" << "ctrl+d" << "rename" << "ctrl+r" << "pin" << "ctrl+f" << "archive" << "ctrl+e"
+	        << (scope.GetCount() ? "all" : "this workspace") << "ctrl+a";
 	s.actions.Add(PickerAction(K_CTRL_D, SESSION_DELETE, "Press ctrl+d again to confirm"));
 	s.actions.Add(PickerAction(K_CTRL_R, SESSION_RENAME));
 	s.actions.Add(PickerAction(K_CTRL_F, SESSION_PIN));
 	s.actions.Add(PickerAction(K_CTRL_A, SESSION_SCOPE, String(), true));
+	s.actions.Add(PickerAction(K_CTRL_E, SESSION_ARCHIVE));
 	return s;
 }
 
@@ -641,17 +650,25 @@ bool RunSessionActionTests()
 		                     : r.heading.GetCount() ? "#" + r.heading : String("-")) << "|";
 	ok &= ListExpect(shape == "#Today|alpha|gamma*(running)|-|#Yesterday|beta|", "sessions picker rows: " + shape);
 	ok &= ListExpect(sp.title == "Threads (all workspaces)" && sp.large && sp.items[sp.focus].label == "beta" &&
-	                 sp.items[sp.focus].value == 1 && sp.actions.GetCount() == 4 &&
+	                 sp.items[sp.focus].value == 1 && sp.actions.GetCount() == 5 &&
 	                 sp.actions[0].key == K_CTRL_D && sp.actions[0].code == SESSION_DELETE &&
 	                 sp.actions[0].confirm == "Press ctrl+d again to confirm" &&
-	                 sp.actions[1].key == K_CTRL_R && sp.actions[1].confirm.IsEmpty(),
-	                 "sessions picker: title, focus, values index the catalog, ctrl+d confirms, ctrl+r at once");
+	                 sp.actions[1].key == K_CTRL_R && sp.actions[1].confirm.IsEmpty() &&
+	                 sp.actions[4].key == K_CTRL_E && sp.actions[4].code == SESSION_ARCHIVE &&
+	                 sp.actions[4].confirm.IsEmpty(),
+	                 "sessions picker: title, focus, values index the catalog, ctrl+d confirms, ctrl+r and ctrl+e at once");
+	bool archived_row = false;
+	for(const PickerRow& r : PickerRows(sp, "delta"))
+		if(r.IsItem() && sp.items[r.item].label == "delta")
+			archived_row = sp.items[r.item].search_only && sp.items[r.item].detail == "archived" &&
+			               sp.items[r.item].section == "Archived";
+	ok &= ListExpect(archived_row, "typing lists the archived thread under \"Archived\"");
 	PickerState st;
 	st.cursor = 0;
 	Vector<String> text = PickerText(sp, st, pane);
 	ok &= ListExpect(text.GetCount() >= 12 && text[1] == "    Threads (all workspaces)" + String(' ', 53) + "esc" &&
 	                 text[5] == "    Today" && text[6] == "    alpha" && text[7].StartsWith("  \xe2\x97\x8f gamma running") &&
-	                 text[text.GetCount() - 2] == "    delete ctrl+d  rename ctrl+r  pin ctrl+f  this workspace ctrl+a",
+	                 text[text.GetCount() - 2] == "    delete ctrl+d  rename ctrl+r  pin ctrl+f  archive ctrl+e  this workspace ctrl+a",
 	                 "sessions picker text: " + (text.GetCount() >= 8 ? text[1] + "|" + text[6] + "|" + text[7] : String()));
 	// Task51: ctrl+f pins (at once), ctrl+a switches the scope even with nothing selected; a pinned
 	// thread comes first under "Pinned"; the scope keeps the open, focused and pinned threads.
@@ -715,7 +732,7 @@ bool RunSessionActionTests()
 	all[2].linked_workspace = b + "/";
 	PickerSpec scoped = SessionsPickerSpec(all, "", "", now, b);
 	ok &= ListExpect(scoped.title == "Threads (this workspace)" && picker_shape(scoped) == "#Pinned|beta|-|#Today|alpha|gamma|" &&
-	                 scoped.hints[6] == "all", "scope b: stored or linked there, and the pinned one: " + picker_shape(scoped));
+	                 scoped.hints[8] == "all", "scope b: stored or linked there, and the pinned one: " + picker_shape(scoped));
 	all[1].pinned = false;
 	String none = AppendFileName(root, "none");
 	scoped = SessionsPickerSpec(all, "", "", now, none);

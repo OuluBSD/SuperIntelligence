@@ -14,13 +14,13 @@ static const CommandDef COMMANDS[] = {
 	{ CMD_COPY, "Copy the last answer", "Thread", "Copy the last answer to the clipboard",
 	  { {}, {} }, "/copy", false, 0, true },
 	{ CMD_CONFIG, "Configuration", "App", "Vendor, model, preferences and security",
-	  { { 'c', "c", CW_LIST }, {} }, "/config", false, 0, true },
-	{ CMD_BACK, "Back to the thread list", "Thread", "Back to the thread list",
-	  { { K_ESCAPE, "esc", CW_HISTORY | CW_OTHER }, { K_F4, "f4", CW_THREAD } }, "/exit", false, 0, true },
+	  { { 'c', "c", CW_HISTORY | CW_OTHER }, {} }, "/config", false, 0, true },
+	{ CMD_FRONT, "Front page", "Thread", "A new conversation (the front page)",
+	  { { K_F4, "f4", CW_THREAD }, {} }, "/new", false, 0, true },
 	{ CMD_PALETTE, "Commands", "App", "Commands and keys",
 	  { { K_CTRL_P, "ctrl+p", CW_ANY }, {} }, "/help", false, CN_PICKERS, false },
 	{ CMD_RENAME, "Rename the thread", "Thread", "Rename this thread",
-	  { { 'n', "n", CW_HISTORY }, { 'r', "r", CW_LIST } }, "/rename", true, 0, true },
+	  { { 'n', "n", CW_HISTORY }, {} }, "/rename", true, 0, true },
 	{ CMD_WORKSPACE, "Workspace", "Thread", "Link this thread to a git repository",
 	  { { 'w', "w", CW_HISTORY }, {} }, "/workspace", false, 0, true },
 	{ CMD_MODE, "Cycle the agent mode", "Agent", "Code, Ask, Debug, Orchestrator, Plan",
@@ -47,32 +47,15 @@ static const CommandDef COMMANDS[] = {
 	  { {}, {} }, "/unstash", false, 0, true },
 	{ CMD_STASH_LIST, "Stashed drafts", "Prompt", "Restore or delete a stashed draft",
 	  { { K_CTRL_O, "ctrl+o", CW_THREAD }, {} }, "/stashes", false, 0, true },
-	{ CMD_NEW_THREAD, "New thread", "Threads", "Name a new thread",
-	  { { 'n', "n", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_QUICK_THREAD, "New thread, default name", "Threads", "Session N",
-	  { { K_F2, "f2", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_OPEN, "Open the thread", "Threads", "The selected thread",
-	  { { K_ENTER, "enter", CW_LIST }, { K_F3, "f3", CW_LIST } }, nullptr, false, 0, true },
-	{ CMD_SESSIONS, "Switch thread", "Threads", "The thread list as a picker: open, delete, rename",
-	  { { 'l', "l", CW_LIST | CW_HISTORY }, {} }, nullptr, false, CN_PICKERS, true },
-	{ CMD_SEARCH, "Search threads", "Threads", "Filter the list by name",
-	  { { '/', "/", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_ARCHIVE, "Archive", "Threads", "Archive the selected thread",
-	  { { 'a', "a", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_UNARCHIVE, "Unarchive", "Threads", "Restore the selected thread",
-	  { { 'u', "u", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_DELETE, "Delete", "Threads", "Delete the selected thread and its conversation",
-	  { { 'd', "d", CW_LIST }, {} }, nullptr, false, 0, true },
+	// The list is gone: opening, naming and walking threads lives in the sessions picker (its
+	// own ctrl+d/r/f/a/e keys), search filters the picker, and a new conversation is the front
+	// page. What remains of the section is the picker itself and the move.
+	{ CMD_SESSIONS, "Switch thread", "Threads", "The threads as a picker: open, delete, rename, archive",
+	  { { 'l', "l", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, CN_PICKERS, true },
 	{ CMD_MOVE, "Move the thread", "Threads", "Move it to another workspace folder",
-	  { { 'm', "m", CW_LIST | CW_HISTORY }, {} }, nullptr, false, 0, true },
-	{ CMD_PREV, "Previous thread", "Threads", "Move the selection up",
-	  { { K_F7, "f7", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_NEXT, "Next thread", "Threads", "Move the selection down",
-	  { { K_F8, "f8", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_IMPORT, "Import a session", "Threads", "The session id in SWEAGENT_SESSION",
-	  { { K_F9, "f9", CW_LIST }, {} }, nullptr, false, 0, true },
-	{ CMD_QUIT, "Quit", "App", "Leave SweAgentTui (esc in a search: clear it)",
-	  { { K_ESCAPE, "esc", CW_LIST }, { K_F10, "f10", CW_ANY } }, nullptr, false, 0, true },
+	  { { 'm', "m", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, 0, true },
+	{ CMD_QUIT, "Quit", "App", "Leave SweAgentTui",
+	  { { K_F10, "f10", CW_ANY }, {} }, nullptr, false, 0, true },
 };
 
 static const char *SECTIONS[] = { "Thread", "Prompt", "Agent", "View", "Threads", "App" };
@@ -224,37 +207,31 @@ bool RunCommandTests()
 	ok &= CommandExpect(unique, "no key is bound twice in one place");
 	// 2. The key handling: the keys SessionWindow::HandleKey had hard-coded before the table.
 	struct { dword key; int where; const Theme *theme; int id; const char *what; } keys[] = {
-		{ 'n', CW_LIST, &noctium, CMD_NEW_THREAD, "n: new thread" }, { '/', CW_LIST, &noctium, CMD_SEARCH, "/: search" },
-		{ 'a', CW_LIST, &noctium, CMD_ARCHIVE, "a" }, { 'u', CW_LIST, &noctium, CMD_UNARCHIVE, "u" },
-		{ 'c', CW_LIST, &noctium, CMD_CONFIG, "c" }, { K_ENTER, CW_LIST, &noctium, CMD_OPEN, "enter" },
-		{ K_ESCAPE, CW_LIST, &noctium, CMD_QUIT, "esc in the list" }, { K_F2, CW_LIST, &noctium, CMD_QUICK_THREAD, "f2" },
-		{ K_F3, CW_LIST, &noctium, CMD_OPEN, "f3" }, { K_F7, CW_LIST, &noctium, CMD_PREV, "f7 in the list" },
-		{ K_F8, CW_LIST, &noctium, CMD_NEXT, "f8 in the list" }, { K_F9, CW_LIST, &noctium, CMD_IMPORT, "f9 in the list" },
-		{ K_F10, CW_LIST, &noctium, CMD_QUIT, "f10 in the list" }, { K_F10, CW_INPUT, &kilo, CMD_QUIT, "f10 in a thread" },
+		{ 'c', CW_HISTORY, &noctium, CMD_CONFIG, "c in the History pane" }, { 'c', CW_OTHER, &kilo, CMD_CONFIG, "c outside the panes" },
+		{ K_F10, CW_OTHER, &noctium, CMD_QUIT, "f10 outside the panes" }, { K_F10, CW_INPUT, &kilo, CMD_QUIT, "f10 in a thread" },
 		{ K_ESCAPE, CW_INPUT, &noctium, CMD_FOCUS_HISTORY, "esc in the Input pane" },
-		{ K_ESCAPE, CW_HISTORY, &noctium, CMD_BACK, "esc in the History pane" },
-		{ K_ESCAPE, CW_OTHER, &noctium, CMD_BACK, "esc elsewhere in a thread" },
 		{ 'i', CW_HISTORY, &noctium, CMD_FOCUS_INPUT, "i" }, { 'n', CW_HISTORY, &noctium, CMD_RENAME, "n in the History pane" },
 		{ 'w', CW_HISTORY, &noctium, CMD_WORKSPACE, "w" }, { 'e', CW_HISTORY, &kilo, CMD_BLOCK, "e with collapsible blocks" },
 		{ K_CTRL_D, CW_INPUT, &noctium, CMD_SEND, "ctrl+d" }, { K_F5, CW_HISTORY, &noctium, CMD_SEND, "f5" },
 		{ K_F6, CW_INPUT, &noctium, CMD_STOP, "f6" }, { K_SHIFT_TAB, CW_HISTORY, &noctium, CMD_FOCUS_INPUT, "shift+tab" },
-		{ K_F4, CW_INPUT, &noctium, CMD_BACK, "f4" }, { K_F7, CW_INPUT, &noctium, CMD_PAGE_UP, "f7 in a thread" },
+		{ K_F4, CW_INPUT, &noctium, CMD_FRONT, "f4: the front page" }, { K_F7, CW_INPUT, &noctium, CMD_PAGE_UP, "f7 in a thread" },
 		{ K_F8, CW_HISTORY, &noctium, CMD_END, "f8 in a thread" }, { K_TAB, CW_HISTORY, &kilo, CMD_MODE, "kilo: tab cycles the mode" },
-		{ '!', CW_INPUT, &kilo, CMD_SHELL, "kilo: ! shell mode" }, { K_CTRL_P, CW_LIST, &kilo, CMD_PALETTE, "kilo: ctrl+p in the list" },
+		{ '!', CW_INPUT, &kilo, CMD_SHELL, "kilo: ! shell mode" }, { K_CTRL_P, CW_OTHER, &kilo, CMD_PALETTE, "kilo: ctrl+p" },
 		{ K_CTRL_P, CW_INPUT, &kilo, CMD_PALETTE, "kilo: ctrl+p in a thread" },
-		{ 'r', CW_LIST, &noctium, CMD_RENAME, "r in the list renames" },
-		// Not commands there: typed text, or keys of other places and themes.
+		// Not commands there: typed text, keys that stay put now that the list is gone, or the
+		// keys of other themes. The sessions picker and the move work only where they belong.
 		{ 'n', CW_INPUT, &kilo, -1, "n in the Input pane is text" }, { 'i', CW_INPUT, &noctium, -1, "i in the Input pane" },
 		{ K_ENTER, CW_INPUT, &noctium, -1, "enter in the Input pane" }, { K_TAB, CW_INPUT, &noctium, -1, "noctium: tab is text" },
 		{ '!', CW_INPUT, &noctium, -1, "noctium: ! is text" }, { 'e', CW_HISTORY, &noctium, -1, "noctium: no blocks" },
-		{ K_CTRL_P, CW_LIST, &noctium, -1, "noctium: no palette" }, { K_F6, CW_LIST, &noctium, -1, "f6 in the list" },
-		{ K_F4, CW_LIST, &noctium, -1, "f4 in the list" }, { 'w', CW_LIST, &noctium, -1, "w in the list" },
-		// Task50: delete and move in the list (both themes), move in the History pane, the
-		// sessions picker only with picker panels.
-		{ 'd', CW_LIST, &noctium, CMD_DELETE, "d: delete" }, { 'm', CW_LIST, &noctium, CMD_MOVE, "m in the list" },
-		{ 'm', CW_HISTORY, &kilo, CMD_MOVE, "m in the History pane" }, { 'l', CW_LIST, &kilo, CMD_SESSIONS, "kilo: l" },
-		{ 'l', CW_HISTORY, &kilo, CMD_SESSIONS, "kilo: l in the History pane" }, { 'l', CW_LIST, &noctium, -1, "noctium: no l" },
-		{ 'd', CW_HISTORY, &noctium, -1, "d in the History pane" }, { 'm', CW_INPUT, &kilo, -1, "m in the Input pane is text" },
+		{ K_CTRL_P, CW_OTHER, &noctium, -1, "noctium: no palette" },
+		{ K_ESCAPE, CW_HISTORY, &noctium, -1, "esc stays with the History focused" },
+		{ K_ESCAPE, CW_OTHER, &noctium, -1, "esc stays in a conversation" },
+		{ K_F6, CW_OTHER, &noctium, CMD_STOP, "f6 maps in a thread (Send/Stop gate it at run time)" },
+		{ 'w', CW_OTHER, &noctium, -1, "w needs the History pane" },
+		{ 'r', CW_OTHER, &kilo, -1, "r belongs to nobody now" },
+		{ 'm', CW_HISTORY, &kilo, CMD_MOVE, "m in the History pane" }, { 'm', CW_INPUT, &kilo, -1, "m in the Input pane is text" },
+		{ 'l', CW_HISTORY, &kilo, CMD_SESSIONS, "kilo: l in the History pane" },
+		{ 'l', CW_OTHER, &noctium, -1, "noctium: no l" }, { 'd', CW_HISTORY, &noctium, -1, "d in the History pane" },
 	};
 	for(auto& k : keys) {
 		int id = FindKeyCommand(k.key, k.where, *k.theme);
@@ -264,34 +241,29 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /exit /help /rename /workspace /unstash /stashes ", "slash popup: " + names);
-	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/exit") == CMD_BACK &&
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /unstash /stashes ", "slash popup: " + names);
+	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
+	                    FindSlashCommand("/exit") < 0 &&
 	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args,
-	                    "/help opens the palette, /exit goes back, /rename takes an argument");
+	                    "/help opens the palette, /new opens the front page, /rename takes an argument");
 	// 4. The palette: the commands of the view in sections, their keys, no palette entry itself.
+	// There is one view now -- the thread view (the front page reports its panes too) -- and the
+	// Threads section holds the sessions picker and the move alone.
 	PickerSpec thread = CommandPaletteSpec(CW_THREAD, kilo);
 	String want_thread =
 		"#Thread|Send [ctrl+d, f5]|Interrupt [f6]|Compact the conversation|Copy the last answer|"
-		"Back to the thread list [esc, f4]|Rename the thread [n]|Workspace [w]|-|"
+		"Front page [f4]|Rename the thread [n]|Workspace [w]|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
 		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
 		"#View|Focus the input [i, shift+tab]|Focus the history [esc]|Open or close a block [e]|Page up [f7]|"
 		"Jump to the end [f8]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
-		"#App|Configuration|Quit [f10]|";
+		"#App|Configuration [c]|Quit [f10]|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
 	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty() &&
 	                    thread.items[10].detail == "/unstash",
 	                    "the slash name is the detail of a slash command");
-	PickerSpec list = CommandPaletteSpec(CW_LIST, kilo);
-	String want_list =
-		"#Thread|Rename the thread [r]|-|"
-		"#Threads|New thread [n]|New thread, default name [f2]|Open the thread [enter, f3]|Switch thread [l]|"
-		"Search threads [/]|Archive [a]|Unarchive [u]|Delete [d]|Move the thread [m]|Previous thread [f7]|"
-		"Next thread [f8]|Import a session [f9]|-|"
-		"#App|Configuration [c]|Quit [esc, f10]|";
-	ok &= CommandExpect(PaletteShape(list, String()) == want_list, "list palette: " + PaletteShape(list, String()));
 	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 4,
 	                    "noctium: no mode, shell, block or sessions picker commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
