@@ -121,6 +121,10 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 // A thread belongs to `folder`: it is stored there or linked to it.
 bool       ThreadInWorkspace(const AgentSessionInfo& info, const String& folder);
 
+// The id of the nth pinned thread in pin order (kilo's ctrl+x N quick switch); empty when fewer
+// than n threads are pinned. Older catalogs without an order list after the ordered ones.
+String     PinnedSlotId(const Vector<AgentSessionInfo>& all, int slot);
+
 bool RunThreadListTests();
 bool RunSessionActionTests();
 

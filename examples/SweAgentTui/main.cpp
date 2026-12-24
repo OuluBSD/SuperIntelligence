@@ -1627,6 +1627,7 @@ class SessionWindow : public TopWindow {
 	TimeCallback tick_;
 	String query_, message_;
 	bool search_ = false, popup_open_ = false;
+	bool leader_ = false; // the ctrl+x chord is waiting for its follow-up key (kilo's <leader>)
 	NoctiumScrollOverlay history_scroll_;
 	NoctiumBar status_, header_, navigation_;
 	VectorMap<String, bool> saw_running_, completed_;
@@ -1678,7 +1679,6 @@ class SessionWindow : public TopWindow {
 	bool shell_mode_ = false;
 	VectorMap<String, String> job_kind_;          // by session: "compact" or "shell" while that job runs
 	VectorMap<String, String> turn_mode_;         // by group key: the agent mode its footer shows
-	enum { TOAST_TIMER = 4801 };
 
 	String StatusFor(const AgentSessionInfo& info) const {
 		int i = completed_.Find(info.id);
@@ -2588,7 +2588,9 @@ class SessionWindow : public TopWindow {
 		toast_until_ = ClockMs() + 5000;
 		if(!fake_) { // replays: the fake clock ends it at the next key
 			auto guard = alive_;
-			KillSetTimeCallback(5000, [this, guard] { if(guard->load()) HideToast(); }, TOAST_TIMER);
+			static char toast_token; // Ctrl's member offsets assert id < sizeof(Ctrl); a token of our own does not
+			UPP::KillTimeCallback(&toast_token);
+			UPP::SetTimeCallback(5000, [this, guard] { if(guard->load()) HideToast(); }, &toast_token);
 		}
 	}
 	void HideToast() { if(toast_.IsVisible()) { toast_.Hide(); Refresh(); } }
@@ -2688,6 +2690,15 @@ private:
 		UpdateList(id);
 	}
 	void OpenSession() { OpenSession(table_.SelectedId()); }
+	// The ctrl+x N quick switch: the thread of slot N (its number in the picker's gutter).
+	void QuickSwitchSlot(int slot) {
+		String id = PinnedSlotId(runtime_->List(), slot + 1);
+		if(id.IsEmpty()) {
+			ShowToast("No pinned thread in slot " + AsString(slot + 1));
+			return;
+		}
+		OpenSession(id);
+	}
 	void OpenSession(const String& open_id) {
 		AgentSessionInfo info;
 		if(!runtime_->GetInfo(open_id, info)) return;
@@ -3106,6 +3117,17 @@ public:
 		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
+		// The leader chord (kilo's <leader>, ctrl+x here): ctrl+x arms it, then 1-9 opens the nth
+		// pinned thread (the picker's gutter slot numbers); any other follow-up cancels silently.
+		if(leader_) {
+			leader_ = false;
+			if(key >= '1' && key <= '9') QuickSwitchSlot(key - '1');
+			return true;
+		}
+		if(key == K_CTRL_X) {
+			leader_ = true;
+			return true;
+		}
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and
 		// "/name args" on Enter take their keys before the command table.
 		if(details_ && ActiveTheme().composer_panel && composer_.HasFocus()) {

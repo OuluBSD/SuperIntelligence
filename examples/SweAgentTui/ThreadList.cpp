@@ -475,6 +475,20 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 	return s;
 }
 
+String PinnedSlotId(const Vector<AgentSessionInfo>& all, int slot)
+{
+	if(slot < 1) return String();
+	Vector<int> pinned;
+	for(int i = 0; i < all.GetCount(); i++)
+		if(all[i].pinned) pinned.Add(i);
+	StableSort(pinned, [&](int a, int b) {
+		if(all[a].pin_order == 0 || all[b].pin_order == 0)
+			return all[a].pin_order != 0 && all[b].pin_order == 0; // older catalogs (no order) list last
+		return all[a].pin_order < all[b].pin_order;
+	});
+	return slot <= pinned.GetCount() ? all[pinned[slot - 1]].id : String();
+}
+
 // ---- tests (run from --test-sessions) ----
 
 static bool ListExpect(bool condition, const char *message)
@@ -684,6 +698,14 @@ bool RunSessionActionTests()
 			top = max(top, it.pin_slot);
 		ok &= ListExpect(top == 9, "only nine slots get numbers: " + AsString(top));
 	}
+	// The ctrl+x N quick switch resolves the same pin order outside the picker.
+	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2).IsEmpty() && PinnedSlotId(all, 0).IsEmpty(),
+	                 "slots resolve in pin order, past the pins nothing");
+	all[0].pinned = true; all[0].pin_order = 2; // alpha pinned after beta despite the catalog order
+	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2) == "0", "the pin order decides, not the catalog order");
+	all[0].pin_order = 0; // an older catalog entry without an order lists last
+	ok &= ListExpect(PinnedSlotId(all, 1) == "1" && PinnedSlotId(all, 2) == "0", "unorderd pins list after the ordered ones");
+	all[0].pinned = false;
 	all[0].pinned = false;
 	all[0].workspace_dir = a; all[1].workspace_dir = a; all[2].workspace_dir = a;
 	all[0].linked_workspace.Clear(); all[2].linked_workspace.Clear();
