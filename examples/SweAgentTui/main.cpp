@@ -2734,6 +2734,43 @@ private:
 		}
 		OpenSession(id);
 	}
+	// The ctrl+x m model switch, as kilo's (151718.272): the chooser lists the current vendor's
+	// models with its name muted, marks and preselects the current thread's model (●), and groups
+	// the frequently chosen ones under "Recent". Chosen, it applies to this thread from its next
+	// request and becomes the stored default too -- idle threads still following the old model
+	// pick it up through ApplyConfigToSessions, as 'c' does. From the thread list it only moves
+	// the default.
+	void SwitchModel() {
+		if(fake_) return; // fake-provider replays keep their fake endpoint and model
+		AgentConfig before;
+		String error;
+		AuthStore::LoadSettings(before, error);
+		AgentSessionInfo info;
+		bool have = details_ && selected_id_ != "" && runtime_->GetInfo(selected_id_, info);
+		int v = FindStartVendor(have ? info.provider_endpoint : config_.provider_endpoint);
+		String current = have ? info.model_name : config_.model_name;
+		PopupRunner ask = [this](const PopupSpec& spec) { return ShowPopup(spec); };
+		String model;
+		if(!AskModel(ask, v < 0 ? 0 : v, current, model) || model.IsEmpty() || model == current) {
+			if(model == current) UpdateSelectedStatus();
+			return;
+		}
+		before.model_name = current;
+		AgentConfig after = before;
+		after.model_name = model;
+		String serr;
+		if(!AuthStore::SaveSettings(after, serr)) {
+			ShowToast(String("Saving the model failed: ") + serr);
+			return;
+		}
+		config_.model_name = model;
+		ApplyConfigToSessions(*runtime_, before, after);
+		if(have && !runtime_->SetModel(info.id, model, error)) {
+			ShowToast(String("Model change failed: ") + error);
+			return;
+		}
+		UpdateSelectedStatus(); // the composer's mode line names the model again
+	}
 	// The readline line cuts live in the shared edit control (ThemeEdit::ReadlineCut), so the
 	// front page's prompt cuts exactly like this one does.
 	void OpenSession(const String& open_id) {
@@ -3155,10 +3192,12 @@ public:
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
 		// The leader chord (kilo's <leader>, ctrl+x here): ctrl+x arms it, then 1-9 opens the nth
-		// pinned thread (the picker's gutter slot numbers); any other follow-up cancels silently.
+		// pinned thread (the picker's gutter slot numbers) and m switches the model; any other
+		// follow-up cancels silently.
 		if(leader_) {
 			leader_ = false;
 			if(key >= '1' && key <= '9') QuickSwitchSlot(key - '1');
+			else if(key == 'm') SwitchModel();
 			return true;
 		}
 		if(key == K_CTRL_X) {
