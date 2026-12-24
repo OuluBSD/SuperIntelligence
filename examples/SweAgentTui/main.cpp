@@ -2733,6 +2733,26 @@ private:
 		}
 		OpenSession(id);
 	}
+	// The readline line cuts in the input edit: U removes the text before the cursor on its
+	// line, K the text after it (to the line end). Positions are wide chars, so Unicode stays whole.
+	void CutComposerLine(bool before) {
+		int len = composer_.GetLength();
+		int cur = composer_.GetCursor();
+		if(before) {
+			int s = cur;
+			while(s > 0 && composer_[s - 1] != '\n') s--;
+			if(s == cur) return;
+			composer_.Remove(s, cur - s);
+			composer_.SetCursor(s);
+		}
+		else {
+			int e = cur;
+			while(e < len && composer_[e] != '\n') e++;
+			if(e == cur) return;
+			composer_.Remove(cur, e - cur);
+			composer_.SetCursor(cur);
+		}
+	}
 	void OpenSession(const String& open_id) {
 		AgentSessionInfo info;
 		if(!runtime_->GetInfo(open_id, info)) return;
@@ -3187,6 +3207,11 @@ public:
 			PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
 		}
 		if(!details_ && key != K_F10) message_.Clear();
+		// The readline line cuts in the input edit: U before the cursor, K after it.
+		if((key == K_CTRL_U || key == K_CTRL_K) && composer_.HasFocus()) {
+			CutComposerLine(key == K_CTRL_U);
+			return true;
+		}
 		// The command table (Commands.h): every command key of the list and the thread view.
 		int command = FindKeyCommand(key, KeyWhere(), ActiveTheme());
 		if(command >= 0 && RunCommand(command, key)) return true;
