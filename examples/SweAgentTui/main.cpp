@@ -2387,6 +2387,14 @@ class SessionWindow : public TopWindow {
 			return true;
 		}
 		case CMD_WORKSPACE: Workspace(); return true;
+		case CMD_TAG: {
+			if(args.IsEmpty()) TagThread(selected_id_);
+			else {
+				String error;
+				if(!runtime_->SetProject(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Tag failed: " + error));
+			}
+			return true;
+		}
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_SHELL:
@@ -2542,8 +2550,9 @@ class SessionWindow : public TopWindow {
 	}
 	// The thread list as a popup -- it is the list now. Opened by 'l', the ctrl+x l leader chord
 	// and the palette's "Switch thread"; Enter opens one, ctrl+d (twice) deletes, ctrl+r renames,
-	// ctrl+e archives or unarchives, ctrl+f pins, ctrl+a switches the scope, typing filters (the
-	// archived threads appear under "Archived"), and after an action the picker comes back.
+	// ctrl+e archives or unarchives, ctrl+f pins, ctrl+t sets or clears the project tag, ctrl+a
+	// switches the scope, typing filters (the archived threads appear under "Archived", "#name"
+	// lists only the threads tagged with it), and after an action the picker comes back.
 	void ShowSessions() {
 		HideSlash();
 		String focus = details_ ? selected_id_ : String();
@@ -2588,6 +2597,11 @@ class SessionWindow : public TopWindow {
 					if(!runtime_->Rename(id, name.input, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
 					else if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(TrimBoth(name.input), all[r.value].linked_workspace));
 				}
+				focus = id;
+				continue;
+			}
+			if(r.action == SESSION_TAG) {
+				TagThread(id); // its own popup; the picker comes back with the row re-tagged
 				focus = id;
 				continue;
 			}
@@ -2851,6 +2865,17 @@ private:
 		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
 		if(!runtime_->Rename(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Rename failed: " + error)); return; }
 		if(runtime_->GetInfo(info.id, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+	}
+	// '/tag' or the picker's ctrl+t: set or clear the thread's project tag (an empty input clears).
+	void TagThread(const String& id) {
+		AgentSessionInfo info;
+		if(id.IsEmpty() || !runtime_->GetInfo(id, info)) return;
+		PopupResult r = ShowPopup(TagThreadSpec(info.name, info.project));
+		String error;
+		if(r.choice < 0 || TrimBoth(r.input) == info.project) return;
+		if(!runtime_->SetProject(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Tag failed: " + error)); return; }
+		if(details_ && selected_id_ == info.id)
+			ShowToast(TrimBoth(r.input).IsEmpty() ? String("Tag cleared") : String("Tagged ") + TrimBoth(r.input));
 	}
 	bool LinkWorkspace(const String& id, const String& folder) {
 		String error;
@@ -3484,7 +3509,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /unstash /stashes ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -3495,8 +3520,9 @@ static bool RunComposerModeTests()
 	PickerState st;
 	st.cursor = 0;
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
-	ok &= Check(rows.GetCount() == 9 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
-	            rows[8].StartsWith("\xe2\x94\x83 /stashes"), "the slash popup: nine rows right above the input bar (Task51: two stash commands)");
+	ok &= Check(rows.GetCount() == 10 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
+	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[9].StartsWith("\xe2\x94\x83 /stashes"),
+	            "the slash popup: ten rows right above the input bar (Task51: two stash commands; /tag the project)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&

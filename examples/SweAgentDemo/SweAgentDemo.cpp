@@ -6049,18 +6049,41 @@ static bool RunTest53()
 		      b.pin_order == 2, "after a restart the orders are still there");
 		check(runtime.SetPinned(alpha, false, error) && runtime.GetInfo(alpha, a) && !a.pinned, "unpin");
 		check(runtime.SetPinned(beta, false, error) && runtime.GetInfo(beta, b) && !b.pinned, "unpin Beta too");
+		// Project tags: trimmed, refusing control characters and unknown ids; a new tag moves Last
+		// Modified like a rename, the same tag changes nothing, an empty one clears it.
+		check(a.project.IsEmpty(), "a new session carries no tag");
+		int64 stamp = a.modified;
+		check(runtime.SetProject(alpha, " OuluBSD ", error), "tag the thread: " + error);
+		check(runtime.GetInfo(alpha, a) && a.project == "OuluBSD" && a.modified >= stamp && a.updated >= stamp,
+		      "tagged (trimmed), and the times follow a tag like a rename");
+		check(LoadFile(catalog).Find("\"project\":\"OuluBSD\"") >= 0, "the catalog stores the tag");
+		stamp = a.modified;
+		check(runtime.SetProject(alpha, "OuluBSD", error) && runtime.GetInfo(alpha, a) && a.modified == stamp,
+		      "the same tag changes nothing");
+		error.Clear();
+		check(!runtime.SetProject(alpha, "bad\tname", error) && error.Find("control") >= 0,
+		      "a control character is refused: " + error);
+		error.Clear();
+		check(!runtime.SetProject("no-such-id", "x", error) && error.GetCount(), "an unknown id is refused: " + error);
+		check(runtime.SetProject(alpha, "", error) && runtime.GetInfo(alpha, a) && a.project.IsEmpty(),
+		      "an empty tag clears it");
 		runtime.Shutdown();
 	}
 	{
-		// A catalog written before the flag existed: no "pinned" key at all.
+		// A catalog written before the flags existed: no "pinned" and no "project" keys at all.
 		String text = LoadFile(catalog);
 		text.Replace("\"pinned\":false,", "");
 		text.Replace(",\"pinned\":false", "");
-		check(text.Find("pinned") < 0 && SaveFile(catalog, text), "an older catalog without the key");
+		text.Replace("\"project\":\"\",", "");
+		text.Replace(",\"project\":\"\"", "");
+		check(text.Find("pinned") < 0 && text.Find("project") < 0 && SaveFile(catalog, text),
+		      "an older catalog without the keys");
 		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
 		Vector<AgentSessionInfo> list = runtime.List();
-		check(list.GetCount() == 2 && !list[0].pinned && !list[1].pinned, "loads: two sessions, neither pinned");
-		check(runtime.SetPinned(beta, true, error), "and a session of it can be pinned");
+		check(list.GetCount() == 2 && !list[0].pinned && !list[1].pinned && list[0].project.IsEmpty() &&
+		      list[1].project.IsEmpty(), "loads: two sessions, neither pinned nor tagged");
+		check(runtime.SetPinned(beta, true, error) && runtime.SetProject(beta, "late", error),
+		      "and a session of it can be pinned and tagged");
 		runtime.Shutdown();
 	}
 	DeleteFolderDeep(root);

@@ -306,6 +306,16 @@ PopupSpec RenameThreadSpec(const String& current)
 	return s;
 }
 
+PopupSpec TagThreadSpec(const String& name, const String& current)
+{
+	// The project tag of a thread: an input box pre-filled with its tag; an empty one clears it.
+	PopupSpec s = MoveFolderSpec();
+	s.id = "tag-thread";
+	s.message = "Project tag for \"" + name + "\" (empty clears it, ESC cancels):";
+	s.initial = current;
+	return s;
+}
+
 PopupSpec ThreadErrorSpec(const String& text)
 {
 	// Long messages wrap at 96 cells, as noctium's error box (150345.841).

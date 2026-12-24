@@ -23,6 +23,8 @@ static const CommandDef COMMANDS[] = {
 	  { { 'n', "n", CW_HISTORY }, {} }, "/rename", true, 0, true },
 	{ CMD_WORKSPACE, "Workspace", "Thread", "Link this thread to a git repository",
 	  { { 'w', "w", CW_HISTORY }, {} }, "/workspace", false, 0, true },
+	{ CMD_TAG, "Tag the project", "Thread", "Set or clear the thread's project tag; \"#name\" in the session picker filters by it",
+	  { {}, {} }, "/tag", true, 0, true },
 	{ CMD_MODE, "Cycle the agent mode", "Agent", "Code, Ask, Debug, Orchestrator, Plan",
 	  { { K_TAB, "tab", CW_THREAD }, {} }, nullptr, false, CN_COMPOSER, true },
 	{ CMD_SHELL, "Shell mode", "Agent", "Run a command in the workspace (empty input)",
@@ -48,9 +50,9 @@ static const CommandDef COMMANDS[] = {
 	{ CMD_STASH_LIST, "Stashed drafts", "Prompt", "Restore or delete a stashed draft",
 	  { { K_CTRL_O, "ctrl+o", CW_THREAD }, {} }, "/stashes", false, 0, true },
 	// The list is gone: opening, naming and walking threads lives in the sessions picker (its
-	// own ctrl+d/r/f/a/e keys), search filters the picker, and a new conversation is the front
-	// page. What remains of the section is the picker itself and the move.
-	{ CMD_SESSIONS, "Switch thread", "Threads", "The threads as a picker: open, delete, rename, archive",
+	// own ctrl+d/r/f/a/e/t keys), search filters the picker ("#name" by project tag), and a new
+	// conversation is the front page. What remains of the section is the picker itself and the move.
+	{ CMD_SESSIONS, "Switch thread", "Threads", "The threads as a picker: open, delete, rename, archive, tag",
 	  { { 'l', "l", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, CN_PICKERS, true },
 	{ CMD_MOVE, "Move the thread", "Threads", "Move it to another workspace folder",
 	  { { 'm', "m", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, 0, true },
@@ -241,18 +243,21 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /unstash /stashes ", "slash popup: " + names);
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes ",
+	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
+	                    FindSlashCommand("/tag") == CMD_TAG &&
 	                    FindSlashCommand("/exit") < 0 &&
-	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args,
-	                    "/help opens the palette, /new opens the front page, /rename takes an argument");
+	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args &&
+	                    GetCommand(FindSlashCommand("/tag")).args,
+	                    "/help opens the palette, /new opens the front page, /rename and /tag take an argument");
 	// 4. The palette: the commands of the view in sections, their keys, no palette entry itself.
 	// There is one view now -- the thread view (the front page reports its panes too) -- and the
 	// Threads section holds the sessions picker and the move alone.
 	PickerSpec thread = CommandPaletteSpec(CW_THREAD, kilo);
 	String want_thread =
 		"#Thread|Send [ctrl+d, f5]|Interrupt [f6]|Compact the conversation|Copy the last answer|"
-		"Front page [f4]|Rename the thread [n]|Workspace [w]|-|"
+		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
 		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
@@ -262,7 +267,7 @@ bool RunCommandTests()
 		"#App|Configuration [c]|Quit [f10]|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
 	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty() &&
-	                    thread.items[10].detail == "/unstash",
+	                    thread.items[11].detail == "/unstash",
 	                    "the slash name is the detail of a slash command");
 	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 4,
 	                    "noctium: no mode, shell, block or sessions picker commands");

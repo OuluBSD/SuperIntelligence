@@ -26,6 +26,7 @@ struct PickerItem : Moveable<PickerItem> {
 	                        // of the dot or check (kilo numbers the first nine pins); 0 = none
 	bool   browse = false;  // listed only while the query is empty (a "Recent" copy of another item)
 	bool   search_only = false; // listed only while typing (the sessions picker's archived threads)
+	String tag;           // the project tag "#name" filters by (sessions picker); empty = none
 	int    value = 0;       // the caller's value
 
 	PickerItem() {}

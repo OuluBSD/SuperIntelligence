@@ -83,6 +83,8 @@ PopupSpec WorkspaceChooserSpec(const String& repo, const String& cwd);
 PopupSpec WorkspacePathSpec();
 PopupSpec WorkspaceLinkedSpec(const String& linked);
 PopupSpec RenameThreadSpec(const String& current);
+// The project tag box of a thread: pre-filled with its current tag, empty clears it.
+PopupSpec TagThreadSpec(const String& name, const String& current);
 PopupSpec ThreadErrorSpec(const String& text);
 
 bool RunThreadViewTests();

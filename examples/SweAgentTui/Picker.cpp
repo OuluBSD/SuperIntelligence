@@ -56,17 +56,39 @@ int PickerFuzzyScore(const String& query, const String& text)
 	return max(0, score);
 }
 
+// A "#token" typed into a search: the lowercased token after the '#'. The picker then lists only
+// items whose tag (PickerItem::tag -- a sessions thread's project) starts with it; any text after
+// the token still fuzzy-matches. "#" alone lists every tagged item.
+static bool TagQuery(const String& query, String& token)
+{
+	String q = TrimBoth(query);
+	if(q.Left(1) != "#") return false;
+	int sp = q.Find(' ', 1);
+	token = ToLower(sp < 0 ? q.Mid(1) : q.Mid(1, sp - 1));
+	return true;
+}
+
 Vector<int> PickerMatches(const PickerSpec& spec, const String& query)
 {
+	String tag_token;
+	bool tagged = TagQuery(query, tag_token);
+	String rest = query; // the text after "#token" still fuzzy-matches; without '#' it is the query
+	if(tagged) {
+		String q = TrimBoth(query);
+		int sp = q.Find(' ', 1);
+		rest = sp < 0 ? String() : q.Mid(sp + 1);
+	}
 	Vector<int> out;
 	Vector<int> score;
 	for(int i = 0; i < spec.items.GetCount(); i++) {
 		const PickerItem& it = spec.items[i];
 		if(it.browse && !TrimBoth(query).IsEmpty()) continue;
 		if(it.search_only && TrimBoth(query).IsEmpty()) continue;
-		int s = PickerFuzzyScore(query, it.label);
+		// An untagged item never survives "#...", and the token matches the tag's start.
+		if(tagged && (it.tag.IsEmpty() || ToLower(TrimBoth(it.tag)).Left(tag_token.GetCount()) != tag_token)) continue;
+		int s = PickerFuzzyScore(rest, it.label);
 		if(s >= 0) s += 1000; // a name match ranks above a detail or keyword match
-		else if(!spec.dropdown) s = max(PickerFuzzyScore(query, it.detail), PickerFuzzyScore(query, it.keywords));
+		else if(!spec.dropdown) s = max(PickerFuzzyScore(rest, it.detail), PickerFuzzyScore(rest, it.keywords));
 		if(s < 0) continue;
 		out.Add(i);
 		score.Add(TrimBoth(query).IsEmpty() ? 0 : s);
@@ -181,7 +203,12 @@ Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state,
 	auto row = [&](int y) -> PickerLine& { return lines[y - b.top]; };
 	int left = b.left + 4, right = b.right - 4; // text columns
 	PickerLine& title = row(b.top + 1);
-	title.runs.Add(Run(left, Clip(W(spec.title), max(0, right - 4 - left)), PK_TITLE));
+	String title_text = spec.title;
+	// While "#token" filters the list the title names the filter ("Threads (all workspaces) #ou").
+	String tag_token;
+	if(TagQuery(state.query, tag_token))
+		title_text += " #" + tag_token;
+	title.runs.Add(Run(left, Clip(W(title_text), max(0, right - 4 - left)), PK_TITLE));
 	title.runs.Add(Run(right - 3, W("esc"), PK_MUTED));
 	if(spec.search)
 		row(b.top + 3).runs.Add(Run(left, Clip(W(state.query.IsEmpty() ? spec.placeholder : state.query), right - left),
@@ -757,6 +784,28 @@ bool RunPickerTests()
 	text = PickerText(palette, st, screen);
 	ok &= PickerExpect(g.list_rows == 1 && text.GetCount() == 7 && text[5] == "    No matches" && text[3] == "    qqq",
 	                   "no matches: one 'No matches' row and the typed query in the search row");
+	// Project tags ("#name"): a prefix filter over the items' tags, case-insensitive; untagged
+	// items never match; text after the token still searches the names; the title names the filter.
+	PickerSpec threads;
+	threads.title = "Threads";
+	PickerItem& ta = threads.items.Add(PickerItem("alpha"));
+	ta.tag = "OuluBSD";
+	PickerItem& tb = threads.items.Add(PickerItem("beta"));
+	tb.tag = "kilo";
+	threads.items.Add(PickerItem("gamma")); // untagged
+	Vector<int> m = PickerMatches(threads, "#ou");
+	ok &= PickerExpect(m.GetCount() == 1 && threads.items[m[0]].label == "alpha" &&
+	                   PickerMatches(threads, "#KILO").GetCount() == 1 &&
+	                   PickerMatches(threads, "#o").GetCount() == 1 &&
+	                   PickerMatches(threads, "#").GetCount() == 2 &&
+	                   PickerMatches(threads, "#ou bet").IsEmpty(),
+	                   "\"#\" filter: prefix, case-insensitive, untagged out, text after the token searches");
+	st = PickerState();
+	st.query = "#ou";
+	st.cursor = 0;
+	text = PickerText(threads, st, screen);
+	ok &= PickerExpect(!text.IsEmpty() && text[1].StartsWith("    Threads #ou"), "the title names an active filter: " +
+	                   (text.IsEmpty() ? String() : text[1]));
 	// The dropdown form (153839.186): rows right above the anchor, bars at the sides, two columns.
 	PickerSpec slash;
 	slash.dropdown = true;

@@ -118,7 +118,12 @@ String SessionDayLabel(int64 t, int64 now);
 // Since the thread list became this picker alone: ctrl+e archives or unarchives the selected
 // one (SESSION_ARCHIVE), and typing filters -- the archived threads stay listed only while a
 // query is typed, under "Archived", as the old list's search mode showed them.
-enum { SESSION_DELETE = 1, SESSION_RENAME = 2, SESSION_PIN = 3, SESSION_SCOPE = 4, SESSION_ARCHIVE = 5 };
+// The project tag: every thread carries at most one (AgentSessionInfo::project, SetProject);
+// ctrl+t sets or clears the selected one (SESSION_TAG), a tagged row shows "#project" as its
+// detail, and typing "#name" filters the list to the threads whose project starts with it
+// (the title names the filter; text after the token still searches the names).
+enum { SESSION_DELETE = 1, SESSION_RENAME = 2, SESSION_PIN = 3, SESSION_SCOPE = 4, SESSION_ARCHIVE = 5,
+       SESSION_TAG = 6 };
 PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String& current, const String& focus,
                               int64 now, const String& scope = String());
 // A thread belongs to `folder`: it is stored there or linked to it.

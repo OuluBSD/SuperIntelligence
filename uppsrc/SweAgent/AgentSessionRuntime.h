@@ -112,6 +112,9 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
 	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
 	String agent_mode = "code";
+	// The user's project tag for the thread (SetProject); one per thread, empty = none; missing in
+	// older catalogs = empty. A UI can filter its session lists by it ("#name" in the sessions picker).
+	String project;
 	// View state of a UI, kept with the session so a reopened thread looks as it did: the
 	// SweAgentTui styled transcript stores Thought and turn durations, block open states and
 	// message times here (keys and values are the UI's). Never sent to the model; missing in
@@ -128,7 +131,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
 	  pin_order(o.pin_order),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
-	  agent_mode(o.agent_mode), view(clone(o.view)) {}
+	  agent_mode(o.agent_mode), project(o.project), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -155,6 +158,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
 		agent_mode = o.agent_mode;
+		project = o.project;
 		view = clone(o.view);
 		return *this;
 	}
@@ -185,6 +189,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
 		    ("agent_mode", agent_mode)
+		    ("project", project)
 		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
 	}
 };
@@ -337,6 +342,11 @@ public:
 	// A new name sets updated and modified (Last Modified); the same name changes nothing.
 	enum { MAX_SESSION_NAME = 128 };
 	bool Rename(const String& id, const String& name, String& error);
+	// Sets the session's project tag (AgentSessionInfo::project): trimmed; control characters and
+	// names longer than MAX_SESSION_NAME are rejected; an empty string clears the tag. A new value
+	// sets updated and modified (Last Modified), as a rename does; the same value changes nothing.
+	// Safe while the session runs: only the catalog entry changes, not the conversation or tools.
+	bool SetProject(const String& id, const String& project, String& error);
 	// Links the session to a folder (for example a git repository): its tools run
 	// there from the next turn on. The conversation stays where it is stored
 	// (workspace_dir). An empty path removes the link. Only an idle session (not

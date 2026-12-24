@@ -1297,6 +1297,48 @@ bool AgentSessionRuntime::Rename(const String& id, const String& name, String& e
 	return true;
 }
 
+bool AgentSessionRuntime::SetProject(const String& id, const String& project, String& error)
+{
+	String clean = TrimBoth(project);
+	for(wchar c : clean.ToWString())
+		if(c < 32 || c == 127) {
+			error = "a project tag cannot contain control characters";
+			return false;
+		}
+	if(clean.ToWString().GetCount() > MAX_SESSION_NAME) {
+		error = Format("a project tag can have at most %d characters", (int)MAX_SESSION_NAME);
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.project == clean)
+			return true;
+		String old_project = session->info.project;
+		int64 old_updated = session->info.updated, old_modified = session->info.modified;
+		session->info.project = clean;
+		// A tag is a change the user made to the thread, as a rename is: Last Modified follows it.
+		session->info.updated = session->info.modified = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.project = old_project;
+			session->info.updated = old_updated;
+			session->info.modified = old_modified;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
 bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
 {
 	String folder;
