@@ -4,12 +4,10 @@
 
 namespace Upp {
 
-// The kilo-style front page a themes-with-front_page app opens on at launch: the BZR block
-// letter logo above an "ask anything" line. An accepted prompt (Enter or Ctrl-D, never empty)
-// starts a new thread with that text; Esc leaves to the thread list, as kilo's home does not
-// need one. The name helper is pure so tests cover it without a terminal.
-String  FrontPageThreadName(const String& message); // first line, trimmed, at most 32 cells
-bool    RunFrontPageUi(String& start_text);         // true when a non-empty prompt was accepted
+// The front page is a state of the session window ("a conversation without a session yet",
+// main.cpp): its decoration and keys live there, over the real composer. What stays here is
+// the thread naming rule -- the first non-empty line of the prompt, trimmed, at most 32 cells.
+String  FrontPageThreadName(const String& message);
 bool    RunFrontPageTests();
 
 }

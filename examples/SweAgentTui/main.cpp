@@ -1633,6 +1633,40 @@ struct TranscriptPresentation {
     }
 };
 
+// The front page is a state of the session window now ("a conversation without a session
+// yet"), not a separate modal: this panel carries only the decoration -- kilo's BZR block
+// logo and the working directory along the bottom -- above the real composer edit.
+class FrontPanel : public Ctrl {
+public:
+	void Paint(Draw& w) override {
+		const Theme& t = ActiveTheme();
+		w.DrawRect(GetSize(), t.screen_bg.Ink(SColorFace()));
+		Size cs = CellSize();
+		int cx = GetSize().cx / cs.cx, cy = GetSize().cy / cs.cy;
+		const ThemeRole& logo_role = IsNull(t.exit_logo.color) ? t.popup_text : t.exit_logo;
+		Vector<String> logo = BzrLogo();
+		int lx = max(0, (cx - 14) / 2), ly = max(1, cy / 3 - 3);
+		for(int i = 0; i < logo.GetCount(); i++)
+			w.DrawText(lx * cs.cx, (ly + i) * cs.cy, ToUnicode(logo[i], CHARSET_UTF8),
+			           logo_role.Apply(Monospace()), logo_role.Ink(SColorText()));
+		if(cx > 24) {
+			const ThemeRole& muted = IsNull(t.picker_muted.color) ? t.popup_text : t.picker_muted;
+			w.DrawText(cs.cx, (cy - 1) * cs.cy, ToUnicode(GetCurrentDirectory().Left(cx - 2), CHARSET_UTF8),
+			           muted.Apply(Monospace()), muted.Ink(SColorText()));
+		}
+	}
+};
+
+// The commands the pre-session screen answers to: send (which creates the thread), back,
+// config, the agent mode, quit and the palette itself. Everything else needs a thread.
+static bool FrontPageCommand(int id) {
+	switch(id) {
+	case CMD_SEND: case CMD_BACK: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
+		return true;
+	}
+	return false;
+}
+
 class SessionWindow : public TopWindow {
 	std::vector<std::unique_ptr<SessionReplayProvider>> providers_;
 	VectorMap<String, SessionReplayProvider*> fake_by_name_; // by session id
@@ -1656,6 +1690,8 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, int64> stream_next_sequence_;
 	String selected_id_, rendered_text_;
 	bool details_ = false, fake_ = false, viewport_test_ = false, markdown_test_ = false;
+	bool front_ = false; // the pre-session screen: a conversation without a session yet
+	FrontPanel front_panel_;
 	// The older 80x25 fake replays keep their diagnostic input bar ("SESSION <name>
 	// <state>"); the live UI and the thread view replay show noctium's bar.
 	bool thread_view_test_ = false, diagnostics_ = false;
@@ -1709,7 +1745,7 @@ class SessionWindow : public TopWindow {
 	}
 	int64 Now() const { return fake_ ? s_fake_now.load() : (int64)time(nullptr); }
 	void UpdateListFooter() {
-		if(details_) return;
+		if(details_ || front_) return;
 		navigation_.Segments(ThreadFooterSegments(search_, table_.IsCursor(), table_.SelectedArchived()),
 		                     message_.IsEmpty() ? String("SweAgent") : message_);
 	}
@@ -2311,15 +2347,23 @@ class SessionWindow : public TopWindow {
 	}
 	// Where a key was pressed (CommandWhere): the list, or the focused pane of the thread view.
 	int KeyWhere() const {
+		if(front_) return composer_.HasFocus() ? CW_INPUT : CW_OTHER; // one pane, no history
 		if(!details_) return CW_LIST;
 		return composer_.HasFocus() ? CW_INPUT : transcript_.HasFocus() ? CW_HISTORY : CW_OTHER;
 	}
 	// Runs a command of the table (Commands.h): from its key (`key`), the palette or the slash
 	// popup (key 0). False: the key does nothing here and goes on to the focused ctrl.
 	bool RunCommand(int id, dword key = 0, const String& args = String()) {
+		if(front_ && !FrontPageCommand(id)) return false; // the palette bypasses the key routing
 		String error;
 		switch(id) {
 		case CMD_SEND: {
+			if(front_) {
+				String prompt = TrimBoth(~composer_);
+				if(prompt.IsEmpty()) return true; // an empty prompt stays on the page
+				StartThreadFromMessage(prompt);
+				return true;
+			}
 			if(IsSessionBusy()) { RejectBusy(BUSY_SEND_TEXT); return true; }
 			// With the input focused and empty, a second Ctrl-D within 3 s quits -- the exit
 			// chord Seppo picked now that sending is Ctrl-D and Enter types normally. Replays
@@ -2488,7 +2532,7 @@ class SessionWindow : public TopWindow {
 		HideSlash();
 		Ptr<Ctrl> focus = GetFocusCtrl();
 		popup_open_ = true;
-		PickerResult r = RunPicker(CommandPaletteSpec(details_ ? CW_THREAD : CW_LIST, ActiveTheme(), true));
+		PickerResult r = RunPicker(CommandPaletteSpec((details_ || front_) ? CW_THREAD : CW_LIST, ActiveTheme(), true));
 		popup_open_ = false;
 		if(focus) focus->SetFocus();
 		else if(details_) composer_.SetFocus();
@@ -2673,7 +2717,33 @@ class SessionWindow : public TopWindow {
 		return details_ && runtime_ && runtime_->GetInfo(selected_id_, info) &&
 		       (info.status == "running" || info.status == "queued");
 	}
+	void ShowFront() {
+		// The session-less conversation: the logo panel above the composer, everything that
+		// belongs to a thread hidden. Ctrl-D sends -- StartThreadFromMessage creates the
+		// thread named after the prompt; Esc leaves to the thread list like CMD_BACK.
+		front_ = true; details_ = false;
+		table_header_.Hide(); table_.Hide(); header_.Hide(); status_.Hide();
+		transcript_.Hide(); history_scroll_.Hide();
+		HideSlash(); HideToast();
+		busy_note_.Clear(); shell_mode_ = false; message_.Clear();
+		front_panel_.Show();
+		composer_.Show();
+		if(ActiveTheme().composer_panel) composer_frame_.Show();
+		navigation_.Plain(); navigation_.Segments(Vector<String>(), String());
+		composer_.Set(String());
+		composer_.GhostHint(ActiveTheme().composer_panel ? ComposerIdleHint() : String());
+		if(ActiveTheme().composer_panel) {
+			// The mode line shows the default agent and the stored model until a thread exists.
+			AgentSessionInfo none;
+			none.agent_mode = "code";
+			none.provider_endpoint = config_.provider_endpoint;
+			none.model_name = config_.model_name;
+			UpdateComposerFrame(none);
+		}
+		composer_.SetFocus();
+	}
 	void ShowList() {
+		front_ = false; front_panel_.Hide();
 		String keep = table_.SelectedId();
 		if(details_ && !selected_id_.IsEmpty()) {
 			drafts_.GetAdd(selected_id_) = CaptureSessionDraft(composer_);
@@ -2701,19 +2771,16 @@ class SessionWindow : public TopWindow {
 		UpdateList(id);
 	}
 public:
-	// The front page's accepted prompt: create the thread named after it, open it and send the
+	// A prompt sent from the front page: create the thread named after it, open it and send the
 	// text like a typed Ctrl-D would (Send keeps its own checks, so a missing key still pops up).
-	void SetInitialMessage(const String& text) {
-		auto guard = alive_;
-		PostCallback([this, guard, text] { if(guard->load()) StartThreadFromMessage(text); });
-	}
 	void StartThreadFromMessage(const String& text) {
 		String id, error;
 		if(!runtime_->Create(FrontPageThreadName(text), config_, id, error)) {
-			message_ = CreateError(error);
-			UpdateList();
+			front_ = false; ShowList();
+			message_ = CreateError(error); UpdateList();
 			return;
 		}
+		front_ = false; front_panel_.Hide();
 		OpenSession(id);
 		composer_.Set(text);
 		Send();
@@ -3065,6 +3132,7 @@ public:
 		table_header_.SetRect(0, 0, sz.cx, row);
 		table_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
 		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
+		front_panel_.SetRect(0, 0, sz.cx, max(row, label_y - row));
 		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
 		history_scroll_.Refresh();
 		status_.SetRect(0, label_y, sz.cx, row);
@@ -3082,9 +3150,10 @@ public:
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
 	              bool thread_view_test = false, bool tools_test = false, bool kilo_test = false,
-	              const String& open_id = String(), bool composer_test = false)
+	              const String& open_id = String(), bool composer_test = false, bool front = false)
 		: fake_(fake), viewport_test_(viewport_test), markdown_test_(markdown_test), thread_view_test_(thread_view_test),
-		  tools_test_(tools_test), kilo_test_(kilo_test), composer_test_(composer_test) {
+		  tools_test_(tools_test), kilo_test_(kilo_test), composer_test_(composer_test), front_(front) {
+		const bool want_front = front_; // ShowList() clears the member; the intent outlives it
 		diagnostics_ = fake_ && !thread_view_test_ && !tools_test_ && !kilo_test_ && !composer_test_;
 		Title("SweAgent sessions"); SetRect(0, 0, 800, 560); Sizeable().Zoomable();
 		transcript_.SetReadOnly();
@@ -3125,6 +3194,7 @@ public:
 		Add(header_); Add(navigation_);
 		history_scroll_.Attach(transcript_); Add(history_scroll_);
 		Add(slash_); slash_.Hide();
+		Add(front_panel_); front_panel_.Hide();
 		Add(toast_); toast_.Hide();
 		String error;
 		prefs_ = LoadTuiConfig();
@@ -3192,11 +3262,18 @@ public:
 				scanner_ticks_++;
 				status_.Scanner(scanner_ticks_);
 			});
+		// The front page opens once the window runs (as --session does), so its composer
+		// really takes the focus; here, in the constructor, SetFocus has no window yet.
+		// (The intent lives in this local: ShowList above already cleared the member.)
+		if(want_front) {
+			auto guard = alive_;
+			PostCallback([this, guard] { if(guard->load()) ShowFront(); });
+		}
 		// Live times: "Today 02:54pm" turns into "Yesterday ..." without a key press.
 		// In the thread view the busy input bar counts seconds.
 		tick_.Set(-1000, [this] {
 			if(popup_open_) return;
-			if(!details_) UpdateList();
+			if(!details_) { if(!front_) UpdateList(); } // the front page hides the table
 			else if(!diagnostics_) UpdateSelectedStatus();
 		});
 	}
@@ -3217,9 +3294,15 @@ public:
 			leader_ = true;
 			return true;
 		}
+		// The front page: Esc leaves to the thread list, as CMD_BACK does in a thread.
+		if(front_ && key == K_ESCAPE) {
+			ShowList();
+			return true;
+		}
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and
-		// "/name args" on Enter take their keys before the command table.
-		if(details_ && ActiveTheme().composer_panel && composer_.HasFocus()) {
+		// "/name args" on Enter take their keys before the command table. The front page has
+		// the same composer, so it takes these keys too.
+		if((details_ || front_) && ActiveTheme().composer_panel && composer_.HasFocus()) {
 			if(slash_.IsVisible()) {
 				if(key == K_UP || key == K_DOWN || key == K_ENTER || key == K_ESCAPE || key == K_PAGEUP || key == K_PAGEDOWN)
 					return slash_.Key(key, 1);
@@ -3700,11 +3783,11 @@ GUI_APP_MAIN
 			SetModelCatalogNetwork(false); // the replay's model step reads its fake models file
 		if(start_flow && !RunStartFlowUi())
 			return;
-		// The kilo-style front page: a live launch (never a replay, never --session <id>) opens on
-		// the logo; an accepted prompt starts the thread whose first message the window then sends.
-		String front_prompt;
-		bool from_front = ActiveTheme().front_page && !sessions_replay && open_id.IsEmpty() &&
-		                  FindArgument(arguments, "--no-front-page") < 0 && RunFrontPageUi(front_prompt);
+		// The kilo-style front page: a live launch (never a replay, never --session <id>) opens
+		// on a conversation without a session yet -- the same window, its composer focused;
+		// Ctrl-D creates the thread named after the prompt and sends it.
+		bool front_launch = ActiveTheme().front_page && !sessions_replay && open_id.IsEmpty() &&
+		                    FindArgument(arguments, "--no-front-page") < 0;
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
 		// A replay keeps a workspace the caller names (and its catalog, see ReplayCatalog), so the exit
@@ -3717,8 +3800,7 @@ GUI_APP_MAIN
 		String last_id, last_name;
 		{
 			SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay,
-			                     kilo_replay, open_id, composer_replay);
-			if(from_front) window.SetInitialMessage(front_prompt);
+			                     kilo_replay, open_id, composer_replay, front_launch);
 			window.Run();
 			window.LastThread(last_id, last_name);
 		}
