@@ -31,8 +31,12 @@ TurnProgress ConversationProgress(const Conversation& conversation, bool running
 
 // The input bar text: idle "What can I help with?"; while a turn runs
 // "Thinking(0s)..." or "Processing(2s)..." with "[time:2s req:1 tools:0]" on
-// the right, before the O₂ end cap.
+// the right, before the O₂ end cap. Themes with the composer panel (kilo) keep the bar
+// clear at rest -- its invite lives inside the edit as the ghost hint instead.
 String InputBarText(bool running, bool answering, int64 phase_secs);
+// The composer's idle hint: the theme's ask_hint, else noctium's sentence. Shown dimmed in
+// the empty input pane and written into it by Right (kilo's placeholder).
+String ComposerIdleHint();
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress);
 // Preferences "Show reasoning in input pane while running": the bar text followed by
 // the first line of the turn's latest reasoning (at most `max_cells` cells of it).

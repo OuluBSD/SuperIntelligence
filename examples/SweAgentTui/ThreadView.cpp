@@ -100,10 +100,19 @@ const char *BUSY_COMPACT_TEXT = "Busy: wait or stop with F6 before /compact.";
 String InputBarText(bool running, bool answering, int64 phase_secs)
 {
 	if(!running) {
+		// The kilo composer carries its invite inside the edit (the ghost hint), so the bar
+		// stays clear at rest; noctium keeps its sentence in the bar.
+		if(ActiveTheme().composer_panel) return String();
 		const String& hint = ActiveTheme().ask_hint; // kilo owns its own wording; empty keeps noctium's
 		return hint.IsEmpty() ? String("What can I help with?") : hint;
 	}
 	return String(answering ? "Processing" : "Thinking") + "(" + AsString(max<int64>(0, phase_secs)) + "s)...";
+}
+
+String ComposerIdleHint()
+{
+	const String& hint = ActiveTheme().ask_hint;
+	return hint.IsEmpty() ? String("What can I help with?") : hint;
 }
 
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress)
@@ -405,10 +414,12 @@ bool RunThreadViewTests()
 	             InputBarRight(false, 2, p).IsEmpty(),
 	             "input bar texts follow the captures");
 	{
-		SelectTheme("kilo"); // kilo's composer invites with its own example question
-		bool hint = InputBarText(false, false, 0) == "Ask anything... \"Fix a TODO in the codebase\"";
+		SelectTheme("kilo"); // kilo's composer invites inside the edit, keeping the bar clear
+		bool hint = InputBarText(false, false, 0).IsEmpty() &&
+		            ComposerIdleHint() == "Ask anything... \"Fix a TODO in the codebase\"";
 		SelectTheme("noctium");
-		ok &= ViewExpect(hint, "a theme's ask_hint replaces the idle input bar text");
+		ok &= ViewExpect(hint && ComposerIdleHint() == "What can I help with?",
+		                 "the theme's ask_hint is the composer's idle hint; kilo's bar stays empty");
 	}
 	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
 	p = ConversationProgress(c, true);

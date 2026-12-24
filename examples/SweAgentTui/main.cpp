@@ -683,6 +683,7 @@ static bool RunFakeSessionTests()
 class TuiDocEdit : public DocEdit {
  bool transcript_style_ = false;
  bool default_paper_ = false;
+ String ghost_; // the idle hint drawn dimmed over an empty pane (kilo's placeholder)
  const ThemeRole *ink_role_ = nullptr;
  const ThemeRole *paper_role_ = nullptr;
  Vector<int> paragraph_styles_;
@@ -705,6 +706,9 @@ public:
 	Event<const String&> WhenToggle;
 	void SetStyledLines(Vector<StyledLine>&& lines) { styled_ = pick(lines); Refresh(); }
 	void ClearStyledLines() { if(styled_.GetCount()) { styled_.Clear(); Refresh(); } }
+	// The hint shown dimmed while the pane is empty; empty removes it. Right (the composer's
+	// chord in SessionWindow) writes it into the edit as real text.
+	void GhostHint(const String& hint) { if(ghost_ != hint) { ghost_ = hint; Refresh(); } }
 	// The transcript paper role (Null keeps the terminal default paper).
 	void PaperRole(const ThemeRole& role) { paper_role_ = &role; }
 	// The toggle key of the block at or above the cursor row, for the toggle key.
@@ -808,6 +812,18 @@ public:
 		if(default_paper_)
 			PaintPaper(w);
 		DocEdit::Paint(w);
+#ifdef PLATFORM_TUI
+		// The idle hint (kilo's placeholder) over an empty, unstyled pane: dimmed, from the
+		// first text cell, clipped to what fits.
+		if(ghost_.GetCount() && GetLength() == 0 && !styled_.GetCount()) {
+			Size cs = CellSize();
+			WString g = ToUnicode(ghost_, CHARSET_UTF8);
+			int cells = max(0, (GetSize().cx - cs.cx) / cs.cx);
+			if(g.GetCount() > cells) g = g.Left(cells);
+			const ThemeRole& ghost_role = IsNull(ActiveTheme().muted.color) ? ActiveTheme().picker_muted : ActiveTheme().muted;
+			w.DrawText(1, 1, g, ghost_role.Apply(font), ghost_role.Ink(color[INK_NORMAL]));
+		}
+#endif
 		int y = 1 - int(sb);
 		int pos = 0;
 		int sell, selh;
@@ -1628,6 +1644,7 @@ class SessionWindow : public TopWindow {
 	String query_, message_;
 	bool search_ = false, popup_open_ = false;
 	bool leader_ = false; // the ctrl+x chord is waiting for its follow-up key (kilo's <leader>)
+	int64 quit_armed_ = 0; // ClockMs of the first Ctrl-D on an empty input (a second one quits)
 	NoctiumScrollOverlay history_scroll_;
 	NoctiumBar status_, header_, navigation_;
 	VectorMap<String, bool> saw_running_, completed_;
@@ -2182,8 +2199,10 @@ class SessionWindow : public TopWindow {
 	// The input bar: noctium's idle and busy texts, or the replay diagnostics.
 	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String()) {
 		UpdateComposerFrame(info);
-		if(diagnostics_) { status_.SetText(SessionStatus(info) + suffix); return; }
+		if(diagnostics_) { composer_.GhostHint(String()); status_.SetText(SessionStatus(info) + suffix); return; }
 		bool running = info.status == "running" || info.status == "queued";
+		// The invite lives inside the empty edit while the thread rests (kilo's placeholder).
+		composer_.GhostHint(!running && !shell_mode_ && ActiveTheme().composer_panel ? ComposerIdleHint() : String());
 		TurnProgress progress;
 		Conversation snapshot;
 		if(runtime_->GetConversation(info.id, snapshot)) progress = ConversationProgress(snapshot, running);
@@ -2299,10 +2318,25 @@ class SessionWindow : public TopWindow {
 	bool RunCommand(int id, dword key = 0, const String& args = String()) {
 		String error;
 		switch(id) {
-		case CMD_SEND:
-			if(IsSessionBusy()) RejectBusy(BUSY_SEND_TEXT);
-			else Send();
+		case CMD_SEND: {
+			if(IsSessionBusy()) { RejectBusy(BUSY_SEND_TEXT); return true; }
+			// With the input focused and empty, a second Ctrl-D within 3 s quits -- the exit
+			// chord Seppo picked now that sending is Ctrl-D and Enter types normally. Replays
+			// (fake sessions) keep sending empty drafts as before.
+			if(!fake_ && String(~composer_).IsEmpty() && composer_.HasFocus()) {
+				int64 now = ClockMs();
+				if(quit_armed_ && now - quit_armed_ < 3000)
+					Break();
+				else {
+					quit_armed_ = now;
+					status_.SetText("Press Ctrl-D again to quit");
+				}
+				return true;
+			}
+			quit_armed_ = 0;
+			Send();
 			return true;
+		}
 		case CMD_STOP:
 			if(!IsSessionBusy()) return false;
 			if(fake_) {
@@ -3140,6 +3174,13 @@ public:
 				if(key == K_ESCAPE) { SetShellMode(false); return true; }
 				if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
 				if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
+			}
+			// The idle hint doubles as kilo's placeholder: Right writes it into the empty edit.
+			if(key == K_RIGHT && !shell_mode_ && String(~composer_).IsEmpty()) {
+				String hint = ComposerIdleHint();
+				composer_.Insert(0, hint);
+				composer_.SetCursor(hint.GetCount());
+				return true;
 			}
 			if((key == K_ENTER || key == K_CTRL_D) && RunCommandLine()) return true;
 			auto guard = alive_; // after the composer has the key
