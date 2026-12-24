@@ -444,14 +444,25 @@ PickerSpec SessionsPickerSpec(const Vector<AgentSessionInfo>& all, const String&
 	auto when = [&](int i) { return all[i].modified > 0 ? all[i].modified : all[i].updated; };
 	StableSort(order, [&](int a, int b) {
 		if(all[a].pinned != all[b].pinned) return all[a].pinned;
+		// Both pinned: the pin order decides (kilo lists pins in the order they were pinned).
+		if(all[a].pinned && all[a].pin_order != all[b].pin_order) return all[a].pin_order < all[b].pin_order;
 		return when(a) > when(b);
 	});
+	// Kilo numbers the first nine pins as quick-switch slots and shows the number in the row's
+	// gutter. The numbering follows the pin order whatever the scope or query leaves visible.
+	VectorMap<String, int> slot;
+	for(int i : order) {
+		const AgentSessionInfo& info = all[i];
+		if(info.pinned && slot.GetCount() < 9 && slot.Find(info.id) < 0)
+			slot.Add(info.id, slot.GetCount() + 1);
+	}
 	for(int i : order) {
 		const AgentSessionInfo& info = all[i];
 		bool busy = info.status == "running" || info.status == "queued";
 		PickerItem& it = s.items.Add(PickerItem(info.name, busy ? String("running") : String(),
 		                                        info.pinned ? String("Pinned") : SessionDayLabel(when(i), now)));
 		it.current = info.id == current;
+		it.pin_slot = info.pinned ? slot.Get(info.id) : 0;
 		it.value = i;
 		if(info.id == focus) s.focus = s.items.GetCount() - 1;
 	}
@@ -641,6 +652,39 @@ bool RunSessionActionTests()
 	};
 	String pinned = picker_shape(SessionsPickerSpec(all, "2", "1", now));
 	ok &= ListExpect(pinned == "#Pinned|beta|-|#Today|alpha|gamma|", "a pinned thread first: " + pinned);
+	// The pin order decides the order inside "Pinned", and the slot numbers follow it in the gutter.
+	all[1].pin_order = 1;
+	all[0].pinned = true; all[0].pin_order = 2;
+	PickerSpec two = SessionsPickerSpec(all, "2", "1", now);
+	int beta_slot = -1, alpha_slot = -1, gamma_row = -1;
+	for(int i = 0; i < two.items.GetCount(); i++) {
+		if(two.items[i].label == "beta") beta_slot = two.items[i].pin_slot;
+		if(two.items[i].label == "alpha") alpha_slot = two.items[i].pin_slot;
+		if(two.items[i].label == "gamma") gamma_row = i;
+	}
+	st.cursor = gamma_row;
+	bool digit_row = false;
+	for(const String& ln : PickerText(two, st, pane))
+		digit_row |= ln.Find("  1 beta") >= 0;
+	ok &= ListExpect(picker_shape(two) == "#Pinned|beta|alpha|-|#Today|gamma|" && beta_slot == 1 && alpha_slot == 2 &&
+	                 digit_row, "the pin order lists and numbers the slots: " + picker_shape(two));
+	{
+		Vector<AgentSessionInfo> ten;
+		for(int i = 0; i < 10; i++) {
+			AgentSessionInfo& info = ten.Add();
+			info.id = AsString(i);
+			info.name = AsString(i);
+			info.status = "ready";
+			info.created = info.modified = info.updated = now - i;
+			info.pinned = true;
+			info.pin_order = i + 1;
+		}
+		int top = 0;
+		for(const PickerItem& it : SessionsPickerSpec(ten, "", "", now).items)
+			top = max(top, it.pin_slot);
+		ok &= ListExpect(top == 9, "only nine slots get numbers: " + AsString(top));
+	}
+	all[0].pinned = false;
 	all[0].workspace_dir = a; all[1].workspace_dir = a; all[2].workspace_dir = a;
 	all[0].linked_workspace.Clear(); all[2].linked_workspace.Clear();
 	all[0].workspace_dir = b;

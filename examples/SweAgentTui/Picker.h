@@ -22,6 +22,8 @@ struct PickerItem : Moveable<PickerItem> {
 	String keywords;   // more text the filter matches (ranked below a name match)
 	bool   current = false; // "●" in the left gutter (the current model, session, ...)
 	bool   ok = false;      // "✓" in the gutter (a provider whose key is set), unless current
+	int    pin_slot = 0;    // a pinned item's quick-switch slot number, shown in the gutter instead
+	                        // of the dot or check (kilo numbers the first nine pins); 0 = none
 	bool   browse = false;  // listed only while the query is empty (a "Recent" copy of another item)
 	int    value = 0;       // the caller's value
 
@@ -99,6 +101,8 @@ enum PickerRole {
 	PK_BG, PK_TITLE, PK_TEXT, PK_MUTED, PK_SECTION, PK_SELECTED_BG, PK_SELECTED_TEXT,
 	PK_SELECTED_PLAIN, // selection text without bold (the dropdown)
 	PK_OK, PK_BORDER,
+	PK_SLOT,     // a pinned item's slot number in the gutter (kilo renders it in its accent,
+	             // our picker_section role), unless on the selection bar (then plain there)
 	PK_DANGER, // the selection bar of an item waiting for its confirming key
 };
 const ThemeRole& PickerThemeRole(int role); // PK_SELECTED_PLAIN gives the role; the painter drops bold

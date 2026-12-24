@@ -131,6 +131,7 @@ const ThemeRole& PickerThemeRole(int role)
 	case PK_SELECTED_TEXT:
 	case PK_SELECTED_PLAIN: return t.picker_selected_text;
 	case PK_OK:             return t.picker_ok;
+	case PK_SLOT:           return t.picker_section; // kilo draws its slot numbers in the accent tone
 	case PK_BORDER:         return t.picker_border;
 	case PK_DANGER:         return t.picker_danger;
 	default:                return t.picker_text;
@@ -206,8 +207,11 @@ Vector<PickerLine> PickerLines(const PickerSpec& spec, const PickerState& state,
 			l.fill_role = confirm ? PK_DANGER : PK_SELECTED_BG;
 		}
 		int text = sel ? PK_SELECTED_TEXT : PK_TEXT, muted = sel ? PK_SELECTED_TEXT : PK_MUTED;
-		// The left gutter: "●" on the current item, else "✓" on a ready one (151642.004).
-		if(it.current)
+		// The left gutter: a pinned item's slot number first (kilo's quick slots), then "●" on the
+		// current item, else "✓" on a ready one (151642.004).
+		if(it.pin_slot > 0)
+			l.runs.Add(Run(b.left + 2, W(AsString(it.pin_slot)), sel ? PK_SELECTED_PLAIN : PK_SLOT));
+		else if(it.current)
 			l.runs.Add(Run(b.left + 2, WString(0x25cf, 1), sel ? PK_SELECTED_PLAIN : PK_TEXT));
 		else if(it.ok)
 			l.runs.Add(Run(b.left + 2, WString(0x2713, 1), sel ? PK_SELECTED_PLAIN : PK_OK));
@@ -527,7 +531,8 @@ void PickerPanel::Paint(Draw& w)
 		for(const PickerRun& r : l.runs) {
 			const ThemeRole& role = PickerThemeRole(r.role);
 			Font f = role.Apply(Monospace());
-			if(r.role == PK_SELECTED_PLAIN) f.NoBold();
+			// Both plain forms drop the role's bold: kilo bolds neither dropdown text nor slot digits.
+			if(r.role == PK_SELECTED_PLAIN || r.role == PK_SLOT) f.NoBold();
 			w.DrawText((r.x - origin_.x) * cs.cx, y, r.text, f, role.Ink(SColorText()));
 		}
 	}

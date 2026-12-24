@@ -6018,19 +6018,28 @@ static bool RunTest53()
 		check(runtime.SetPinned(alpha, true, error), "pin: " + error);
 		check(runtime.GetInfo(alpha, info) && info.pinned && info.updated == updated && info.modified == modified,
 		      "pinned, and its times did not change");
-		check(runtime.SetPinned(alpha, true, error) && runtime.GetInfo(alpha, info) && info.pinned,
-		      "pinning it again changes nothing");
+		check(info.pin_order == 1, "the first pin is slot one");
+		check(runtime.SetPinned(beta, true, error) && runtime.GetInfo(beta, info) && info.pin_order == 2,
+		      "pinning another continues the order");
 		error.Clear();
 		check(!runtime.SetPinned("no-such-id", true, error) && error.GetCount(), "an unknown id is refused: " + error);
-		check(LoadFile(catalog).Find("\"pinned\":true") >= 0, "the catalog stores the flag");
+		check(runtime.SetPinned(alpha, false, error) && runtime.GetInfo(alpha, info) && !info.pinned &&
+		      info.pin_order == 0, "unpinning clears the order");
+		check(runtime.SetPinned(alpha, true, error) && runtime.GetInfo(alpha, info) && info.pin_order == 3,
+		      "re-pinning goes behind the existing pins");
+		check(runtime.SetPinned(alpha, true, error) && runtime.GetInfo(alpha, info) && info.pinned &&
+		      info.pin_order == 3, "pinning it again changes nothing");
+		check(LoadFile(catalog).Find("\"pinned\":true") >= 0 && LoadFile(catalog).Find("\"pin_order\":3") >= 0,
+		      "the catalog stores the flag and the order");
 		runtime.Shutdown();
 	}
 	{
 		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
 		AgentSessionInfo a, b;
-		check(runtime.GetInfo(alpha, a) && a.pinned && runtime.GetInfo(beta, b) && !b.pinned,
-		      "after a restart Alpha is still pinned, Beta is not");
+		check(runtime.GetInfo(alpha, a) && a.pinned && a.pin_order == 3 && runtime.GetInfo(beta, b) && b.pinned &&
+		      b.pin_order == 2, "after a restart the orders are still there");
 		check(runtime.SetPinned(alpha, false, error) && runtime.GetInfo(alpha, a) && !a.pinned, "unpin");
+		check(runtime.SetPinned(beta, false, error) && runtime.GetInfo(beta, b) && !b.pinned, "unpin Beta too");
 		runtime.Shutdown();
 	}
 	{

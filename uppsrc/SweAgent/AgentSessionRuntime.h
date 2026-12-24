@@ -102,6 +102,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	bool needs_review = false;
 	bool archived = false; // hidden by List(false); missing in older catalogs = false
 	bool pinned = false;   // a UI lists it first (SetPinned); missing in older catalogs = false
+	// The pin's position in pin order, assigned by SetPinned as one past the highest existing
+	// order; a UI shows it as the session's quick-switch slot number (kilo does). Unpinned or
+	// missing in older catalogs = 0.
+	int pin_order = 0;
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
@@ -122,6 +126,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  pending_messages(clone(o.pending_messages)), max_steps(o.max_steps),
 	  shell_timeout_secs(o.shell_timeout_secs), created(o.created), updated(o.updated),
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
+	  pin_order(o.pin_order),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
 	  agent_mode(o.agent_mode), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
@@ -145,6 +150,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		needs_review = o.needs_review;
 		archived = o.archived;
 		pinned = o.pinned;
+		pin_order = o.pin_order;
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
@@ -174,6 +180,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("needs_review", needs_review)
 		    ("archived", archived)
 		    ("pinned", pinned)
+		    ("pin_order", pin_order)
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
@@ -319,6 +326,7 @@ public:
 	bool Archive(const String& id, String& error);
 	bool Restore(const String& id, String& error);
 	// Pins a session (AgentSessionInfo::pinned) or unpins it: a UI lists pinned sessions first.
+	// Pinning appends to the pin order (pin_order); unpinning clears it.
 	// Allowed in any state, also while it runs; only the catalog entry changes (not updated or
 	// modified, so the session keeps its place in time-ordered lists).
 	bool SetPinned(const String& id, bool pinned, String& error);

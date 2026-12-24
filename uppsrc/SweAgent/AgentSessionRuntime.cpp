@@ -1230,6 +1230,16 @@ bool AgentSessionRuntime::SetPinned(const String& id, bool pinned, String& error
 		if(session->info.pinned == pinned)
 			return true;
 		session->info.pinned = pinned;
+		if(pinned) {
+			int top = 0; // the pin order continues after the highest existing one, as kilo's slots do
+			for(const auto& other : sessions_)
+				if(other.get() != session && other->info.pinned)
+					top = max(top, other->info.pin_order);
+			session->info.pin_order = top + 1;
+		}
+		else {
+			session->info.pin_order = 0;
+		}
 		if(!SaveCatalogLocked()) {
 			session->info.pinned = !pinned;
 			error = "failed to persist agent catalog";
