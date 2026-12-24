@@ -2741,6 +2741,7 @@ class SessionWindow : public TopWindow {
 			UpdateComposerFrame(none);
 		}
 		composer_.SetFocus();
+		Layout(); // the front page centres the composer; the rects wait for no resize
 	}
 	void ShowList() {
 		front_ = false; front_panel_.Hide();
@@ -2762,6 +2763,7 @@ class SessionWindow : public TopWindow {
 		navigation_.Plain();
 		UpdateList(keep);
 		table_.SetFocus();
+		Layout(); // back from the centred front-page composer to the list's rects
 	}
 	void CreateSession() {
 		// F2: quick create with a default name (the n key asks for a name).
@@ -2886,6 +2888,7 @@ private:
 			composer_.SetFocus();
 		UpdateNavigation(transcript_.HasFocus());
 		UpdateStatus(info);
+		Layout(); // the thread view's composer returns from the front page's centred one
 		bool tips = !tips_shown_ && !IsHelpDismissed(THREAD_VIEW_HELP);
 		// Preferences "Auto-prompt workspace setup when entering a thread": the 'w' flow
 		// for a thread without a linked workspace, after the tips (one callback, so the
@@ -3132,15 +3135,30 @@ public:
 		table_header_.SetRect(0, 0, sz.cx, row);
 		table_.SetRect(0, row, sz.cx, max(row, sz.cy - 2 * row));
 		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
-		front_panel_.SetRect(0, 0, sz.cx, max(row, label_y - row));
+		// The front page's panel spans the window behind the centred composer (minus the bottom
+		// bar, which it would paint over); in other states it stays out of the way entirely.
+		front_panel_.SetRect(0, 0, sz.cx, front_ ? max(row, sz.cy - row) : max(row, label_y - row));
 		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
 		history_scroll_.Refresh();
 		status_.SetRect(0, label_y, sz.cx, row);
 		if(ActiveTheme().composer_panel) {
 			// The panel (rows below the input bar): a padding row, two text rows from cell 5,
-			// the mode line, the bottom edge.
-			composer_frame_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
-			composer_.SetRect(5 * cs.cx, label_y + 2 * row, max(cs.cx, sz.cx - 8 * cs.cx), 2 * row + 2);
+			// the mode line, the bottom edge. On the front page -- an empty conversation --
+			// the same box insets one seventh of the width per side and centres itself both
+			// ways instead of hanging at the bottom.
+			if(front_) {
+				int m = max(2, (sz.cx / max(1, cs.cx) + 3) / 7);
+				int fw = max(24 * cs.cx, sz.cx - 2 * m * cs.cx);
+				int fh = 5 * row;
+				composer_frame_.SetRect((sz.cx - fw) / 2, max(row, (sz.cy - fh) / 2), fw, fh);
+				composer_.SetRect(composer_frame_.GetRect().left + 5 * cs.cx,
+				                  composer_frame_.GetRect().top + 2 * row,
+				                  max(cs.cx, fw - 8 * cs.cx), 2 * row + 2);
+			}
+			else {
+				composer_frame_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
+				composer_.SetRect(5 * cs.cx, label_y + 2 * row, max(cs.cx, sz.cx - 8 * cs.cx), 2 * row + 2);
+			}
 			if(slash_.IsVisible()) UpdateSlash();
 		}
 		else
@@ -3182,6 +3200,9 @@ public:
 		}
 		transcript_.SetFrame(NullFrame()); composer_.SetFrame(NullFrame());
 		transcript_.CellScrollBar(); // under history_scroll_
+		// The front panel is the backmost layer: on the front page it spans the window behind
+		// the centred composer, so nothing may be added after it over its area.
+		Add(front_panel_); front_panel_.Hide();
 		Add(table_header_); Add(table_);
 		table_.WhenSel = [this] { UpdateListFooter(); };
 		table_.WhenLeftDouble = [this] { if(!details_) OpenSession(); };
@@ -3194,7 +3215,6 @@ public:
 		Add(header_); Add(navigation_);
 		history_scroll_.Attach(transcript_); Add(history_scroll_);
 		Add(slash_); slash_.Hide();
-		Add(front_panel_); front_panel_.Hide();
 		Add(toast_); toast_.Hide();
 		String error;
 		prefs_ = LoadTuiConfig();
