@@ -376,6 +376,26 @@ void PickerPanel::Move(int delta, bool wrap)
 	Refresh();
 }
 
+// The page keys move ten items at a time, exactly as kilo's dialogs do (dialog.select.page_up
+// runs move(-10) through the same bounded step): past an end the overshoot lands on the far
+// side once -- never cycling. A viewport-sized step used to run modulo the item count, which
+// flipped the direction whenever the list fit the screen.
+void PickerPanel::MovePage(int direction)
+{
+	Vector<int> items;
+	for(const PickerRow& r : rows_)
+		if(r.IsItem()) items.Add(r.item);
+	if(items.IsEmpty()) return;
+	ClearConfirm();
+	int pos = max(0, FindIndex(items, state_.cursor));
+	int next = pos + 10 * direction;
+	if(next < 0) next = items.GetCount() - 1;
+	else if(next >= items.GetCount()) next = 0;
+	state_.cursor = items[next];
+	Reveal();
+	Refresh();
+}
+
 void PickerPanel::CaptureBackdrop()
 {
 	backdrop_.Clear();
@@ -396,7 +416,6 @@ void PickerPanel::CaptureBackdrop()
 
 bool PickerPanel::Key(dword key, int count)
 {
-	int page = max(1, PickerLayout(spec_, rows_.GetCount(), screen_, anchor_).list_rows - 1);
 	// Key releases and pure modifier keys (the GUI sends both) neither act nor drop a mark.
 	dword bare = key & ~(K_KEYUP | K_SHIFT | K_CTRL | K_ALT);
 	if((key & K_KEYUP) || bare == K_SHIFT_KEY || bare == K_CTRL_KEY || bare == K_ALT_KEY)
@@ -420,10 +439,10 @@ bool PickerPanel::Key(dword key, int count)
 	switch(key) {
 	case K_UP:       Move(-1); return true;
 	case K_DOWN:     Move(1); return true;
-	// Whole-page moves wrap at the ends, as kilo's palette does (its note: at the end of the
-	// list the next Page down returns to the top).
-	case K_PAGEUP:   Move(-page, true); return true;
-	case K_PAGEDOWN: Move(page, true); return true;
+	// Whole-page moves step ten items and wrap at the ends once, as kilo's palette does (its
+	// note: at the end of the list the next Page down returns to the top).
+	case K_PAGEUP:   MovePage(-1); return true;
+	case K_PAGEDOWN: MovePage(1); return true;
 	case K_HOME:     Move(-(int)rows_.GetCount(), false); return true;
 	case K_END:      Move(rows_.GetCount(), false); return true;
 	case K_ENTER:

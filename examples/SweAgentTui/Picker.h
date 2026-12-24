@@ -164,6 +164,7 @@ public:
 	int    GetCursorItem() const { return state_.cursor; }
 	int    GetMatchCount() const;
 	void   Move(int delta, bool wrap = true);
+	void   MovePage(int direction); // the page keys: ten items at a time (kilo's dialog step)
 	// TUI: copies the screen's cells, dimmed by the theme's backdrop_alpha, to repaint
 	// around the panel (the windows below a full-screen picker are not painted while it is open).
 	void   CaptureBackdrop();

@@ -1036,10 +1036,11 @@ def kilo_composer_steps():
         (None, ('Escape', b'Quit:ESC', (('idle', 'kilo'),), (b'Search threads',), 'kilo')),
         (None, ('Enter', b'Rename:n', (b'Thread: kilo', mode_line('Code')), (b'Thread#',))),
         # In the thread (History focus, as it was left): its commands in sections with their keys.
-        # The list is taller than the viewport and kilo scrolls it: the top shows Recent/Thread/Prompt
-        # with a ▼ cue; Page down (wrapping at the ends) reaches View/Threads with a ▲ cue above.
+        # The list is taller than the viewport and kilo scrolls it: the top shows Thread/Prompt
+        # with a ▼ cue; a page step moves ten items at a time (kilo's dialog.select.page_down runs
+        # move(10)), so Page down lands on Restore the last stash and wraps to the top past the end.
         ('palette thread', ('C-p', b'ctrl+d, f5', (b'Commands', b'/compact'), (b'Search threads',)),),
-        ('palette paged', ('NPage', b'Jump to the end', (b'Jump to the end', b'Switch thread'), ()),),
+        ('palette paged', ('NPage', b'Restore the last stash /unstash', (), ()),),
         # Typing filters (fuzzy); Enter runs the picked command (Tab's mode cycle: Code -> Ask).
         ('palette filtered', ('TEXT:mode', FILTER_APPLIED, (b'Cycle the agent mode', b'Shell mode'),
                               (b'ctrl+d, f5', b'Jump to the end'))),
