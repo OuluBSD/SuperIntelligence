@@ -66,25 +66,31 @@ public:
 		for(int i = 0; i < logo.GetCount(); i++)
 			Line(w, cs, lx, ly + i, logo[i], logo_role);
 		// The composer panel below it insets as kilo's front page does (kilo-20261219-151109.139:
-		// walls at 15 and 89 on 104 columns, one seventh of the width per side). Only the front
-		// page insets; the thread view's composer stays full-bleed there (kilo-...-153839.186).
-		int m = max(2, (cx + 3) / 7);
-		int bw = max(20, cx - 2 * m + 1), bx = m, by = ly + logo.GetCount() + 2;
-		const ThemeRole& border = IsNull(t.picker_border.color) ? t.popup_border : t.picker_border;
+		// one seventh of the width per side, walls at 15 and 89 on 104 columns) -- and, like
+		// kilo's, is an open box: no top edge, no right wall, just the left ┃ column over a paper
+		// strip and the ╹▀ bottom edge, the text two cells inside the wall. Only the front page
+		// has this shape; the thread view's composer stays full-bleed there (kilo-...-153839.186).
+		int m = max(2, (cx + 3) / 7), wr = cx - m;
+		int by = ly + logo.GetCount() + 2;
+		// Kilo draws this box -- walls, ╹ corner and hint alike -- in its muted tone (the ┃ of
+		// 151109.139 is #a6a09b), not the dark picker border the panels use.
 		const ThemeRole& muted = IsNull(t.picker_muted.color) ? t.popup_text : t.picker_muted;
 		const ThemeRole& input = IsNull(t.input_text.color) ? t.popup_text : t.input_text;
-		Line(w, cs, bx, by, Edge(bw, 0x2501), border);              // top edge
-		Line(w, cs, bx, by + 1, One(0x2503), border);               // left wall
-		Line(w, cs, bx + bw - 1, by + 1, One(0x2503), border);      // right walls
-		Line(w, cs, bx, by + 2, One(0x2503), border);
-		Line(w, cs, bx + bw - 1, by + 2, One(0x2503), border);
+		Color paper = t.composer_bg.Ink(SColorFace());
+		for(int dy = 0; dy < 4; dy++) // the four rows above the edge carry the paper strip
+			w.DrawRect((m + 1) * cs.cx, (by + dy) * cs.cy, (wr - m) * cs.cx, cs.cy, paper);
+		for(int dy = 0; dy < 4; dy++)
+			Line(w, cs, m, by + dy, One(0x2503), muted);             // the single left wall
 		WString p = ToUnicode("> " + buf_, CHARSET_UTF8);
-		if(p.GetCount() + 1 <= bw - 4)
+		if(p.GetCount() + 1 <= wr - m - 2)
 			p.Cat((wchar)0x258F); // the cursor cell after the text when it fits
-		Line(w, cs, bx + 2, by + 1, FromUnicode(p, CHARSET_UTF8), input);
-		Line(w, cs, bx + 2, by + 2,
-		     "Enter starts a new thread \xc2\xb7 Esc opens the threads", muted);
-		Line(w, cs, bx, by + 3, Edge(bw, 0x2501), border);           // bottom edge
+		Line(w, cs, m + 3, by + 1, FromUnicode(p, CHARSET_UTF8), input);
+		String hint = "Enter starts a new thread \xc2\xb7 Esc opens the threads";
+		WString h = ToUnicode(hint, CHARSET_UTF8);
+		if(h.GetCount() > wr - m - 2) hint = FromUnicode(h.Left(wr - m - 2), CHARSET_UTF8);
+		Line(w, cs, m + 3, by + 3, hint, muted);
+		Line(w, cs, m, by + 4, One(0x2579), muted);                   // the ╹ corner ...
+		w.DrawText((m + 1) * cs.cx, (by + 4) * cs.cy, WString(0x2580, wr - m), Monospace(), paper); // ... and the ▀ span
 		// The working directory along the bottom, as kilo shows the project path there.
 		if(cx > 24)
 			Line(w, cs, 1, cy - 1, GetCurrentDirectory().Left(cx - 2), muted);
