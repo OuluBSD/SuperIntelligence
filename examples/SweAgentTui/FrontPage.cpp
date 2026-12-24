@@ -22,11 +22,13 @@ String FrontPageThreadName(const String& message)
 }
 
 // A full-screen frameless window that paints itself from theme roles and takes every key:
-// printable chars append to the prompt, Backspace edits it, Enter (or Ctrl-D) accepts a
-// non-empty one, Esc cancels. Like the other panels it never tests the theme name -- the
-// front_page flag decides whether it exists at all.
+// the prompt is a real single-line edit -- printable chars insert at the caret, arrows/Home/
+// End move it, Backspace/Delete cut around it, Ctrl-U/Ctrl-K cut the line like the composer's,
+// and Enter (or Ctrl-D) accepts a non-empty prompt while Esc cancels. Like the other panels it
+// never tests the theme name -- the front_page flag decides whether it exists at all.
 class FrontPageBox : public TopWindow {
-	String buf_;
+	WString buf_;
+	int cur_ = 0; // the caret into buf_, in wide chars
 
 	void Line(Draw& w, const Size& cs, int x, int y, const String& s, const ThemeRole& role) const
 	{
@@ -51,7 +53,7 @@ public:
 		SetRect(0, 0, sc.cx * cs.cx, sc.cy * cs.cy);
 	}
 
-	String Text() const { return TrimBoth(buf_); }
+	String Text() const { return TrimBoth(FromUnicode(buf_, CHARSET_UTF8)); }
 
 	void Paint(Draw& w) override
 	{
@@ -81,10 +83,29 @@ public:
 			w.DrawRect((m + 1) * cs.cx, (by + dy) * cs.cy, (wr - m) * cs.cx, cs.cy, paper);
 		for(int dy = 0; dy < 4; dy++)
 			Line(w, cs, m, by + dy, One(0x2503), muted);             // the single left wall
-		WString p = ToUnicode("> " + buf_, CHARSET_UTF8);
-		if(p.GetCount() + 1 <= wr - m - 2)
-			p.Cat((wchar)0x258F); // the cursor cell after the text when it fits
+		int avail = max(0, wr - m - 2);
+		int take = min(buf_.GetCount(), max(0, avail - 2));
+		WString p;
+		p.Cat((wchar)'>');
+		p.Cat(' ');
+		for(int i = 0; i < take; i++)
+			p.Cat(buf_[i]);
 		Line(w, cs, m + 3, by + 1, FromUnicode(p, CHARSET_UTF8), input);
+		// The caret: a ▏ bar in the text's tone after the text when it sits at the end (as in
+		// kilo's capture), or the character under it highlighted when moving through the line.
+		if(cur_ <= take && cur_ < avail) {
+			int x = m + 5 + cur_;
+			if(cur_ < take) {
+				const ThemeRole& sel_bg = t.picker_selected_bg;
+				const ThemeRole& sel_tx = IsNull(t.picker_selected_text.color) ? input : t.picker_selected_text;
+				w.DrawRect(x * cs.cx, (by + 1) * cs.cy, cs.cx, cs.cy, sel_bg.Ink(SColorFace()));
+				w.DrawText(x * cs.cx, (by + 1) * cs.cy, WString(buf_[cur_], 1),
+				           sel_tx.Apply(Monospace()), sel_tx.Ink(SColorText()));
+			}
+			else
+				w.DrawText(x * cs.cx, (by + 1) * cs.cy, WString((wchar)0x258F, 1),
+				           input.Apply(Monospace()), input.Ink(SColorText()));
+		}
 		String hint = "Enter starts a new thread \xc2\xb7 Esc opens the threads";
 		WString h = ToUnicode(hint, CHARSET_UTF8);
 		if(h.GetCount() > wr - m - 2) hint = FromUnicode(h.Left(wr - m - 2), CHARSET_UTF8);
@@ -99,7 +120,7 @@ public:
 	bool Key(dword key, int count) override
 	{
 		if(key == K_ENTER || key == K_CTRL_D) {
-			if(!TrimBoth(buf_).IsEmpty()) Break(IDOK);
+			if(!TrimBoth(Text()).IsEmpty()) Break(IDOK);
 			return true; // an empty prompt stays on the page instead of starting nothing
 		}
 		if(key == K_ESCAPE) {
@@ -107,12 +128,59 @@ public:
 			return true;
 		}
 		if(key == K_BACKSPACE) {
-			if(!buf_.IsEmpty()) buf_ = buf_.Left(buf_.GetCount() - 1);
+			if(cur_ > 0)
+				buf_.Remove(cur_ - 1, 1), cur_--;
+			Refresh();
+			return true;
+		}
+		if(key == K_DELETE) {
+			if(cur_ < buf_.GetCount())
+				buf_.Remove(cur_, 1);
+			Refresh();
+			return true;
+		}
+		if(key == K_LEFT) {
+			if(cur_ > 0) cur_--;
+			Refresh();
+			return true;
+		}
+		if(key == K_RIGHT) {
+			if(cur_ < buf_.GetCount()) cur_++;
+			Refresh();
+			return true;
+		}
+		if(key == K_HOME || key == K_PAGEUP) {
+			cur_ = 0;
+			Refresh();
+			return true;
+		}
+		if(key == K_END || key == K_PAGEDOWN) {
+			cur_ = buf_.GetCount();
+			Refresh();
+			return true;
+		}
+		if(key == K_UP || key == K_DOWN)
+			return true; // a single-line prompt has nowhere to go
+		if(key == K_TAB) {
+			buf_.Insert(cur_, WString('\t', 1));
+			cur_++;
+			Refresh();
+			return true;
+		}
+		if(key == K_CTRL_U) { // cut before the caret, as the composer's Ctrl-U does
+			buf_.Remove(0, cur_);
+			cur_ = 0;
+			Refresh();
+			return true;
+		}
+		if(key == K_CTRL_K) { // cut after the caret, as the composer's Ctrl-K does
+			buf_.Remove(cur_, buf_.GetCount() - cur_);
 			Refresh();
 			return true;
 		}
 		if(key >= ' ' && key < K_CHAR_LIM && key != 127) {
-			buf_ << FromUnicode(WString((wchar)key, 1), CHARSET_UTF8);
+			buf_.Insert(cur_, WString((wchar)key, 1));
+			cur_++;
 			Refresh();
 			return true;
 		}
