@@ -11,6 +11,8 @@ file
 	Markdown.h,
 	Theme.cpp,
 	Theme.h,
+	ThemeEdit.cpp,
+	ThemeEdit.h,
 	Popup.cpp,
 	Popup.h,
 	StartFlow.cpp,

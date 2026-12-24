@@ -7,6 +7,7 @@
 #include <TerminalCore/Cell.h>
 #include "Markdown.h"
 #include "Theme.h"
+#include "ThemeEdit.h"
 #include "Popup.h"
 #include "StartFlow.h"
 #include "ThreadList.h"
@@ -680,7 +681,7 @@ static bool RunFakeSessionTests()
 // Restore each visible visual line's first character after the base paint.
 // Transcript paragraph styles (TranscriptStyle, TranscriptRole) are in Transcript.h.
 
-class TuiDocEdit : public DocEdit {
+class TuiDocEdit : public ThemeEdit {
  bool transcript_style_ = false;
  bool default_paper_ = false;
  String ghost_; // the idle hint drawn dimmed over an empty pane (kilo's placeholder)
@@ -2733,26 +2734,8 @@ private:
 		}
 		OpenSession(id);
 	}
-	// The readline line cuts in the input edit: U removes the text before the cursor on its
-	// line, K the text after it (to the line end). Positions are wide chars, so Unicode stays whole.
-	void CutComposerLine(bool before) {
-		int len = composer_.GetLength();
-		int cur = composer_.GetCursor();
-		if(before) {
-			int s = cur;
-			while(s > 0 && composer_[s - 1] != '\n') s--;
-			if(s == cur) return;
-			composer_.Remove(s, cur - s);
-			composer_.SetCursor(s);
-		}
-		else {
-			int e = cur;
-			while(e < len && composer_[e] != '\n') e++;
-			if(e == cur) return;
-			composer_.Remove(cur, e - cur);
-			composer_.SetCursor(cur);
-		}
-	}
+	// The readline line cuts live in the shared edit control (ThemeEdit::ReadlineCut), so the
+	// front page's prompt cuts exactly like this one does.
 	void OpenSession(const String& open_id) {
 		AgentSessionInfo info;
 		if(!runtime_->GetInfo(open_id, info)) return;
@@ -3209,17 +3192,14 @@ public:
 		if(!details_ && key != K_F10) message_.Clear();
 		// The readline line cuts in the input edit: U before the cursor, K after it.
 		if((key == K_CTRL_U || key == K_CTRL_K) && composer_.HasFocus()) {
-			CutComposerLine(key == K_CTRL_U);
+			composer_.ReadlineCut(key == K_CTRL_U);
 			return true;
 		}
 		// The command table (Commands.h): every command key of the list and the thread view.
 		int command = FindKeyCommand(key, KeyWhere(), ActiveTheme());
 		if(command >= 0 && RunCommand(command, key)) return true;
 		if(details_ && key == K_TAB && composer_.HasFocus()) {
-			composer_.RemoveSelection();
-			int pos = composer_.GetCursor();
-			composer_.Insert(pos, "\t");
-			composer_.SetCursor(pos + 1);
+			composer_.InsertTab();
 			if(markdown_test_ && String(~composer_).Find('\t') >= 0)
 				status_.SetText("Composer tab inserted");
 			return true;
