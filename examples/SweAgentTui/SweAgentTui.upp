@@ -27,6 +27,8 @@ file
 	Transcript.h,
 	ExitSummary.cpp,
 	ExitSummary.h,
+	FrontPage.cpp,
+	FrontPage.h,
 	Picker.cpp,
 	Picker.h,
 	Commands.cpp,

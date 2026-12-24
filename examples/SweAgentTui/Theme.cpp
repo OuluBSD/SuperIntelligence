@@ -199,6 +199,7 @@ static const Array<NamedTheme>& Themes()
 			m.composer_panel     = true;
 			m.toasts             = true;
 			m.copy_on_select     = true;
+			m.front_page         = true;
 			m.backdrop_alpha     = 150;
 		}
 		return t;

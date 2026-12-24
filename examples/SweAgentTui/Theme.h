@@ -138,7 +138,8 @@ struct ThemeRole {
 	X(picker_panels, false) \
 	X(composer_panel, false) \
 	X(toasts, false) \
-	X(copy_on_select, false)
+	X(copy_on_select, false) \
+	X(front_page, false)
 
 struct Theme {
 #define THEME_ROLE_FIELD(r) ThemeRole r;

@@ -15,6 +15,7 @@
 #include "ToolApproval.h"
 #include "Transcript.h"
 #include "ExitSummary.h"
+#include "FrontPage.h"
 #include "Picker.h"
 #include "Commands.h"
 #include "Recall.h"
@@ -2661,6 +2662,25 @@ class SessionWindow : public TopWindow {
 		if(!runtime_->Create(name, config_, id, error)) { message_ = CreateError(error); UpdateList(); return; }
 		UpdateList(id);
 	}
+public:
+	// The front page's accepted prompt: create the thread named after it, open it and send the
+	// text like a typed Ctrl-D would (Send keeps its own checks, so a missing key still pops up).
+	void SetInitialMessage(const String& text) {
+		auto guard = alive_;
+		PostCallback([this, guard, text] { if(guard->load()) StartThreadFromMessage(text); });
+	}
+	void StartThreadFromMessage(const String& text) {
+		String id, error;
+		if(!runtime_->Create(FrontPageThreadName(text), config_, id, error)) {
+			message_ = CreateError(error);
+			UpdateList();
+			return;
+		}
+		OpenSession(id);
+		composer_.Set(text);
+		Send();
+	}
+private:
 	void ImportSession() {
 		String id, error, existing = GetEnv("SWEAGENT_SESSION");
 		if(existing.IsEmpty()) { message_ = "Import: set SWEAGENT_SESSION to an existing session ID"; UpdateList(); return; }
@@ -3468,6 +3488,10 @@ GUI_APP_MAIN
 		SetExitCode(RunPickerTests() ? 0 : 1);
 		return;
 	}
+	if(FindArgument(arguments, "--test-front-page") >= 0) {
+		SetExitCode(RunFrontPageTests() ? 0 : 1);
+		return;
+	}
 	if(FindArgument(arguments, "--test-markdown") >= 0) {
 		SetExitCode(RunMarkdownGoldenTests() ? 0 : 1);
 		return;
@@ -3556,6 +3580,11 @@ GUI_APP_MAIN
 			SetModelCatalogNetwork(false); // the replay's model step reads its fake models file
 		if(start_flow && !RunStartFlowUi())
 			return;
+		// The kilo-style front page: a live launch (never a replay, never --session <id>) opens on
+		// the logo; an accepted prompt starts the thread whose first message the window then sends.
+		String front_prompt;
+		bool from_front = ActiveTheme().front_page && !sessions_replay && open_id.IsEmpty() &&
+		                  FindArgument(arguments, "--no-front-page") < 0 && RunFrontPageUi(front_prompt);
 		// The tools replay names its workspace in the approval popup, so both of its runs
 		// use the folder it gives in SWEAGENT_WORKSPACE.
 		// A replay keeps a workspace the caller names (and its catalog, see ReplayCatalog), so the exit
@@ -3569,6 +3598,7 @@ GUI_APP_MAIN
 		{
 			SessionWindow window(sessions_replay, work, viewport_replay, markdown_replay, thread_view_replay, tools_replay,
 			                     kilo_replay, open_id, composer_replay);
+			if(from_front) window.SetInitialMessage(front_prompt);
 			window.Run();
 			window.LastThread(last_id, last_name);
 		}

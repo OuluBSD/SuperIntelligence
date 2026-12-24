@@ -72,6 +72,10 @@ The golden test reads `examples/SweAgentTui/markdown-goldens` relative to the ch
 
 The **kilo** theme is the default frontend: the app starts with the truecolor values from the kilo 7.9.0 captures and the kilo widget set (message panels, picker panels, composer panel). `--theme noctium` reproduces the earlier palette-slot look exactly. An unknown or missing name prints the available themes and exits with code 2. Every replay variant names its theme explicitly, so no run depends on the binary's default; the noctium captures stay the reference only for noctium runs.
 
+## Front page (kilo's home)
+
+A theme whose table sets `front_page` (only kilo does) opens a live launch on the front page (`FrontPage.h/.cpp`, `--test-front-page` covers its name helper): the BZR block-letter logo (the exit-summary logo, in `exit_logo`) centered above a composer panel — an editable prompt line ("Enter starts a new thread · Esc opens the threads" below it) and the working directory along the bottom, as kilo shows its project path there. Typing appends to the prompt (Backspace edits; Enter or Ctrl-D accepts, never while empty); Enter creates the thread named after the first line of the prompt (trimmed, at most 32 cells with an ellipsis), opens it and sends the text like a typed Ctrl-D would — Send's own checks stay (a missing key still pops up). Esc leaves to the thread list without creating anything. Replays, `--session <id>` launches and `--no-front-page` skip it, so no capture comparison changes; noctium never shows it. The order on a fresh HOME is: the start flow's first-run popups, then the front page.
+
 ## Start flow (Task41)
 
 The normal UI starts with the noctium start flow before the session list. Each step is one `PopupBox` (`Popup.h`): a modal, frameless TopWindow with a bordered box, message lines and either a list of rows or one input row. ESC cancels, Up/Down move between rows, and Enter picks a row or accepts the input. All colors come from the theme roles `popup_bg`, `popup_border`, `popup_text`, `focus_bg`, `focus_text` and `input_text`; with a Null color, the TUI uses the terminal's default ink and paper.
