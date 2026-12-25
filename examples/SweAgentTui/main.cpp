@@ -3212,6 +3212,13 @@ public:
 		if(!runtime_->IsBrokerReady()) message_ = "Session broker unavailable; close the other owner";
 		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
 		if(!message_.IsEmpty()) UpdateFrontFooter();
+		// The front page's composer needs the same deferral: ShowFront ran above while the
+		// window did not exist yet, so its SetFocus went nowhere and the first typed characters
+		// landed as hotkeys ('l' opened the picker, 'c' the config popup).
+		{
+			auto guard = alive_;
+			PostCallback([this, guard] { if(guard->load() && front_ && !popup_open_) { composer_.SetFocus(); FocusChanged(false); } });
+		}
 		// --session <id>: open that thread directly (the exit summary prints this command).
 		if(!open_id.IsEmpty()) {
 			AgentSessionInfo info;
