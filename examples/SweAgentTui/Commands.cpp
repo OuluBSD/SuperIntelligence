@@ -75,7 +75,7 @@ static const CommandDef COMMANDS[] = {
 	{ CMD_MENUBAR, "Toggle the menu bar", "App", "Show or hide the menu bar under the title",
 	  { { K_ALT_M, "alt+m", CW_THREAD }, {} }, "/menubar", false, 0, true },
 	{ CMD_QUIT, "Quit", "App", "Leave SweAgentTui",
-	  { { K_F10, "f10", CW_ANY }, {} }, nullptr, false, 0, true },
+	  { { K_F10, "f10", CW_ANY }, {} }, "/quit", false, 0, true },
 };
 
 static const char *SECTIONS[] = { "Thread", "Prompt", "Agent", "View", "Threads", "App" };
@@ -116,6 +116,9 @@ int FindKeyCommand(dword key, int where, const Theme& theme)
 
 int FindSlashCommand(const String& name)
 {
+	// Special aliases first
+	if(name == "/exit") return CMD_QUIT;
+	
 	for(const CommandDef& c : COMMANDS)
 		if(c.slash && name == c.slash) return c.id;
 	return -1;
@@ -140,6 +143,8 @@ PickerSpec SlashSpec()
 	s.search = false;
 	for(const CommandDef& c : COMMANDS)
 		if(c.slash) s.items.Add(PickerItem(c.slash, c.description)).value = c.id;
+	// Add aliases (not in the command table's slash field)
+	s.items.Add(PickerItem("/exit", "Leave SweAgentTui")).value = CMD_QUIT;
 	return s;
 }
 
@@ -311,14 +316,14 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /unstash /stashes /menubar ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /unstash /stashes /menubar /quit /exit ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
-	                    FindSlashCommand("/exit") < 0 &&
+	                    FindSlashCommand("/quit") == CMD_QUIT && FindSlashCommand("/exit") == CMD_QUIT &&
 	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args &&
 	                    GetCommand(FindSlashCommand("/tag")).args,
-	                    "/help opens the palette, /new opens the front page, /rename and /tag take an argument");
+	                    "/help opens the palette, /new opens the front page, /quit and /exit quit, /rename and /tag take an argument");
 	// 4. The palette: the commands of the view in sections, their keys, no palette entry itself.
 	// There is one view now -- the thread view (the front page reports its panes too) -- and the
 	// Threads section holds the sessions picker and the move alone.
