@@ -2326,7 +2326,7 @@ class SessionWindow : public TopWindow {
 	// The slash popup follows the composer: "/" and a name without spaces.
 	void UpdateSlash() {
 		String text = ~composer_;
-		bool show = ActiveTheme().composer_panel && details_ && !shell_mode_ && composer_.HasFocus() &&
+		bool show = ActiveTheme().composer_panel && (details_ || front_) && !shell_mode_ && composer_.HasFocus() &&
 		            text.StartsWith("/") && text.FindFirstOf(" \t\n") < 0;
 		if(!show) { HideSlash(); return; }
 		Size cs = CellSize(), sz = GetSize();
@@ -3439,6 +3439,17 @@ public:
 				if(key == K_ESCAPE) { SetShellMode(false); return true; }
 				if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
 				if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
+			}
+			// Double Ctrl-D on an empty front-page input quits (kilo/composer_panel themes override Ctrl-D)
+			if(front_ && key == K_CTRL_D && String(~composer_).IsEmpty()) {
+				int64 now = ClockMs();
+				if(quit_armed_ && now - quit_armed_ < 3000)
+					Break();
+				else {
+					quit_armed_ = now;
+					status_.SetText("Press Ctrl-D again to quit");
+				}
+				return true;
 			}
 			// The newlines Enter no longer types (exact kilo bindings, Seppo 2026-12-25): Ctrl-J
 			// arrives as Ctrl|K_J from the decoder's C0 table -- the TUI backend numbers the
