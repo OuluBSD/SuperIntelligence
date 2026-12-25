@@ -180,7 +180,27 @@ String FindGitRoot(const String& dir)
 
 PopupSpec ThreadViewTipsSpec()
 {
-	// Text as in the capture (145557.806); every key exists here too.
+	// The composer-panel themes keep the focus in the prompt (Seppo, 2026-12-25), so their tips
+	// teach the scroll keys instead of the old focus walk; noctium keeps its captured text.
+	if(ActiveTheme().composer_panel) {
+		PopupSpec s;
+		s.id = "thread-view";
+		s.message = "This is the thread view:\n"
+		            "\n"
+		            "Tips:\n"
+		            "- Two panes: History (top) and Input (bottom); the prompt starts focused\n"
+		            "\n"
+		            "- Moving around:\n"
+		            "-   Alt-H focuses the conversation, ESC brings the focus back\n"
+		            "-   PgUp / PgDn scroll the history, Ctrl+End follows the newest message\n"
+		            "-\n"
+		            "- Typing:\n"
+		            "-   Enter sends your prompt, Ctrl-J or Ctrl-Enter adds a line\n"
+		            "-   'w' links a git repository (optional), 'n' renames the thread\n"
+		            "-   f4 returns to the front page";
+		s.rows << "OK" << "Don't show again";
+		return s;
+	}
 	PopupSpec s;
 	s.id = "thread-view";
 	s.message = "This is the thread view:\n"

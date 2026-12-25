@@ -74,7 +74,8 @@ PopupSpec PreferencesSpec(const AgentConfig& config, const TuiConfig& tui)
 	       << Bracket("Show reasoning in input pane while running", OnOff(tui.show_reasoning))
 	       << Bracket("Auto-prompt workspace setup when entering a thread", OnOff(tui.auto_workspace_prompt))
 	       << Bracket("Thread view default focus (input/history)", tui.default_focus == "history" ? "history" : "input")
-	       << Bracket("Text wrapping in frames", tui.text_wrapping);
+	       << Bracket("Text wrapping in frames", tui.text_wrapping)
+	       << Bracket("Show menu bar", OnOff(tui.menu_bar));
 	// Themes with message panels can show the time under each user message.
 	if(ActiveTheme().message_panels)
 		s.rows << Bracket("Show message times", OnOff(tui.show_message_times));
@@ -224,13 +225,19 @@ struct ConfigMenuRun {
 	void Preferences() {
 		for(;;) {
 			PopupResult r = Ask(PreferencesSpec(config, tui));
-			if(ActiveTheme().message_panels && r.choice >= 6) {
-				if(r.choice == 6) {
-					Question(tui.show_message_times, QuestionSpec("message-times", "Show the time under each message?",
-					                                              tui.show_message_times));
-					continue;
-				}
+			// Row 6 is the menu bar everywhere; the message-panel themes carry one more row
+			// behind it ("Show message times"), which shifts help-reset and Back by one.
+			bool panels = ActiveTheme().message_panels;
+			if(panels && r.choice == 7) {
+				Question(tui.show_message_times, QuestionSpec("message-times", "Show the time under each message?",
+				                                              tui.show_message_times));
+				continue;
+			}
+			if(panels && r.choice > 7)
 				r.choice--;
+			if(r.choice == 6) {
+				Question(tui.menu_bar, QuestionSpec("menu-bar", "Show the menu bar under the title?", tui.menu_bar));
+				continue;
 			}
 			switch(r.choice) {
 			case 0:
@@ -270,7 +277,7 @@ struct ConfigMenuRun {
 				}
 				break;
 			}
-			case 6:
+			case 7:
 				if(Ask(QuestionSpec("help-reset", "Show the help popups (new user experience) again?", false)).choice == 0 &&
 				   tui.dismissed_help.GetCount()) {
 					tui.dismissed_help.Clear();
@@ -420,7 +427,7 @@ bool RunConfigTests()
 		AgentConfig c;
 		TuiConfig t = LoadTuiConfig();
 		ok &= ConfigExpect(RequiresShellApproval(c) && t.audit_logging && !t.summarize_on_continue &&
-		             t.default_focus == "input" && t.text_wrapping == "word" && ReasoningEffortText(c.thinking_effort) == "default",
+		             t.default_focus == "input" && t.text_wrapping == "word" && !t.menu_bar && ReasoningEffortText(c.thinking_effort) == "default",
 		             "defaults: approvals on (mode confirm), audit on, effort default, focus input, word wrap");
 		RealizeDirectory(GetFileFolder(GetTuiConfigPath()));
 		SaveFile(GetTuiConfigPath(), "{\"dismissed_help\":[\"threads\"]}");
@@ -464,8 +471,8 @@ bool RunConfigTests()
 	             "Summarize dialogue when continuing threads [off]|Reasoning effort (low/medium/high) [medium]|"
 	             "Show reasoning in input pane while running [off]|Auto-prompt workspace setup when entering a thread [off]|"
 	             "Thread view default focus (input/history) [input]|Text wrapping in frames [word]|"
-	             "New user experience (help modals)|Back" && At(prefs, pane) == RectC(23, 21, 58, 12),
-	             "Preferences rows and box as captured (150656)");
+	             "Show menu bar [off]|New user experience (help modals)|Back" && At(prefs, pane) == RectC(23, 20, 58, 13),
+	             "Preferences rows and box (the menu bar row since Seppo's batch, 150656 otherwise)");
 	{
 		// SI-TEST C4: Home and End jump to the first and the last row of a menu that does not scroll.
 		PopupBox box(prefs);
@@ -508,8 +515,9 @@ bool RunConfigTests()
 	    .Pick(3).Pick(0)       // auto workspace: Yes
 	    .Pick(4).Pick(1)       // default focus: History
 	    .Pick(5).Pick(1)       // wrapping: Character
-	    .Pick(6).Pick(0)       // help modals: Yes (show again)
-	    .Pick(7)               // back
+	    .Pick(6).Pick(0)       // menu bar: Yes
+	    .Pick(7).Pick(0)       // help modals: Yes (show again)
+	    .Pick(8)               // back
 	    .Pick(2)               // configuration: Security
 	    .Pick(0).Pick(1)       // toggle both
 	    .Pick(2)               // back
@@ -519,7 +527,8 @@ bool RunConfigTests()
 	ok &= ConfigExpect(changed && walk.Done() && Join(trace, " ") ==
 	             "configuration:0 llm-config:1 model:60 llm-config:3 configuration:1 preferences:0 summarize:0 "
 	             "preferences:1 effort:2 preferences:2 show-reasoning:0 preferences:3 auto-workspace:0 preferences:4 "
-	             "default-focus:1 preferences:5 text-wrapping:1 preferences:6 help-reset:0 preferences:7 "
+	             "default-focus:1 preferences:5 text-wrapping:1 preferences:6 menu-bar:0 preferences:7 "
+	             "help-reset:0 preferences:8 "
 	             "configuration:2 security:0 security:1 security:2 configuration:3",
 	             "the walk visits every menu and row");
 	if(walk.shown.GetCount() > 6) {
@@ -534,8 +543,9 @@ bool RunConfigTests()
 	             "model, effort and approval mode are saved through AuthStore");
 	tui = LoadTuiConfig();
 	ok &= ConfigExpect(tui.summarize_on_continue && tui.show_reasoning && tui.auto_workspace_prompt &&
-	             tui.default_focus == "history" && tui.text_wrapping == "character" && !tui.audit_logging &&
-	             tui.dismissed_help.IsEmpty(), "preferences and audit logging are saved in sweagenttui.json");
+	             tui.default_focus == "history" && tui.text_wrapping == "character" && tui.menu_bar &&
+	             !tui.audit_logging && tui.dismissed_help.IsEmpty(),
+	             "preferences and audit logging are saved in sweagenttui.json");
 	ok &= ConfigExpect(walk.shown.Top().id == "configuration", "Back from Security returns to Configuration");
 
 	// Vendor change without a key: the key prompt, then the model step (no list: an input box).
@@ -595,23 +605,25 @@ bool RunConfigTests()
 	ok &= ConfigExpect(LoadFile(AuthStore::GetSettingsPath()).Find("FAKE") < 0 && LoadFile(GetTuiConfigPath()).Find("FAKE") < 0,
 	             "no key text in settings.yaml or sweagenttui.json");
 
-	// Message-panel themes add the "Show message times" row; Back slides down with it.
+	// Message-panel themes add the "Show message times" row behind the menu bar one; Back
+	// slides down with it.
 	{
 		SelectTheme("kilo");
 		AgentConfig kc;
 		TuiConfig kt; // pristine values: the walk above left its marks in tui
 		PopupSpec kprefs = PreferencesSpec(kc, kt);
 		ok &= ConfigExpect(kprefs.rows.GetCount() == prefs.rows.GetCount() + 1 &&
-		             kprefs.rows[6] == "Show message times [off]" && At(kprefs, pane) == RectC(23, 20, 58, 13),
-		             "message-panel themes insert Show message times between wrapping and help modals");
+		             kprefs.rows[6] == "Show menu bar [off]" && kprefs.rows[7] == "Show message times [off]" &&
+		             At(kprefs, pane) == RectC(23, 20, 58, 14),
+		             "message-panel themes insert Show message times behind the menu bar row");
 		ScriptedAnswers kwalk;
 		kwalk.Pick(1)         // configuration: Preferences
-		     .Pick(6).Pick(0) // the new row's yes/no question: Yes
-		     .Pick(8)         // back (now row 8)
+		     .Pick(7).Pick(0) // message times' yes/no question: Yes
+		     .Pick(9)         // back (now row 9)
 		     .Pick(3);        // configuration: Back
 		trace.Clear();
 		RunConfigMenu(kwalk.Runner(), &trace);
-		ok &= ConfigExpect(Join(trace, " ") == "configuration:1 preferences:6 message-times:0 preferences:8 configuration:3" &&
+		ok &= ConfigExpect(Join(trace, " ") == "configuration:1 preferences:7 message-times:0 preferences:9 configuration:3" &&
 		             LoadTuiConfig().show_message_times,
 		             "the kilo row asks its question, saves the answer and leaves through the moved Back");
 		SelectTheme("noctium");

@@ -768,6 +768,7 @@ public:
 	// no limit (1 << 20) before the first layout.
 	int TextColumns() const { return cx > 0 ? cx / max(1, CellSize().cx) : 1 << 20; }
 	void PageUpView() { sb.PrevPage(); }
+	void PageDownView() { sb.NextPage(); }
 	// The scroll bar one cell wide, as the TUI skin makes it, so that the scroll overlay covers
 	// it in GUI builds too (and the mouse still drags it under the overlay).
 	void CellScrollBar() {
@@ -1051,9 +1052,17 @@ static bool RunComposerWorkflowTests()
 	            edit.GetEditPos().cursor == saved.edit_pos.cursor,
 	            "draft restoration preserves multiline text and cursor across resize and re-entry");
 	const Theme& theme = ActiveTheme();
-	ok &= Check(FindKeyCommand(K_F5, CW_INPUT, theme) == CMD_SEND && FindKeyCommand(K_F6, CW_HISTORY, theme) == CMD_STOP &&
-	            FindKeyCommand(K_SHIFT_TAB, CW_HISTORY, theme) == CMD_FOCUS_INPUT,
-	            "the command table maps send, stop and focus in a thread");
+	ok &= Check(FindKeyCommand(K_F5, CW_INPUT, theme) == CMD_SEND && FindKeyCommand(K_F6, CW_HISTORY, theme) == CMD_STOP,
+	            "the command table maps send and stop in a thread");
+	// The focus commands are noctium's now -- the composer-panel themes keep the focus in the
+	// prompt -- so their mapping is checked under noctium explicitly, whatever the running theme.
+	{
+		String old_theme = ActiveThemeName();
+		SelectTheme("noctium");
+		bool focus_mapped = FindKeyCommand(K_SHIFT_TAB, CW_HISTORY, ActiveTheme()) == CMD_FOCUS_INPUT;
+		SelectTheme(old_theme);
+		ok &= Check(focus_mapped, "noctium still focuses the Input pane with shift+tab");
+	}
 	ok &= Check(IsModifierKey(K_CTRL_KEY | K_CTRL) && IsModifierKey(K_SHIFT_KEY | K_SHIFT) && IsModifierKey(K_ALT_KEY) &&
 	            IsModifierKey(K_CTRL_KEY | K_KEYUP) && !IsModifierKey(K_CTRL_D) && !IsModifierKey('!') && !IsModifierKey(K_F6),
 	            "the fake clock skips pure modifier keys (Task78)");
@@ -1484,12 +1493,6 @@ public:
 	// first line one pixel down and scrolls to fit two more pixels than its lines, so the pane
 	// is two rows and two pixels high and this frame covers those pixels on the mode line.
 	ComposerFrame() { IgnoreMouse(); NoWantFocus(); Transparent(); }
-	// The front page's box floats on the dark screen instead of hanging under the status bar:
-	// the full-width paper strips (the padding row above the edit, the band behind the mode
-	// line) become floating bars there, so with the look on they are not painted -- every row
-	// keeps only its margins, wall cells and the edit's own paper.
-	bool front_look_ = false;
-	void FrontLook(bool on) { if(front_look_ != on) { front_look_ = on; Refresh(); } }
 	// The margins and the edge: kilo paints them in the screen color (154603.313).
 	void Margin(Draw& w, Size sz) {
 		PaintRoleBackground(w, sz, ActiveTheme().composer_screen);
@@ -1525,7 +1528,11 @@ public:
 				w.DrawRect(3 * cs.cx, y * cs.cy, 2 * cs.cx, cs.cy, paper);
 				w.DrawRect((cols - 3) * cs.cx, y * cs.cy, cs.cx, cs.cy, paper);
 			}
-			else if(!front_look_) // the floating box keeps the screen colour between its walls
+			else
+				// The rows outside the edit (the padding row, the mode line) keep the paper
+				// between the walls in both looks -- but only between them: the margins stay
+				// the screen colour, so the front page's box still floats on the dark screen
+				// (Seppo, 2026-12-25: the black gaps above "Ask anything" went first).
 				w.DrawRect(3 * cs.cx, y * cs.cy, (cols - 5) * cs.cx, cs.cy, paper);
 		}
 		int y = (rows - 2) * cs.cy, x = 5 * cs.cx;
@@ -1650,11 +1657,23 @@ public:
 		Size cs = CellSize();
 		int cx = GetSize().cx / cs.cx, cy = GetSize().cy / cs.cy;
 		const ThemeRole& logo_role = IsNull(t.exit_logo.color) ? t.popup_text : t.exit_logo;
+		// Twice the size (Seppo, 2026-12-25): every glyph cell doubled sideways, every row
+		// repeated below it. The exit summary keeps the small one -- this is the front page's.
 		Vector<String> logo = BzrLogo();
-		int lx = max(0, (cx - 14) / 2), ly = max(1, cy / 3 - 3);
-		for(int i = 0; i < logo.GetCount(); i++)
-			w.DrawText(lx * cs.cx, (ly + i) * cs.cy, ToUnicode(logo[i], CHARSET_UTF8),
-			           logo_role.Apply(Monospace()), logo_role.Ink(SColorText()));
+		int lw = 0;
+		Vector<WString> wide;
+		for(const String& l : logo) {
+			WString ws = ToUnicode(l, CHARSET_UTF8);
+			WString big;
+			for(int i = 0; i < ws.GetCount(); i++) big << ws[i] << ws[i];
+			wide.Add(big);
+			lw = max(lw, big.GetCount());
+		}
+		int lx = max(0, (cx - lw) / 2), ly = max(1, cy / 3 - 6);
+		for(int i = 0; i < wide.GetCount(); i++) {
+			w.DrawText(lx * cs.cx, (ly + 2 * i) * cs.cy, wide[i], logo_role.Apply(Monospace()), logo_role.Ink(SColorText()));
+			w.DrawText(lx * cs.cx, (ly + 2 * i + 1) * cs.cy, wide[i], logo_role.Apply(Monospace()), logo_role.Ink(SColorText()));
+		}
 		if(cx > 24) {
 			const ThemeRole& muted = IsNull(t.picker_muted.color) ? t.popup_text : t.picker_muted;
 			w.DrawText(cs.cx, (cy - 1) * cs.cy, ToUnicode(GetCurrentDirectory().Left(cx - 2), CHARSET_UTF8),
@@ -1664,11 +1683,13 @@ public:
 };
 
 // The commands the pre-session screen answers to: send (which creates the thread), the front
-// page itself (a no-op refresh), config, the agent mode, quit, the palette, and switching to an
-// existing thread. Everything else needs a thread.
+// page itself (a no-op refresh), config, the agent mode, quit, the palette, switching to an
+// existing thread, and the menu bar toggle (the bar shows on both screens). Everything else
+// needs a thread.
 static bool FrontPageCommand(int id) {
 	switch(id) {
-	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE: case CMD_SESSIONS:
+	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
+	case CMD_SESSIONS: case CMD_MENUBAR:
 		return true;
 	}
 	return false;
@@ -1686,7 +1707,7 @@ class SessionWindow : public TopWindow {
 	bool leader_ = false; // the ctrl+x chord is waiting for its follow-up key (kilo's <leader>)
 	int64 quit_armed_ = 0; // ClockMs of the first Ctrl-D on an empty input (a second one quits)
 	NoctiumScrollOverlay history_scroll_;
-	NoctiumBar status_, header_, navigation_;
+	NoctiumBar status_, header_, navigation_, menu_bar_;
 	VectorMap<String, bool> saw_running_, completed_;
 	VectorMap<String, SessionDraft> drafts_;
 	VectorMap<String, TextCtrl::EditPos> view_positions_;
@@ -1836,6 +1857,8 @@ class SessionWindow : public TopWindow {
 		AuthStore::LoadSettings(before, error);
 		RunConfigMenu([this](const PopupSpec& spec) { return ShowPopup(spec); });
 		prefs_ = LoadTuiConfig();
+		UpdateMenuBar(); // the preferences can toggle the menu bar itself
+		Layout();
 		AuthStore::LoadSettings(after, error);
 		if(!fake_) { // fake-provider replays keep their fake endpoint and model
 			config_.provider_endpoint = after.provider_endpoint;
@@ -2293,7 +2316,12 @@ class SessionWindow : public TopWindow {
 		composer_.Set(String());
 		TextCtrl::EditPos empty;
 		composer_.SetEditPos(empty);
+		SyncComposerHeight();
 	}
+	// The Input pane's height follows the prompt's lines (the theme caps them): whatever changed
+	// the text outside a keystroke -- a stash restore, the prompt history, a cleared draft --
+	// re-runs the layout so the box shrinks with it. Typing itself syncs through the key hook.
+	void SyncComposerHeight() { if(ActiveTheme().composer_panel && !popup_open_) Layout(); }
 	// Enter on a command: a command with an argument is pre-filled ("/rename "), others run.
 	void PickSlash(int item) {
 		const PickerSpec& spec = slash_.GetSpec();
@@ -2343,9 +2371,15 @@ class SessionWindow : public TopWindow {
 				return true;
 			}
 			if(IsSessionBusy()) { RejectBusy(BUSY_SEND_TEXT); return true; }
-			// With the input focused and empty, a second Ctrl-D within 3 s quits -- the exit
-			// chord Seppo picked now that sending is Ctrl-D and Enter types normally. Replays
-			// (fake sessions) keep sending empty drafts as before.
+			// The composer-panel themes keep kilo's rule exactly (Seppo, 2026-12-25): Enter
+			// submits and an empty prompt stays -- nothing to arm, quitting is f10. Noctium
+			// keeps its own chord: with the input focused and empty, a second Ctrl-D within
+			// 3 s quits. Replays (fake sessions) send empty drafts as they always did.
+			if(ActiveTheme().composer_panel) {
+				if(String(~composer_).IsEmpty()) return true; // the empty prompt stays put
+				Send();
+				return true;
+			}
 			if(!fake_ && String(~composer_).IsEmpty() && composer_.HasFocus()) {
 				int64 now = ClockMs();
 				if(quit_armed_ && now - quit_armed_ < 3000)
@@ -2420,8 +2454,16 @@ class SessionWindow : public TopWindow {
 		}
 		case CMD_STASH_LIST: ShowStash(); return true;
 		case CMD_PAGE_UP: transcript_.PageUpView(); UpdateSelectedStatus(); return true;
+		case CMD_PAGE_DOWN: transcript_.PageDownView(); UpdateSelectedStatus(); return true;
 		case CMD_END: transcript_.EndView(); UpdateSelectedStatus(); return true;
 		case CMD_SESSIONS: ShowSessions(); return true;
+		case CMD_MENUBAR:
+			prefs_.menu_bar = !prefs_.menu_bar;
+			if(!SaveTuiConfig(prefs_)) ShowPopup(ErrorSpec("failed to write " + GetTuiConfigPath()));
+			UpdateMenuBar();
+			Layout();
+			ShowToast(prefs_.menu_bar ? "Menu bar shown -- alt+1..6 opens a menu" : "Menu bar hidden");
+			return true;
 		case CMD_QUIT: Break(); return true;
 		}
 		return false;
@@ -2446,6 +2488,7 @@ class SessionWindow : public TopWindow {
 		composer_.SetCursor(dir < 0 ? 0 : composer_.GetLength());
 		SetShellMode(shells && e.shell);
 		UpdateSelectedStatus();
+		SyncComposerHeight();
 		return true;
 	}
 	void ResetHistory() { int i = browse_.Find(selected_id_); if(i >= 0) browse_[i].Reset(); }
@@ -2456,6 +2499,7 @@ class SessionWindow : public TopWindow {
 		composer_.SetCursor(composer_.GetLength());
 		ResetHistory();
 		if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
+		SyncComposerHeight();
 	}
 	// ctrl+s: the draft goes to the stash (Recall()) and the input is cleared.
 	void StashDraft() {
@@ -2497,6 +2541,29 @@ class SessionWindow : public TopWindow {
 			if(Recall().Take(index, e)) RestoreDraft(e.text);
 			return;
 		}
+	}
+	// The menu bar (Seppo, 2026-12-25): hidden by default like kilo, toggled with alt+m,
+	// /menubar or the preferences and kept in sweagenttui.json. While it shows, its sections
+	// carry their numbers and alt+1..6 opens the nth as a picker of the section's commands.
+	void UpdateMenuBar() {
+		if(!prefs_.menu_bar) { menu_bar_.Hide(); return; }
+		Vector<String> sections = MenuSections(), seg;
+		for(int i = 0; i < sections.GetCount(); i++) {
+			seg.Add(Format(" %d ", i + 1));
+			seg.Add(sections[i] + (i + 1 < sections.GetCount() ? "   " : String()));
+		}
+		menu_bar_.Segments(seg, String());
+		menu_bar_.Show();
+	}
+	void ShowMenu(int section) {
+		HideSlash();
+		Ptr<Ctrl> focus = GetFocusCtrl(); // as the palette: the focus goes back where it was
+		popup_open_ = true;
+		PickerResult r = RunPicker(MenuSectionSpec(MenuSections()[section], CW_THREAD, ActiveTheme()));
+		popup_open_ = false;
+		if(focus) focus->SetFocus();
+		else if(details_) composer_.SetFocus();
+		if(r.item >= 0) { NoteCommandUse(r.value); RunCommand(r.value); }
 	}
 	// ctrl+p, /help (themes with picker_panels): every command of this view with its keys; the
 	// picked one runs where the focus was.
@@ -2724,7 +2791,7 @@ class SessionWindow : public TopWindow {
 		busy_note_.Clear(); shell_mode_ = false; message_.Clear();
 		if(ActiveTheme().front_page) front_panel_.Show();
 		composer_.Show();
-		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(true); composer_frame_.Show(); }
+		if(ActiveTheme().composer_panel) composer_frame_.Show();
 		UpdateFrontFooter();
 		composer_.Set(String());
 		composer_.GhostHint(ActiveTheme().composer_panel ? ComposerIdleHint() : String());
@@ -2817,7 +2884,7 @@ private:
 			known_tool_calls_.GetAdd(info.id) = ConversationProgress(snapshot, false).tool_calls;
 		}
 		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
-		if(ActiveTheme().composer_panel) { composer_frame_.FrontLook(false); composer_frame_.Show(); }
+		if(ActiveTheme().composer_panel) composer_frame_.Show();
 		shell_mode_ = false;
 		int draft = drafts_.Find(info.id);
 		SessionDraft initial_draft;
@@ -2834,11 +2901,16 @@ private:
 		int follow = view_follow_.Find(info.id);
 		if(saved >= 0 && follow >= 0 && !view_follow_[follow])
 			transcript_.RestoreView(view_positions_[saved]);
-		if(draft >= 0 ? !drafts_[draft].composer_focus : prefs_.default_focus == "history")
+		// The composer-panel themes keep the focus in the prompt (Seppo, 2026-12-25): the
+		// history is not focusable there and scrolls under it (pgup/pgdn, ctrl+end). Noctium
+		// keeps its own rule -- the stored preference picks the pane.
+		if(ActiveTheme().composer_panel)
+			composer_.SetFocus();
+		else if(draft >= 0 ? !drafts_[draft].composer_focus : prefs_.default_focus == "history")
 			transcript_.SetFocus();
 		else
 			composer_.SetFocus();
-		UpdateNavigation(transcript_.HasFocus());
+		UpdateNavigation(!ActiveTheme().composer_panel && transcript_.HasFocus());
 		UpdateStatus(info);
 		Layout(); // the thread view's composer returns from the front page's centred one
 		bool tips = !tips_shown_ && !IsHelpDismissed(THREAD_VIEW_HELP);
@@ -3081,12 +3153,25 @@ public:
 		TopWindow::Layout();
 		Size cs = CellSize(), sz = GetSize();
 		int row = max(1, cs.cy), label_y = max(row, sz.cy - 7 * row);
+		// The Input pane grows with the prompt's lines, up to the theme's cap (Seppo,
+		// 2026-12-25). In the conversation the grown rows push the input bar and the composer
+		// up, so the history gives them room; the two-row baseline keeps the old geometry.
+		const Theme& lt = ActiveTheme();
+		int edit_rows = 2;
+		if(lt.composer_panel && !front_) {
+			edit_rows = Clamp(composer_.GetLineCount(), 2, max(2, lt.composer_max_lines));
+			label_y = max(row, label_y - (edit_rows - 2) * row);
+		}
+		// The menu bar (Seppo, 2026-12-25) takes the row under the title when enabled; the
+		// panes below it slide down by that row.
+		int mb = menu_bar_.IsVisible() ? row : 0;
 		header_.SetRect(0, 0, sz.cx, row);
-		transcript_.SetRect(0, row, sz.cx, max(row, label_y - row));
+		menu_bar_.SetRect(0, row, sz.cx, row);
+		transcript_.SetRect(0, row + mb, sz.cx, max(row, label_y - row - mb));
 		// The front page's panel spans the window behind the centred composer (minus the bottom
 		// bar, which it would paint over); in other states it stays out of the way entirely.
-		front_panel_.SetRect(0, 0, sz.cx, front_ ? max(row, sz.cy - row) : max(row, label_y - row));
-		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row, cs.cx, max(row, label_y - row));
+		front_panel_.SetRect(0, 0, sz.cx, front_ ? max(row, sz.cy - row) : max(row, label_y - row - mb));
+		history_scroll_.SetRect(max(0, sz.cx - cs.cx), row + mb, cs.cx, max(row, label_y - row - mb));
 		history_scroll_.Refresh();
 		status_.SetRect(0, label_y, sz.cx, row);
 		if(ActiveTheme().composer_panel) {
@@ -3095,17 +3180,28 @@ public:
 			// the same box insets one seventh of the width per side and centres itself both
 			// ways instead of hanging at the bottom.
 			if(front_) {
+				// The centred box grows up from its five rows with the prompt's lines, to the
+				// front page's own cap.
+				int erows = Clamp(composer_.GetLineCount(), 2, max(2, lt.front_composer_max_lines));
 				int m = max(2, (sz.cx / max(1, cs.cx) + 3) / 7);
 				int fw = max(24 * cs.cx, sz.cx - 2 * m * cs.cx);
-				int fh = 5 * row;
-				composer_frame_.SetRect((sz.cx - fw) / 2, max(row, (sz.cy - fh) / 2), fw, fh);
+				int fh = (erows + 3) * row;
+				// Snap the centring to whole cells: a half-cell origin desynchronises the
+				// frame's row bookkeeping from the cell grid, and the frame's paper fill
+				// then lands on the edit's rows instead of its own (Seppo, 2026-12-25).
+				int fx = ((sz.cx - fw) / 2 / max(1, cs.cx)) * cs.cx;
+				int fy = max(row, (((sz.cy - fh) / 2) / max(1, row)) * row);
+				composer_frame_.SetRect(fx, fy, fw, fh);
+				// One row below the padding, exactly like the thread view's edit relative
+				// to its frame: the frame paints its text rows starting at row 1, so any
+				// other offset leaves an unpainted row above the prompt (Seppo, 2026-12-25).
 				composer_.SetRect(composer_frame_.GetRect().left + 5 * cs.cx,
-				                  composer_frame_.GetRect().top + 2 * row,
-				                  max(cs.cx, fw - 8 * cs.cx), 2 * row + 2);
+				                  composer_frame_.GetRect().top + row,
+				                  max(cs.cx, fw - 8 * cs.cx), erows * row + 2);
 			}
 			else {
 				composer_frame_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
-				composer_.SetRect(5 * cs.cx, label_y + 2 * row, max(cs.cx, sz.cx - 8 * cs.cx), 2 * row + 2);
+				composer_.SetRect(5 * cs.cx, label_y + 2 * row, max(cs.cx, sz.cx - 8 * cs.cx), edit_rows * row + 2);
 			}
 			if(slash_.IsVisible()) UpdateSlash();
 		}
@@ -3129,6 +3225,8 @@ public:
 		status_.Endcap();
 		navigation_.Roles(theme.nav_bg, theme.nav_text);
 		navigation_.ShortcutColors(theme.nav_key);
+		menu_bar_.Roles(theme.nav_bg, theme.nav_text);
+		menu_bar_.ShortcutColors(theme.nav_key);
 		transcript_.TerminalDefaultPaper();
 		composer_.TerminalDefaultPaper();
 		composer_.InkRole(theme.composer_text);
@@ -3157,11 +3255,13 @@ public:
 		header_.SetText("Thread: SweAgent");
 		UpdateNavigation(false);
 		Add(header_); Add(navigation_);
+		Add(menu_bar_); menu_bar_.Hide(); // the preference decides when it shows (UpdateMenuBar)
 		history_scroll_.Attach(transcript_); Add(history_scroll_);
 		Add(slash_); slash_.Hide();
 		Add(toast_); toast_.Hide();
 		String error;
 		prefs_ = LoadTuiConfig();
+		UpdateMenuBar();
 		if(fake_) SetModelCatalogNetwork(false); // replays read only the fake models file
 		if(!fake_) AuthStore::LoadSettings(config_, error);
 		if(!work.IsEmpty()) config_.workspace_dir = work;
@@ -3262,6 +3362,11 @@ public:
 			leader_ = true;
 			return true;
 		}
+		// The menu bar's sections while it shows: alt+1..6 opens the nth menu (Seppo, 2026-12-25).
+		if(prefs_.menu_bar && key >= (dword)K_ALT_1 && key <= (dword)K_ALT_6) {
+			ShowMenu((int)(key - (dword)K_ALT_1));
+			return true;
+		}
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and
 		// "/name args" on Enter take their keys before the command table. The front page has
 		// the same composer, so it takes these keys too.
@@ -3276,6 +3381,17 @@ public:
 				if(key == K_ENTER || key == K_CTRL_D) { RunShellCommand(); return true; }
 				if(key == K_BACKSPACE && String(~composer_).IsEmpty()) { SetShellMode(false); return true; }
 			}
+			// The newlines Enter no longer types (exact kilo bindings, Seppo 2026-12-25): Ctrl-J
+			// arrives as Ctrl|K_J from the decoder's C0 table -- the TUI backend numbers the
+			// letters as enumerators, not ASCII -- and Ctrl-Enter as Ctrl|K_ENTER where the
+			// terminal can tell them apart at all.
+			if(key == (dword)K_CTRL_J || key == (dword)K_CTRL_ENTER) {
+				int pos = composer_.GetCursor();
+				composer_.Insert(pos, "\n");
+				composer_.SetCursor(pos + 1);
+				SyncComposerHeight();
+				return true;
+			}
 			// The idle hint doubles as kilo's placeholder: Right writes it into the empty edit.
 			if(key == K_RIGHT && !shell_mode_ && String(~composer_).IsEmpty()) {
 				String hint = ComposerIdleHint();
@@ -3285,7 +3401,7 @@ public:
 			}
 			if((key == K_ENTER || key == K_CTRL_D) && RunCommandLine()) return true;
 			auto guard = alive_; // after the composer has the key
-			PostCallback([this, guard] { if(guard->load()) UpdateSlash(); });
+			PostCallback([this, guard] { if(guard->load()) { UpdateSlash(); SyncComposerHeight(); } });
 		}
 		// A key on the front page dismisses the footer's error message, as it always did.
 		if(!details_ && key != K_F10 && !message_.IsEmpty()) { message_.Clear(); UpdateFrontFooter(); }
@@ -3516,7 +3632,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes /menubar ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");

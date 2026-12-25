@@ -5,8 +5,12 @@ namespace Upp {
 
 // The table order is the slash popup's order; the palette lists by SECTIONS, then table order.
 static const CommandDef COMMANDS[] = {
+	// Exact kilo bindings (Seppo, 2026-12-25): Enter submits in the composer-panel themes;
+	// noctium keeps Ctrl-D; F5 sends in both. The newlines Enter no longer types come as
+	// Ctrl-J / Ctrl-Enter -- those are composer keys, not commands (main.cpp inserts them).
 	{ CMD_SEND, "Send", "Thread", "Send the message",
-	  { { K_CTRL_D, "ctrl+d", CW_THREAD }, { K_F5, "f5", CW_THREAD } }, nullptr, false, 0, true },
+	  { { K_ENTER, "enter", CW_THREAD, 1 }, { K_F5, "f5", CW_THREAD }, { K_CTRL_D, "ctrl+d", CW_THREAD, 2 } },
+	  nullptr, false, 0, true },
 	{ CMD_STOP, "Interrupt", "Thread", "Stop the running request",
 	  { { K_F6, "f6", CW_THREAD }, {} }, nullptr, false, 0, true },
 	{ CMD_COMPACT, "Compact the conversation", "Thread", "Summarize the conversation; the summary starts a new context",
@@ -29,16 +33,24 @@ static const CommandDef COMMANDS[] = {
 	  { { K_TAB, "tab", CW_THREAD }, {} }, nullptr, false, CN_COMPOSER, true },
 	{ CMD_SHELL, "Shell mode", "Agent", "Run a command in the workspace (empty input)",
 	  { { '!', "!", CW_INPUT }, {} }, nullptr, false, CN_COMPOSER, true },
+	// History is focusable in every theme (Seppo, 2026-12-25); the keys differ. Noctium walks
+	// with 'i'/shift+tab/esc-in-input; kilo reaches it with alt+h and ESC brings the focus back
+	// to the prompt -- the way out matters more than the way in.
 	{ CMD_FOCUS_INPUT, "Focus the input", "View", "Input pane",
-	  { { 'i', "i", CW_HISTORY }, { K_SHIFT_TAB, "shift+tab", CW_THREAD } }, nullptr, false, 0, true },
+	  { { 'i', "i", CW_HISTORY, 2 }, { K_SHIFT_TAB, "shift+tab", CW_THREAD, 2 }, { K_ESCAPE, "esc", CW_HISTORY, 1 } },
+	  nullptr, false, 0, true },
 	{ CMD_FOCUS_HISTORY, "Focus the history", "View", "History pane",
-	  { { K_ESCAPE, "esc", CW_INPUT }, {} }, nullptr, false, 0, true },
+	  { { K_ESCAPE, "esc", CW_INPUT, 2 }, { K_ALT_H, "alt+h", CW_THREAD, 1 }, {} }, nullptr, false, 0, true },
 	{ CMD_BLOCK, "Open or close a block", "View", "The block at the History cursor",
 	  { { 'e', "e", CW_HISTORY }, {} }, nullptr, false, CN_BLOCKS, true },
+	// The prompt keeps the focus in the composer-panel themes, so the history scrolls under it:
+	// pgup/pgdn step a page while the Input is focused, ctrl+end follows the newest message.
 	{ CMD_PAGE_UP, "Page up", "View", "Scroll the history up",
-	  { { K_F7, "f7", CW_THREAD }, {} }, nullptr, false, 0, true },
+	  { { K_F7, "f7", CW_THREAD }, { K_PAGEUP, "pgup", CW_INPUT } }, nullptr, false, 0, true },
+	{ CMD_PAGE_DOWN, "Page down", "View", "Scroll the history down",
+	  { { K_PAGEDOWN, "pgdn", CW_INPUT }, {} }, nullptr, false, 0, true },
 	{ CMD_END, "Jump to the end", "View", "Follow the newest message",
-	  { { K_F8, "f8", CW_THREAD }, {} }, nullptr, false, 0, true },
+	  { { K_F8, "f8", CW_THREAD }, { K_CTRL_END, "ctrl+end", CW_INPUT } }, nullptr, false, 0, true },
 	{ CMD_HISTORY_PREV, "Previous prompt", "Prompt", "An earlier prompt of this thread (from an empty input)",
 	  { { K_UP, "up", CW_INPUT }, {} }, nullptr, false, 0, true },
 	{ CMD_HISTORY_NEXT, "Next prompt", "Prompt", "Back towards the newest prompt and the empty input",
@@ -56,6 +68,10 @@ static const CommandDef COMMANDS[] = {
 	  { { 'l', "l", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, CN_PICKERS, true },
 	{ CMD_MOVE, "Move the thread", "Threads", "Move it to another workspace folder",
 	  { { 'm', "m", CW_HISTORY | CW_OTHER }, {} }, nullptr, false, 0, true },
+	// The menu bar itself (Seppo, 2026-12-25): hidden by default like kilo, toggled here, with
+	// /menubar or in the preferences; while it shows, alt+1..6 opens its sections.
+	{ CMD_MENUBAR, "Toggle the menu bar", "App", "Show or hide the menu bar under the title",
+	  { { K_ALT_M, "alt+m", CW_THREAD }, {} }, "/menubar", false, 0, true },
 	{ CMD_QUIT, "Quit", "App", "Leave SweAgentTui",
 	  { { K_F10, "f10", CW_ANY }, {} }, nullptr, false, 0, true },
 };
@@ -79,12 +95,19 @@ bool CommandAvailable(const CommandDef& c, const Theme& theme)
 	       (!(c.needs & CN_BLOCKS) || theme.collapsible_blocks);
 }
 
+// A key belongs to the pressed theme when its panel slot is 0 (any), 1 (composer-panel themes
+// only) or 2 (the others only).
+static bool KeyInTheme(const CommandKey& k, const Theme& theme)
+{
+	return !k.panel || (k.panel == 1) == theme.composer_panel;
+}
+
 int FindKeyCommand(dword key, int where, const Theme& theme)
 {
 	if(!key) return -1;
 	for(const CommandDef& c : COMMANDS)
 		for(const CommandKey& k : c.keys)
-			if(k.key == key && (k.where & where) && CommandAvailable(c, theme))
+			if(k.key == key && (k.where & where) && CommandAvailable(c, theme) && KeyInTheme(k, theme))
 				return c.id;
 	return -1;
 }
@@ -96,11 +119,11 @@ int FindSlashCommand(const String& name)
 	return -1;
 }
 
-String CommandKeyText(const CommandDef& c, int view)
+String CommandKeyText(const CommandDef& c, int view, const Theme& theme)
 {
 	String out;
 	for(const CommandKey& k : c.keys)
-		if(k.key && (k.where & view)) {
+		if(k.key && (k.where & view) && KeyInTheme(k, theme)) {
 			if(out.GetCount()) out << ", ";
 			out << k.name;
 		}
@@ -115,6 +138,31 @@ PickerSpec SlashSpec()
 	s.search = false;
 	for(const CommandDef& c : COMMANDS)
 		if(c.slash) s.items.Add(PickerItem(c.slash, c.description)).value = c.id;
+	return s;
+}
+
+Vector<String> MenuSections()
+{
+	Vector<String> out;
+	for(const char *s : SECTIONS) out.Add(s);
+	return out;
+}
+
+PickerSpec MenuSectionSpec(const String& section, int view, const Theme& theme)
+{
+	PickerSpec s;
+	s.id = "menu-" + ToLower(section);
+	s.title = section;
+	for(const CommandDef& c : COMMANDS) {
+		if(!c.listed || !CommandAvailable(c, theme) || strcmp(c.section, ~section)) continue;
+		String keys = CommandKeyText(c, view, theme);
+		bool slash = c.slash && (view & CW_THREAD); // slash names are typed in the composer
+		if(keys.IsEmpty() && !slash) continue;      // nothing of it works in this view
+		PickerItem& it = s.items.Add(PickerItem(c.title, slash ? String(c.slash) : String()));
+		it.shortcut = keys;
+		it.keywords = c.description;
+		it.value = c.id;
+	}
 	return s;
 }
 
@@ -136,7 +184,7 @@ PickerSpec CommandPaletteSpec(int view, const Theme& theme, bool recent)
 	for(const char *section : SECTIONS)
 		for(const CommandDef& c : COMMANDS) {
 			if(!c.listed || !CommandAvailable(c, theme) || strcmp(c.section, section)) continue;
-			String keys = CommandKeyText(c, view);
+			String keys = CommandKeyText(c, view, theme);
 			bool slash = c.slash && (view & CW_THREAD); // slash names are typed in the composer
 			if(keys.IsEmpty() && !slash) continue;      // nothing of it works in this view
 			PickerItem& it = s.items.Add(PickerItem(c.title, slash ? String(c.slash) : String(), c.section));
@@ -196,8 +244,8 @@ bool RunCommandTests()
 	for(const Theme *t : { &noctium, &kilo })
 		for(int a = 0; a < CommandCount(); a++)
 			for(int b = a; b < CommandCount(); b++)
-				for(int ka = 0; ka < 2; ka++)
-					for(int kb = 0; kb < 2; kb++) {
+				for(int ka = 0; ka < 3; ka++)
+					for(int kb = 0; kb < 3; kb++) {
 						const CommandKey& x = COMMANDS[a].keys[ka];
 						const CommandKey& y = COMMANDS[b].keys[kb];
 						if((a != b || ka != kb) && x.key && x.key == y.key && (x.where & y.where) &&
@@ -214,7 +262,12 @@ bool RunCommandTests()
 		{ K_ESCAPE, CW_INPUT, &noctium, CMD_FOCUS_HISTORY, "esc in the Input pane" },
 		{ 'i', CW_HISTORY, &noctium, CMD_FOCUS_INPUT, "i" }, { 'n', CW_HISTORY, &noctium, CMD_RENAME, "n in the History pane" },
 		{ 'w', CW_HISTORY, &noctium, CMD_WORKSPACE, "w" }, { 'e', CW_HISTORY, &kilo, CMD_BLOCK, "e with collapsible blocks" },
-		{ K_CTRL_D, CW_INPUT, &noctium, CMD_SEND, "ctrl+d" }, { K_F5, CW_HISTORY, &noctium, CMD_SEND, "f5" },
+		{ K_CTRL_D, CW_INPUT, &noctium, CMD_SEND, "noctium: ctrl+d sends" }, { K_F5, CW_HISTORY, &noctium, CMD_SEND, "f5" },
+		// The exact kilo bindings (Seppo, 2026-12-25): Enter submits in the composer-panel
+		// themes, where Ctrl-D stopped being send; noctium's Enter stays text.
+		{ K_ENTER, CW_INPUT, &kilo, CMD_SEND, "kilo: enter sends" },
+		{ K_ENTER, CW_INPUT, &noctium, -1, "noctium: enter types a line" },
+		{ K_CTRL_D, CW_INPUT, &kilo, -1, "kilo: ctrl+d is not send anymore" },
 		{ K_F6, CW_INPUT, &noctium, CMD_STOP, "f6" }, { K_SHIFT_TAB, CW_HISTORY, &noctium, CMD_FOCUS_INPUT, "shift+tab" },
 		{ K_F4, CW_INPUT, &noctium, CMD_FRONT, "f4: the front page" }, { K_F7, CW_INPUT, &noctium, CMD_PAGE_UP, "f7 in a thread" },
 		{ K_F8, CW_HISTORY, &noctium, CMD_END, "f8 in a thread" }, { K_TAB, CW_HISTORY, &kilo, CMD_MODE, "kilo: tab cycles the mode" },
@@ -233,6 +286,19 @@ bool RunCommandTests()
 		{ 'r', CW_OTHER, &kilo, -1, "r belongs to nobody now" },
 		{ 'm', CW_HISTORY, &kilo, CMD_MOVE, "m in the History pane" }, { 'm', CW_INPUT, &kilo, -1, "m in the Input pane is text" },
 		{ 'l', CW_HISTORY, &kilo, CMD_SESSIONS, "kilo: l in the History pane" },
+		// The history scrolls under the prompt (pgup/pgdn, ctrl+end); focus itself walks with
+		// alt+h into the conversation and ESC back to the prompt (Seppo, 2026-12-25). Noctium
+		// keeps its own keys -- i, shift+tab and esc-in-input -- and knows no alt chord.
+		{ K_PAGEUP, CW_INPUT, &kilo, CMD_PAGE_UP, "kilo: pgup scrolls the history from the prompt" },
+		{ K_PAGEDOWN, CW_INPUT, &kilo, CMD_PAGE_DOWN, "kilo: pgdn scrolls back down from the prompt" },
+		{ K_CTRL_END, CW_INPUT, &kilo, CMD_END, "kilo: ctrl+end follows the newest message" },
+		{ K_ESCAPE, CW_HISTORY, &kilo, CMD_FOCUS_INPUT, "kilo: esc returns from the history to the prompt" },
+		{ K_ALT_H, CW_OTHER, &kilo, CMD_FOCUS_HISTORY, "kilo: alt+h focuses the conversation" },
+		{ K_ALT_H, CW_INPUT, &kilo, CMD_FOCUS_HISTORY, "kilo: alt+h works from the prompt too" },
+		{ K_ALT_H, CW_OTHER, &noctium, -1, "noctium: alt+h belongs to nobody" },
+		{ K_ESCAPE, CW_INPUT, &kilo, -1, "kilo: esc in the Input pane stays put" },
+		{ K_SHIFT_TAB, CW_HISTORY, &kilo, -1, "kilo: shift+tab is noctium's" },
+		{ 'i', CW_HISTORY, &kilo, -1, "kilo: i is noctium's focus key" },
 		{ 'l', CW_OTHER, &noctium, -1, "noctium: no l" }, { 'd', CW_HISTORY, &noctium, -1, "d in the History pane" },
 	};
 	for(auto& k : keys) {
@@ -243,7 +309,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes /menubar ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
@@ -256,19 +322,21 @@ bool RunCommandTests()
 	// Threads section holds the sessions picker and the move alone.
 	PickerSpec thread = CommandPaletteSpec(CW_THREAD, kilo);
 	String want_thread =
-		"#Thread|Send [ctrl+d, f5]|Interrupt [f6]|Compact the conversation|Copy the last answer|"
+		"#Thread|Send [enter, f5]|Interrupt [f6]|Compact the conversation|Copy the last answer|"
 		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
 		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
-		"#View|Focus the input [i, shift+tab]|Focus the history [esc]|Open or close a block [e]|Page up [f7]|"
-		"Jump to the end [f8]|-|"
+		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e]|Page up [f7, pgup]|"
+		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
-		"#App|Configuration [c]|Quit [f10]|";
+		"#App|Configuration [c]|Toggle the menu bar [alt+m]|Quit [f10]|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
 	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty() &&
 	                    thread.items[11].detail == "/unstash",
 	                    "the slash name is the detail of a slash command");
+	// The sections differ per theme: noctium has no mode, shell, block or sessions-picker
+	// command (kilo's four); both themes list the focus commands, with their own keys.
 	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 4,
 	                    "noctium: no mode, shell, block or sessions picker commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
@@ -284,7 +352,7 @@ bool RunCommandTests()
 	PickerState st;
 	st.cursor = 0;
 	Vector<String> text = PickerText(thread, st, Size(104, 54));
-	String row6 = "    Send" + String(' ', 38) + "ctrl+d, f5"; // right-aligned with "esc"
+	String row6 = "    Send" + String(' ', 39) + "enter, f5"; // right-aligned with "esc"
 	ok &= CommandExpect(text.GetCount() >= 8 && text[1] == "    Commands" + String(' ', 41) + "esc" &&
 	                    text[3] == "    Search" && text[5] == "    Thread" && text[6] == row6,
 	                    "palette rows: " + (text.GetCount() >= 8 ? text[1] + "|" + text[3] + "|" + text[5] + "|" + text[6] : String()));

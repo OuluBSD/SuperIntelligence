@@ -54,12 +54,13 @@ struct TuiConfig {
 	String text_wrapping = "word";        // stored only: DocEdit always wraps at words
 	bool   audit_logging = true;          // stored only: SweAgent has no audit log yet
 	bool   show_message_times = false;    // the time under each user message (themes with message_panels)
+	bool   menu_bar = false;              // the menu bar under the title (hidden by default, like kilo)
 
 	void Jsonize(JsonIO& io) {
 		io("dismissed_help", dismissed_help)("summarize_on_continue", summarize_on_continue)
 		  ("show_reasoning", show_reasoning)("auto_workspace_prompt", auto_workspace_prompt)
 		  ("default_focus", default_focus)("text_wrapping", text_wrapping)("audit_logging", audit_logging)
-		  ("show_message_times", show_message_times);
+		  ("show_message_times", show_message_times)("menu_bar", menu_bar);
 	}
 };
 String    GetTuiConfigPath();

@@ -65,7 +65,10 @@ static void ApplyKiloTable(Theme& m, Color accent)
 	m.code_text       = R(green);
 	m.header_bg       = R(panel);
 	m.header_text     = R(text);
-	m.status_bg       = R(raised);
+	// The status bar over the composer paints in the screen colour, not kilo's captured raised
+	// paper (Seppo, 2026-12-25): under the composer panel the grey band read as an unnecessary
+	// strip; on black it merges into the dark background.
+	m.status_bg       = R(screen);
 	m.status_text     = R(muted);
 	m.nav_bg          = R(screen);
 	m.nav_text        = R(muted);
@@ -156,6 +159,10 @@ static void ApplyKiloTable(Theme& m, Color accent)
 	m.copy_on_select     = true;
 	m.front_page         = true;
 	m.backdrop_alpha     = 150;
+	// The composer grows with the prompt: three lines in the conversation, five on the front
+	// page (Seppo, 2026-12-25).
+	m.composer_max_lines      = 3;
+	m.front_composer_max_lines = 5;
 	// Kilo's composer invites with an example question (kilo-20261219-151109.139).
 	m.ask_hint           = "Ask anything... \"Fix a TODO in the codebase\"";
 }
@@ -321,9 +328,11 @@ String ThemeJson(const String& name)
 		Json flags;
 		VisitThemeFlags(n.theme, [&](const char *flag, bool value) { flags(flag, value); });
 		// backdrop_alpha: how dark a picker panel makes the screen behind it (0: not at all);
-		// ask_hint: the theme's own idle input bar text (empty: the noctium sentence).
+		// ask_hint: the theme's own idle input bar text (empty: the noctium sentence);
+		// composer_max_lines / front_composer_max_lines: the Input pane's growth caps.
 		return Json("theme", n.name)("roles", roles)("flags", flags)("backdrop_alpha", n.theme.backdrop_alpha)
-		       ("ask_hint", n.theme.ask_hint);
+		       ("ask_hint", n.theme.ask_hint)("composer_max_lines", n.theme.composer_max_lines)
+		       ("front_composer_max_lines", n.theme.front_composer_max_lines);
 	}
 	return String();
 }

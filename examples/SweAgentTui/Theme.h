@@ -151,6 +151,11 @@ struct Theme {
 	// Black over the background behind a picker panel, 0..255 (0 = no dimming); a value of the
 	// same table, like the flags. Not a presentation flag: --dump-theme reports it beside them.
 	int  backdrop_alpha = 0;
+	// The Input pane grows with the prompt's lines up to these cell heights (Seppo, 2026-12-25):
+	// the conversation's composer and the front page's centred box each cap their growth here.
+	// The default keeps the old fixed two-row pane; the themes with the composer panel widen it.
+	int  composer_max_lines = 2;
+	int  front_composer_max_lines = 2;
 	// The idle input bar's text when a theme owns its own wording (kilo's "Ask anything…" with
 	// an example); empty keeps the noctium sentence. Reported by --dump-theme as ask_hint.
 	String ask_hint;

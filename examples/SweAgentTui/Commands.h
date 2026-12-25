@@ -15,11 +15,11 @@ namespace Upp {
 enum CommandId {
 	// The thread view
 	CMD_SEND, CMD_STOP, CMD_COMPACT, CMD_COPY, CMD_CONFIG, CMD_FRONT, CMD_PALETTE, CMD_RENAME, CMD_WORKSPACE,
-	CMD_TAG, CMD_MODE, CMD_SHELL, CMD_FOCUS_INPUT, CMD_FOCUS_HISTORY, CMD_BLOCK, CMD_PAGE_UP, CMD_END,
+	CMD_TAG, CMD_MODE, CMD_SHELL, CMD_FOCUS_INPUT, CMD_FOCUS_HISTORY, CMD_BLOCK, CMD_PAGE_UP, CMD_PAGE_DOWN, CMD_END,
 	// The composer's prompt history and stash (Task51)
 	CMD_HISTORY_PREV, CMD_HISTORY_NEXT, CMD_STASH, CMD_STASH_POP, CMD_STASH_LIST,
 	// Threads and app
-	CMD_SESSIONS, CMD_MOVE, CMD_QUIT,
+	CMD_SESSIONS, CMD_MOVE, CMD_MENUBAR, CMD_QUIT,
 	CMD_COUNT
 };
 
@@ -38,6 +38,10 @@ struct CommandKey {
 	dword       key;   // 0 = unused
 	const char *name;  // as the palette shows it ("ctrl+d")
 	int         where; // CommandWhere bits
+	// Which themes this key belongs to (Seppo, 2026-12-25): 0 every theme, 1 only the themes
+	// with the composer panel (kilo -- Enter submits there), 2 only the others (noctium keeps
+	// its Ctrl-D). Aggregate literals that leave it out get 0.
+	unsigned char panel;
 };
 
 struct CommandDef {
@@ -45,7 +49,7 @@ struct CommandDef {
 	const char *title;       // the palette's name
 	const char *section;     // the palette's heading
 	const char *description; // the slash popup's text; the palette searches it too
-	CommandKey  keys[2];
+	CommandKey  keys[3];
 	const char *slash;       // "/compact", or nullptr
 	bool        args;        // the slash popup pre-fills "/name " for an argument
 	int         needs;       // CommandNeeds bits
@@ -59,11 +63,16 @@ bool              CommandAvailable(const CommandDef& c, const Theme& theme);
 int               FindKeyCommand(dword key, int where, const Theme& theme);
 // "/compact" -> its command, or -1.
 int               FindSlashCommand(const String& name);
-// The keys of a command that work in a view (CW_THREAD), "ctrl+d, f5"; "" if none.
-String            CommandKeyText(const CommandDef& c, int view);
+// The keys of a command that work in a view (CW_THREAD) and belong to this theme, "enter, f5";
+// "" if none.
+String            CommandKeyText(const CommandDef& c, int view, const Theme& theme);
 
 // The slash popup above the composer: the commands with a slash name, in table order.
 PickerSpec        SlashSpec();
+// The palette's section headings, in order -- the menu bar's menus (Seppo, 2026-12-25).
+Vector<String>    MenuSections();
+// One menu as a picker: the section's commands of this view, as the palette lists them.
+PickerSpec        MenuSectionSpec(const String& section, int view, const Theme& theme);
 // The command palette (CW_THREAD -- the one view there is): its commands in sections, the keys
 // right-aligned, the slash name as the detail; the item value is the command id. With frecency
 // data (Task51) the most used commands come first again under "Recent" while nothing is typed.
