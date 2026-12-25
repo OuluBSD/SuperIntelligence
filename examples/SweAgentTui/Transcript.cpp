@@ -228,6 +228,61 @@ void TranscriptBuilder::ToolBlock(const String& key, const String& header, const
 	lines.Add(PanelRow(WString(), TS_TOOL_BAR, 2, right));
 }
 
+// The same folded block as ToolBlock, whose body is a FileEditDiff: the gutter carries the
+// line number, deletes sit on the red paper, adds on the green one, context rows stay plain.
+// The paper reaches the right edge like kilo's; a long source line wraps within its row.
+void TranscriptBuilder::ToolBlockDiff(const String& key, const String& header, const Vector<FileDiffLine>& diff, bool open)
+{
+	open = open || !collapsible;
+	int right = Right(), w = TextWidth(5);
+	lines.Add(PanelRow(WString(), TS_TOOL_BAR, 2, right));
+	for(const String& raw : Split(header, '\n', false))
+		for(const WString& part : HardWrap(SafeLine(raw), w))
+			lines.Add(PanelRow(part, TS_TOOL_BAR, 2, right));
+	if(diff.GetCount()) {
+		bool fold = collapsible && diff.GetCount() > TOOL_PREVIEW_LINES;
+		int shown = fold && !open ? TOOL_PREVIEW_LINES : diff.GetCount();
+		lines.Add(PanelRow(WString(), TS_TOOL_BAR, 2, right));
+		for(int i = 0; i < shown; i++) {
+			const FileDiffLine& d = diff[i];
+			String num = d.number ? AsString(d.number) : String();
+			while(num.GetLength() < 5)
+				num = ' ' + num;
+			char marker = d.kind == FD_DELETE ? '-' : d.kind == FD_ADD ? '+' : ' ';
+			WString body = SafeLine(num);
+			body << WString(' ', 1) << WString(marker, 1) << WString(' ', 1) << SafeLine(d.text);
+			int need = right - 5 - CellsOf(body);
+			if(need > 0)
+				body << WString(' ', need);
+			StyledLine l = PanelRow(body, TS_TOOL_BAR, 2, right);
+			int n = CellsOf(body);
+			if(d.kind == FD_CONTEXT) {
+				l.spans.Add(Span(5, min(5, n), TS_MUTED, -1));
+			}
+			else {
+				int bg = d.kind == FD_ADD ? TS_MD + MD_DIFF_ADD_BG : TS_MD + MD_DIFF_DEL_BG;
+				l.spans.Add(Span(5, min(6, n), TS_MUTED, bg));
+				l.spans.Add(Span(11, min(1, n - 11), d.kind == FD_ADD ? TS_MD + MD_DIFF_ADD : TS_MD + MD_DIFF_DEL, bg));
+				if(n > 12)
+					l.spans.Add(Span(12, n - 12, TS_TEXT, bg));
+			}
+			lines.Add(l);
+		}
+		if(fold) {
+			if(!open) {
+				StyledLine more = PanelRow(WString(0x2026, 1), TS_TOOL_BAR, 2, right);
+				more.toggle = key;
+				lines.Add(more);
+			}
+			lines.Add(PanelRow(WString(), TS_TOOL_BAR, 2, right));
+			StyledLine click = PanelRow(WString(open ? "Click to collapse" : "Click to expand"), TS_TOOL_BAR, 2, right, TS_MUTED);
+			click.toggle = key;
+			lines.Add(click);
+		}
+	}
+	lines.Add(PanelRow(WString(), TS_TOOL_BAR, 2, right));
+}
+
 void TranscriptBuilder::Footer(const String& mode, const String& model, const String& tail)
 {
 	StyledLine& l = lines.Add();
@@ -285,6 +340,15 @@ String ToolHeader(const String& name, const String& arguments)
 	Value v = ParseJSON(arguments);
 	if(name == "shell" && IsValueMap(v) && !IsNull(v["command"]))
 		return "$ " + AsString(v["command"]);
+	// The edit tools show their path alone: the block body is the diff of the change, so the
+	// old and new texts in the header would only repeat it.
+	if((name == "file_edit" || name == "edit" || name == "file_write" || name == "write") && IsValueMap(v)) {
+		String path = AsString(v["path"]);
+		if(path.IsEmpty())
+			path = AsString(v["file"]);
+		if(!path.IsEmpty())
+			return "\xe2\x9a\x99 " + name + " [" + path + "]";
+	}
 	String args;
 	if(IsValueMap(v)) {
 		ValueMap m = v;
@@ -298,6 +362,99 @@ String ToolHeader(const String& name, const String& arguments)
 	else
 		args = arguments;
 	return "\xe2\x9a\x99 " + name + (args.GetCount() ? " [" + args + "]" : String());
+}
+
+// Lines of a file's text, one per newline; a trailing newline does not add a phantom empty
+// last line. Carriage returns go with the newline.
+static Vector<String> DiffSourceLines(const String& s)
+{
+	Vector<String> out;
+	if(s.IsEmpty())
+		return out;
+	int start = 0;
+	for(int i = 0; i < s.GetLength(); i++)
+		if(s[i] == '\n') {
+			String line = s.Mid(start, i - start);
+			if(line.EndsWith("\r"))
+				line.Left(line.GetLength() - 1);
+			out.Add(line);
+			start = i + 1;
+		}
+	if(start < s.GetLength()) { // the text after the last newline is a line; nothing follows a final one
+		String last = s.Mid(start);
+		if(last.EndsWith("\r"))
+			last.Left(last.GetLength() - 1);
+		out.Add(last);
+	}
+	return out;
+}
+
+enum { DIFF_CONTEXT_LINES = 3 };
+
+Vector<FileDiffLine> FileEditDiff(const String& name, const String& arguments, const String& workspace)
+{
+	Vector<FileDiffLine> out;
+	if(name != "file_edit" && name != "edit" && name != "file_write" && name != "write")
+		return out;
+	Value v = ParseJSON(arguments);
+	if(!IsValueMap(v))
+		return out;
+	String path = AsString(v["path"]);
+	if(path.IsEmpty())
+		path = AsString(v["file"]);
+	if(path.IsEmpty())
+		return out;
+	String full = workspace.IsEmpty() || (path.GetCount() && path[0] == '/') ? path : AppendFileName(workspace, path);
+
+	auto add = [&](const String& text, int number, int kind) {
+		FileDiffLine l;
+		l.text = text;
+		l.number = number;
+		l.kind = kind;
+		out.Add(l);
+	};
+
+	String old_s = AsString(v["old_string"]);
+	String new_s = AsString(v["new_string"]);
+	if(!IsNull(v["content"]) || old_s.IsEmpty()) {
+		// A full write or a creation: every line of the new content is an addition. The file
+		// need not exist yet -- the write made it, and its content is the argument itself.
+		String fresh = !IsNull(v["content"]) ? String(v["content"]) : new_s;
+		Vector<String> lines = DiffSourceLines(fresh);
+		for(int i = 0; i < lines.GetCount(); i++)
+			add(lines[i], i + 1, FD_ADD);
+		return out;
+	}
+	String current = LoadFile(full);
+	if(current.IsVoid())
+		return out; // unreadable target: the caller falls back to the plain tool output
+	if(new_s.IsEmpty())
+		return out; // a pure deletion has no trace left in the edited file to anchor on
+	int pos = current.Find(new_s);
+	if(pos < 0)
+		return out; // the replacement text is gone from the file: nothing reliable to show
+	// The edit ran before the result renders, so the file holds the new content; undoing the
+	// replacement at its found spot rebuilds the old one -- the exact pair the backend wrote.
+	Vector<String> olds = DiffSourceLines(current.Left(pos) + old_s + current.Mid(pos + new_s.GetLength()));
+	Vector<String> news = DiffSourceLines(current);
+	// One contiguous region differs; trim the equal lines around it so an inline replacement
+	// shows whole lines and an append keeps its unchanged tail as context (kilo's view).
+	int pre = 0;
+	while(pre < min(olds.GetCount(), news.GetCount()) && olds[pre] == news[pre]) pre++;
+	int suf = 0;
+	while(suf < min(olds.GetCount(), news.GetCount()) - pre &&
+	      olds[olds.GetCount() - 1 - suf] == news[news.GetCount() - 1 - suf])
+		suf++;
+	for(int i = max(0, pre - DIFF_CONTEXT_LINES); i < pre; i++)
+		add(news[i], i + 1, FD_CONTEXT);
+	for(int i = pre; i < olds.GetCount() - suf; i++)
+		add(olds[i], i + 1, FD_DELETE);
+	for(int i = pre; i < news.GetCount() - suf; i++)
+		add(news[i], i + 1, FD_ADD);
+	int after = news.GetCount() - suf;
+	for(int i = after; i < min(news.GetCount(), after + DIFF_CONTEXT_LINES); i++)
+		add(news[i], i + 1, FD_CONTEXT);
+	return out;
 }
 
 String FormatDuration(int64 ms)
@@ -474,6 +631,88 @@ bool RunBlockTests()
 	ScannerFrame(3, a, gl);
 	ScannerFrame(3 + 14, b, gl);
 	ok &= BlockExpect(memcmp(a, b, sizeof(a)) == 0, "the scanner repeats every 14 ticks");
+
+	// The file-edit diff (kilo's "+ -" view): a replacement shows whole lines around the
+	// change, an append keeps its unchanged head as context, a write adds every line.
+	{
+		String dir = AppendFileName(GetTempPath(), "sweagent_tui_diff_" + AsString(Random()) + AsString(Random()));
+		RealizeDirectory(dir);
+		// The file on disk is the edited one -- the tool ran before the transcript renders.
+		SaveFile(AppendFileName(dir, "t.txt"), "alpha\nBETA\ngamma\n");
+		SaveFile(AppendFileName(dir, "app.txt"), "one\ntwo\nthree\nfour\nfive\n");
+		Vector<FileDiffLine> d = FileEditDiff("file_edit",
+		                                      "{\"path\":\"t.txt\",\"old_string\":\"beta\",\"new_string\":\"BETA\"}", dir);
+		ok &= BlockExpect(d.GetCount() == 4 && d[0].kind == FD_CONTEXT && d[0].number == 1 && d[0].text == "alpha" &&
+		                  d[1].kind == FD_DELETE && d[1].number == 2 && d[1].text == "beta" &&
+		                  d[2].kind == FD_ADD && d[2].number == 2 && d[2].text == "BETA" &&
+		                  d[3].kind == FD_CONTEXT && d[3].number == 3 && d[3].text == "gamma",
+		                  "a replacement diffs whole lines: context, delete, add, context");
+		// The backend wrote the new content already, so re-splitting the appended file against
+		// the reconstructed old one leaves the added tail as pure additions.
+		SaveFile(AppendFileName(dir, "app.txt"), "one\ntwo\nthree\nfour\nfive\n");
+		d = FileEditDiff("file_edit",
+		                 "{\"path\":\"app.txt\",\"old_string\":\"three\",\"new_string\":\"three\\nfour\\nfive\"}", dir);
+		ok &= BlockExpect(d.GetCount() == 5 && d[0].kind == FD_CONTEXT && d[0].number == 1 && d[0].text == "one" &&
+		                  d[2].kind == FD_CONTEXT && d[2].number == 3 && d[2].text == "three" &&
+		                  d[3].kind == FD_ADD && d[3].number == 4 && d[3].text == "four" &&
+		                  d[4].kind == FD_ADD && d[4].number == 5 && d[4].text == "five",
+		                  "an append keeps the unchanged head as context and numbers the tail as additions");
+		d = FileEditDiff("file_write", "{\"path\":\"fresh.txt\",\"content\":\"x = 1\\ny = 2\\n\"}", dir);
+		ok &= BlockExpect(d.GetCount() == 2 && d[0].kind == FD_ADD && d[0].number == 1 && d[0].text == "x = 1" &&
+		                  d[1].kind == FD_ADD && d[1].number == 2 && d[1].text == "y = 2",
+		                  "a full write adds every line, whether or not the file existed");
+		d = FileEditDiff("edit", "{\"path\":\"created.txt\",\"new_string\":\"only line\"}", dir);
+		ok &= BlockExpect(d.GetCount() == 1 && d[0].kind == FD_ADD && d[0].text == "only line",
+		                  "a creation without old_string adds its single line");
+		ok &= BlockExpect(FileEditDiff("shell", "{\"command\":\"ls\"}", dir).IsEmpty() &&
+		                  FileEditDiff("file_read", "{\"path\":\"t.txt\"}", dir).IsEmpty(),
+		                  "non-edit tools never diff");
+		ok &= BlockExpect(FileEditDiff("file_edit", "{\"path\":\"ghost.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", dir).IsEmpty(),
+		                  "an unreadable target falls back to the plain output");
+		ok &= BlockExpect(FileEditDiff("file_edit",
+		                              "{\"path\":\"t.txt\",\"old_string\":\"beta\",\"new_string\":\"NEVER-WRITTEN\"}", dir).IsEmpty(),
+		                  "a replacement left no trace in the file: nothing to show");
+		ok &= BlockExpect(ToolHeader("file_edit", "{\"path\":\"a.txt\",\"old_string\":\"x\",\"new_string\":\"yy\"}") ==
+		                  "\xe2\x9a\x99 file_edit [a.txt]", "the edit header shows the path alone");
+
+		// The painted block: gutter, markers, papers; more than ten lines fold like any tool.
+		Vector<FileDiffLine> big;
+		for(int i = 1; i <= 14; i++) {
+			FileDiffLine l;
+			l.text = "L" + AsString(i);
+			l.number = i;
+			l.kind = i % 3 ? FD_ADD : FD_DELETE;
+			big.Add(l);
+		}
+		TranscriptBuilder db;
+		db.width = 104;
+		db.ToolBlockDiff("tool:d1", "\xe2\x9a\x99 file_edit [big.txt]", big, false);
+		String dd = db.Dump();
+		// Structure when closed: top blank, header, blank, ten body rows, "...", blank, click, bottom blank.
+		ok &= BlockExpect(db.lines.GetCount() == 17 && CountRows(dd, "<toggle tool:d1>") == 2 &&
+		                  dd.Find("Click to expand") >= 0 && dd.Find("L10") >= 0 && dd.Find("L11") < 0,
+		                  "a fourteen-line diff folds to ten with the usual toggles");
+		const StyledLine& row = db.lines[3]; // top blank, header, blank -- then the first body row
+		// Spans: the panel bar, then number+gutter, the marker, and the rest of the row -- all
+		// but the bar sit on the green paper.
+		ok &= BlockExpect(row.text.StartsWith(WString("  \xe2\x94\x83      1 + L1")) &&
+		                  row.spans.GetCount() == 4 && row.spans[0].style == TS_TOOL_BAR &&
+		                  row.spans[1].paper == TS_MD + MD_DIFF_ADD_BG && row.spans[1].style == TS_MUTED &&
+		                  row.spans[2].style == TS_MD + MD_DIFF_ADD && row.spans[2].paper == TS_MD + MD_DIFF_ADD_BG &&
+		                  row.spans[3].paper == TS_MD + MD_DIFF_ADD_BG,
+		                  "an added row carries its number, the green marker and the green paper");
+		bool del_painted = false;
+		for(int i = 3; i < db.lines.GetCount(); i++)
+			if(db.lines[i].spans.GetCount() == 4 && db.lines[i].spans[1].paper == TS_MD + MD_DIFF_DEL_BG)
+				del_painted = true;
+		ok &= BlockExpect(del_painted, "a deleted row sits on the red paper");
+		TranscriptBuilder dfull;
+		dfull.width = 104;
+		dfull.collapsible = false;
+		dfull.ToolBlockDiff("tool:d2", "\xe2\x9a\x99 file_edit [big.txt]", big, true);
+		ok &= BlockExpect(dfull.lines.GetCount() == 18 && CountRows(dfull.Dump(), "toggle") == 0,
+		                  "without collapsible blocks the diff is shown whole");
+	}
 	if(ok)
 		Cout() << "BLOCK_TEST_PASS\n";
 	return ok;

@@ -52,6 +52,23 @@ public:
 
 enum { TOOL_PREVIEW_LINES = 10 };
 
+// One line of a file-edit diff shown inside a tool block (kilo's "+ -" view): the source
+// line without its marker, the line number to print in the gutter (0 = none) and the kind.
+enum FileDiffKind { FD_CONTEXT, FD_DELETE, FD_ADD };
+struct FileDiffLine : Moveable<FileDiffLine> {
+	String text;
+	int number = 0;
+	int kind = FD_CONTEXT;
+};
+
+// The diff of a file_edit/file_write tool call, computed from its arguments and the file as
+// it is on disk now (the edit has run by the time the result renders). A replacement shows
+// three context lines above and below, the old lines as deletes and the new as adds; a full
+// write or a creation shows every line as an add. Empty when the call is no edit tool, the
+// file cannot be read or the replaced text cannot be found -- the caller then shows the
+// plain tool output instead.
+Vector<FileDiffLine> FileEditDiff(const String& name, const String& arguments, const String& workspace);
+
 // Builds the styled transcript (themes with message_panels): user panels with a left
 // bar, Markdown answers indented 5 cells, Thought and tool blocks, assistant footers.
 struct TranscriptBuilder {
@@ -72,6 +89,9 @@ struct TranscriptBuilder {
 	// A shaded block: "$ command" (or "⚙ tool args"), the output; more than
 	// TOOL_PREVIEW_LINES output lines fold to the first ten, "…" and "Click to expand".
 	void ToolBlock(const String& key, const String& header, const String& output, bool has_result, bool open);
+	// The same block whose body is a FileEditDiff: deletes on a red paper, adds on green,
+	// context rows plain, each with its line number in the gutter (kilo's diff view).
+	void ToolBlockDiff(const String& key, const String& header, const Vector<FileDiffLine>& diff, bool open);
 	// "▣  Mode · model · 1.9s" or "· interrupted"; no third part while the turn runs.
 	void Footer(const String& mode, const String& model, const String& tail);
 	void Error(const String& text);

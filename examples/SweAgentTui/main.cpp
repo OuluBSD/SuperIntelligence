@@ -2108,7 +2108,17 @@ class SessionWindow : public TopWindow {
 						String result;
 						bool has = FindToolResult(c, path, k + 1, end, call.id, result);
 						String key = sid + "/tool:" + call.id;
-						b.ToolBlock(key, ToolHeader(call.name, call.arguments), result, has, blocks_.IsOpen(key));
+						// A file-edit tool whose result arrived shows its change as kilo's +/- diff
+						// instead of the one-line success text; the target folder is the one the
+						// tools run in (linked workspace first, else the session's).
+						Vector<FileDiffLine> diff = has ? FileEditDiff(call.name, call.arguments,
+						                        !info.linked_workspace.IsEmpty() ? info.linked_workspace
+						                                                        : info.workspace_dir)
+						                            : Vector<FileDiffLine>();
+						if(diff.GetCount())
+							b.ToolBlockDiff(key, ToolHeader(call.name, call.arguments), diff, blocks_.IsOpen(key));
+						else
+							b.ToolBlock(key, ToolHeader(call.name, call.arguments), result, has, blocks_.IsOpen(key));
 						b.Blank();
 					}
 					if(!m.error.IsEmpty()) { b.Error("Error: " + m.error); b.Blank(); }
