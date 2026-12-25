@@ -612,7 +612,7 @@ bool RunRecallTests()
 	String shape = Shape(pal, String());
 	ok &= RecallExpect(shape.StartsWith("#Recent|Cycle the agent mode|Compact the conversation|-|#Thread|Send|") &&
 	                   Recall().Uses(CommandRecallKey(CMD_PALETTE)) == 0, "palette: Recent first: " + shape);
-	ok &= RecallExpect(Shape(pal, "mode").StartsWith("#Agent|Cycle the agent mode|") && Shape(pal, "mode").Find("Recent") < 0,
+	ok &= RecallExpect(Shape(pal, "mode").StartsWith("#Agent|Toggle YOLO mode|") && Shape(pal, "mode").Find("Recent") < 0,
 	                   "typing hides the Recent copies: " + Shape(pal, "mode"));
 	ok &= RecallExpect(Shape(CommandPaletteSpec(CW_THREAD, kilo), String()) == Shape(plain, String()),
 	                   "without recent: the Task49 palette");

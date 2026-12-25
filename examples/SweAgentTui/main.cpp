@@ -1498,6 +1498,7 @@ class ComposerFrame : public Ctrl {
 public:
 	String mode = "code", model, provider;
 	bool   shell = false;
+	bool   yolo = false;
 	// Above the Input pane, which shows through on the text rows (1 and 2): DocEdit draws its
 	// first line one pixel down and scrolls to fit two more pixels than its lines, so the pane
 	// is two rows and two pixels high and this frame covers those pixels on the mode line.
@@ -1506,8 +1507,11 @@ public:
 	void Margin(Draw& w, Size sz) {
 		PaintRoleBackground(w, sz, ActiveTheme().composer_screen);
 	}
-	void Set(const String& m, bool sh, const String& mo, const String& pr) {
-		if(m != mode || sh != shell || mo != model || pr != provider) { mode = m; shell = sh; model = mo; provider = pr; Refresh(); }
+	void Set(const String& m, bool sh, const String& mo, const String& pr, bool yl = false) {
+		if(m != mode || sh != shell || mo != model || pr != provider || yl != yolo) {
+			mode = m; shell = sh; model = mo; provider = pr; yolo = yl;
+			Refresh();
+		}
 	}
 	void Paint(Draw& w) override {
 		const Theme& t = ActiveTheme();
@@ -1552,6 +1556,14 @@ public:
 		};
 		if(shell)
 			put("Shell", t.mode_shell);
+		else if(yolo) {
+			// YOLO mode: show the mode in red to indicate tools run without asking
+			put(ModeWord(mode) + " ", t.diff_del_text);
+			put(" ", t.picker_text);
+			put("\xc2\xb7", t.picker_muted);
+			put(" " + model, t.picker_text);
+			if(provider.GetCount()) put(" " + provider, t.picker_muted);
+		}
 		else {
 			put(ModeWord(mode) + " ", bar);
 			put(" ", t.picker_text);
@@ -2285,7 +2297,8 @@ class SessionWindow : public TopWindow {
 	void UpdateComposerFrame(const AgentSessionInfo& info) {
 		if(!ActiveTheme().composer_panel) return;
 		int v = FindStartVendor(info.provider_endpoint);
-		composer_frame_.Set(info.agent_mode, shell_mode_, info.model_name, v >= 0 ? String(GetStartVendor(v).name) : String());
+		bool yl = info.approval_mode == "yolo";
+		composer_frame_.Set(info.agent_mode, shell_mode_, info.model_name, v >= 0 ? String(GetStartVendor(v).name) : String(), yl);
 	}
 	void SetShellMode(bool on) {
 		if(shell_mode_ == on) return;
@@ -2385,7 +2398,17 @@ class SessionWindow : public TopWindow {
 		case CMD_SEND: {
 			if(front_) {
 				String prompt = TrimBoth(~composer_);
-				if(prompt.IsEmpty()) return true; // an empty prompt stays on the page
+				if(prompt.IsEmpty()) {
+					// Double Ctrl-D on an empty front-page input quits (same as noctium thread view)
+					int64 now = ClockMs();
+					if(quit_armed_ && now - quit_armed_ < 3000)
+						Break();
+					else {
+						quit_armed_ = now;
+						status_.SetText("Press Ctrl-D again to quit");
+					}
+					return true;
+				}
 				StartThreadFromMessage(prompt);
 				return true;
 			}
@@ -2446,6 +2469,17 @@ class SessionWindow : public TopWindow {
 				String error;
 				if(!runtime_->SetProject(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Tag failed: " + error));
 			}
+			return true;
+		}
+		case CMD_YOLO: {
+			AgentSessionInfo info;
+			if(!runtime_->GetInfo(selected_id_, info)) return false;
+			String error;
+			String next = info.approval_mode == "yolo" ? "confirm" : "yolo";
+			if(!runtime_->SetApprovalMode(info.id, next, error))
+				status_.SetText("YOLO toggle failed: " + error);
+			else
+				UpdateSelectedStatus();
 			return true;
 		}
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
@@ -3657,7 +3691,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes /menubar ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /unstash /stashes /menubar ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -3669,8 +3703,8 @@ static bool RunComposerModeTests()
 	st.cursor = 0;
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
 	ok &= Check(rows.GetCount() == 10 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
-	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[9].StartsWith("\xe2\x94\x83 /stashes"),
-	            "the slash popup: ten rows right above the input bar (Task51: two stash commands; /tag the project)");
+	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[8].StartsWith("\xe2\x94\x83 /yolo"),
+	            "the slash popup: ten rows right above the input bar (/yolo after /tag)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&

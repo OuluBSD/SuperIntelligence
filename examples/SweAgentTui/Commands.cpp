@@ -29,6 +29,8 @@ static const CommandDef COMMANDS[] = {
 	  { { 'w', "w", CW_HISTORY }, {} }, "/workspace", false, 0, true },
 	{ CMD_TAG, "Tag the project", "Thread", "Set or clear the thread's project tag; \"#name\" in the session picker filters by it",
 	  { {}, {} }, "/tag", true, 0, true },
+	{ CMD_YOLO, "Toggle YOLO mode", "Agent", "Run tools without asking for permission (the mode line turns red)",
+	  { {}, {} }, "/yolo", false, 0, true },
 	{ CMD_MODE, "Cycle the agent mode", "Agent", "Code, Ask, Debug, Orchestrator, Plan",
 	  { { K_TAB, "tab", CW_THREAD }, {} }, nullptr, false, CN_COMPOSER, true },
 	{ CMD_SHELL, "Shell mode", "Agent", "Run a command in the workspace (empty input)",
@@ -309,7 +311,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /unstash /stashes /menubar ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /unstash /stashes /menubar ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
@@ -326,7 +328,7 @@ bool RunCommandTests()
 		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
-		"#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"
+		"#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|-|"
 		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
@@ -340,7 +342,7 @@ bool RunCommandTests()
 	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 4,
 	                    "noctium: no mode, shell, block or sessions picker commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
-	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Cycle the agent mode [tab]|Shell mode [!]|-|"),
+	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|-|"),
 	                    "\"mode\": " + PaletteShape(thread, "mode"));
 	ok &= CommandExpect(PickerMatches(thread, "rnm").GetCount() > 1 && thread.items[PickerMatches(thread, "rnm")[0]].value == CMD_RENAME,
 	                    "\"rnm\" (letters in order, not adjacent): Rename first");
