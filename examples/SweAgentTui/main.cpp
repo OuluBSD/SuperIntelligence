@@ -569,6 +569,15 @@ static bool RunFakeSessionTests()
 			}
 		};
 		ok &= Check(runtime.IsBrokerReady(), "isolated session broker starts");
+		{
+			// A second runtime on the same path finds our own live broker; the takeover cannot
+			// signal the process it runs in, so it refuses -- and leaves the running broker whole.
+			AgentSessionRuntime twin(catalog, [&](const AgentSessionInfo&) -> LlmProvider* { return &alpha; },
+			                         AgentSessionToolPolicy::NO_TOOLS);
+			ok &= Check(!twin.IsBrokerReady() && !twin.BrokerTakeover().IsEmpty(),
+			            "a colliding runtime reports the takeover outcome instead of dying silently");
+		}
+		ok &= Check(runtime.IsBrokerReady(), "the refused takeover left the running broker alone");
 		bool made_a = runtime.Create("Alpha", config, a, error);
 		bool made_b = runtime.Create("Beta", config, b, error);
 		ok &= Check(made_a && made_b && a != b && runtime.List().GetCount() == 2, "runtime creates two distinct sessions");
@@ -3319,7 +3328,13 @@ public:
 		// the front page; --session <id> posts its thread behind this one. ShowFront goes first
 		// so the startup warnings below survive its fresh-page clear of the message.
 		ShowFront();
-		if(!runtime_->IsBrokerReady()) message_ = "Session broker unavailable; close the other owner";
+		// A collision now resolves itself at startup (the runtime takes the broker path over from
+		// the previous instance); say so in the footer, and name the holder when even that failed.
+		if(!runtime_->IsBrokerReady())
+			message_ = "Session broker unavailable; close the other owner" +
+			           (runtime_->BrokerTakeover().IsEmpty() ? String() : "; " + runtime_->BrokerTakeover());
+		else if(!runtime_->BrokerTakeover().IsEmpty())
+			message_ = runtime_->BrokerTakeover();
 		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
 		if(!message_.IsEmpty()) UpdateFrontFooter();
 		// The front page's composer needs the same deferral: ShowFront ran above while the

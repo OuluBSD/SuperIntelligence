@@ -375,6 +375,9 @@ public:
 	int64 Now() const;
 	String GetBrokerPath() const { return broker_path_; }
 	bool IsBrokerReady() const { return broker_ready_; }
+	// What startup did about a broker path a previous instance still held: empty when there
+	// was no collision, else what happened ("took over ... from PID n") or why it failed.
+	String BrokerTakeover() const { return broker_takeover_; }
 	AgentMessageRateLimits GetRateLimits() const;
 	static bool RequestBroker(const String& socket_path, const ValueMap& request,
 	                          ValueMap& response, String& error);
@@ -398,6 +401,7 @@ private:
 	std::atomic<bool> broker_stop_ = false;
 	std::atomic<int> broker_fd_ = -1;
 	std::thread broker_thread_;
+	String broker_takeover_;
 
 	RuntimeSession* FindLocked(const String& id) const;
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);

@@ -5,6 +5,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #endif
 
 NAMESPACE_UPP
@@ -305,7 +308,8 @@ bool AgentSessionRuntime::Load()
 bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, String& id, String& error)
 {
 	if(!broker_ready_) {
-		error = "local agent-message broker is unavailable or another Playground owns it";
+		error = "local agent-message broker is unavailable or another Playground owns it" +
+		        (broker_takeover_.IsEmpty() ? String() : " (" + broker_takeover_ + ")");
 		return false;
 	}
 	String clean_name = TrimBoth(name);
@@ -368,7 +372,8 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	                            String& id, String& error)
 {
 	if(!broker_ready_) {
-		error = "local agent-message broker is unavailable or another Playground owns it";
+		error = "local agent-message broker is unavailable or another Playground owns it" +
+		        (broker_takeover_.IsEmpty() ? String() : " (" + broker_takeover_ + ")");
 		return false;
 	}
 	String clean_name = TrimBoth(name);
@@ -1583,6 +1588,101 @@ void AgentSessionRuntime::Shutdown()
 			session->worker.join();
 }
 
+#ifdef PLATFORM_LINUX
+// Connects to a broker socket with a bound: an owner that stopped accepting fills the accept
+// queue until it overflows, and a plain blocking connect() then parks the caller here forever
+// (a Dec-25 launch hung blank against exactly such a wedged owner). EINPROGRESS resolves through
+// poll; -2 reports "not answering" apart from the plain failures so callers can tell a wedged
+// holder from a gone one. The descriptor comes back blocking for the RPC caller.
+static int sBrokerConnect(const String& path, int timeout_ms)
+{
+	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	if(fd < 0)
+		return -1;
+	sockaddr_un address;
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	strncpy(address.sun_path, ~path, sizeof(address.sun_path) - 1);
+	int flags = ::fcntl(fd, F_GETFL, 0);
+	::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	int rc = ::connect(fd, (sockaddr*)&address, sizeof(address));
+	if(rc != 0) {
+		if(errno != EINPROGRESS) {
+			::close(fd);
+			return -1;
+		}
+		pollfd watch = { fd, POLLOUT, 0 };
+		rc = ::poll(&watch, 1, timeout_ms);
+		if(rc <= 0) {
+			::close(fd);
+			return rc == 0 ? -2 : -1;
+		}
+		int pending = 0;
+		socklen_t len = sizeof(pending);
+		::getsockopt(fd, SOL_SOCKET, SO_ERROR, &pending, &len);
+		if(pending != 0) {
+			::close(fd);
+			return -1;
+		}
+	}
+	::fcntl(fd, F_SETFL, flags);
+	return fd;
+}
+
+// Takes a broker path over from a live owner (StartBroker calls it): one SweAgentTui runs at
+// a time (Seppo, 2026-12-25), so every collision comes from a rebuild that left an old owner
+// running or from a second launch -- the newcomer claims the path instead of dying with
+// "another Playground owns it". Asks the owner to release first ("takeover"; newer builds do),
+// fire-and-forget since a wedged owner may never read it, then SIGTERM, then SIGKILL -- a
+// stopped or wedged owner answers only the last. Returns empty once the path is free, else why
+// the owner would not yield.
+static String FreeBrokerPath(pid_t owner, const String& path)
+{
+	if(owner <= 0 || owner == ::getpid())
+		return "the process holding the session broker could not be identified";
+	auto listening = [&]() {
+		int probe = sBrokerConnect(path, 100);
+		if(probe >= 0)
+			::close(probe);
+		return probe >= 0;
+	};
+	int coop = sBrokerConnect(path, 250);
+	if(coop >= 0) {
+		// Best effort; older builds answer "unknown command" and nobody reads the reply.
+		ValueMap request;
+		request.Add("command", "takeover");
+		String payload = AsJSON(Value(request)) + "\n";
+		const char* data = ~payload;
+		int remaining = payload.GetCount();
+		while(remaining > 0) {
+			ssize_t sent = ::send(coop, data, remaining, MSG_NOSIGNAL);
+			if(sent <= 0)
+				break;
+			data += sent;
+			remaining -= sent;
+		}
+		::close(coop);
+	}
+	// The displaced instance goes away whether it released politely or not -- one window at a
+	// time, never a broker-less zombie. SIGTERM first; a stopped or wedged owner (Seppo's Guake
+	// copy suspended mid-rebuild held the path this way) answers only the SIGKILL escalation.
+	::kill(owner, SIGTERM);
+	for(int i = 0; i < 30 && listening(); i++)
+		Sleep(50);
+	if(listening()) {
+		::kill(owner, SIGKILL);
+		for(int i = 0; i < 10 && listening(); i++)
+			Sleep(50);
+	}
+	if(listening())
+		return Format("PID %d kept the session broker", (int)owner);
+	struct stat st;
+	if(::lstat(~path, &st) == 0 && S_ISSOCK(st.st_mode))
+		::unlink(~path); // a killed owner leaves its socket file behind
+	return String();
+}
+#endif
+
 void AgentSessionRuntime::StartBroker()
 {
 #ifdef PLATFORM_LINUX
@@ -1595,17 +1695,23 @@ void AgentSessionRuntime::StartBroker()
 	if(::lstat(~broker_path_, &st) == 0) {
 		if(!S_ISSOCK(st.st_mode) || st.st_uid != ::getuid())
 			return;
-		int probe = ::socket(AF_UNIX, SOCK_STREAM, 0);
-		if(probe < 0)
+		int probe = sBrokerConnect(broker_path_, 750);
+		if(probe >= 0) {
+			struct ucred cred;
+			socklen_t cred_len = sizeof(cred);
+			pid_t owner = ::getsockopt(probe, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 ? cred.pid : 0;
+			::close(probe);
+			String why = FreeBrokerPath(owner, ~broker_path_);
+			broker_takeover_ = why.IsEmpty() ? Format("took over the session broker from PID %d (the previous instance is closed)", (int)owner) : why;
+			if(!why.IsEmpty())
+				return;
+		}
+		else if(::unlink(~broker_path_) != 0)
 			return;
-		sockaddr_un existing;
-		memset(&existing, 0, sizeof(existing));
-		existing.sun_family = AF_UNIX;
-		strncpy(existing.sun_path, ~broker_path_, sizeof(existing.sun_path) - 1);
-		bool active = ::connect(probe, (sockaddr*)&existing, sizeof(existing)) == 0;
-		::close(probe);
-		if(active || ::unlink(~broker_path_) != 0)
-			return;
+		else if(probe == -2)
+			// A holder that stopped answering gives no pid to signal; unlinking the path alone
+			// takes it over -- its orphaned listener stays reachable by nobody.
+			broker_takeover_ = "the previous instance stopped answering the broker; took the path over";
 	}
 	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
 	if(fd < 0)
@@ -1710,6 +1816,19 @@ void AgentSessionRuntime::HandleBrokerClient(int fd)
 		              args["request_id"]);
 		response.Add("status", waits ? "waiting_for_approval" : "queued");
 	}
+	else if(command == "takeover") {
+		// A newcomer claims this broker (one SweAgentTui at a time): release the listener and
+		// the path at once so it can bind; our own process ends by the signal from its side.
+		ok = true;
+		response.Add("message", "releasing");
+		broker_stop_.store(true);
+		int server = broker_fd_.exchange(-1);
+		if(server >= 0) {
+			::shutdown(server, SHUT_RDWR);
+			::close(server);
+		}
+		::unlink(~broker_path_);
+	}
 	else
 		error = "unknown command";
 	response.Add("ok", ok);
@@ -1738,22 +1857,13 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 		error = "invalid local broker path";
 		return false;
 	}
-	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	int fd = sBrokerConnect(socket_path, 750); // a wedged owner's overflowed queue must not park us
 	if(fd < 0) {
-		error = "failed to create local broker socket";
-		return false;
-	}
-	sockaddr_un address;
-	memset(&address, 0, sizeof(address));
-	address.sun_family = AF_UNIX;
-	strncpy(address.sun_path, ~socket_path, sizeof(address.sun_path) - 1);
-	timeval timeout = { 3, 0 };
-	::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-	if(::connect(fd, (sockaddr*)&address, sizeof(address)) != 0) {
-		::close(fd);
 		error = "agent message broker is not running";
 		return false;
 	}
+	timeval timeout = { 3, 0 };
+	::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	String payload = AsJSON(Value(request)) + "\n";
 	const char* data = ~payload;
 	int remaining = payload.GetCount();
