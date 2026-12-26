@@ -413,7 +413,8 @@ private:
 	void StartBroker();
 	void StopBroker();
 	void RunBroker();
-	void HandleBrokerClient(int fd);
+	// int64 so a Windows SOCKET (UINT_PTR) fits without truncation; POSIX fds are ints anyway.
+	void HandleBrokerClient(int64_t fd);
 	void PruneReceiptsLocked(int64 now);
 	bool SetArchivedLocked(const String& id, bool archived, String& error);
 	bool IsBusyLocked(const RuntimeSession& session) const;
