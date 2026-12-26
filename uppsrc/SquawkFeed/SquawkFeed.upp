@@ -6,7 +6,9 @@ uses
 file
 	main.cpp,
 	Normalizer.h,
-	Normalizer.cpp;
+	Normalizer.cpp,
+	DigestBuilder.h,
+	DigestBuilder.cpp;
 
 mainconfig
 	"" = "";

@@ -1,16 +1,20 @@
 /*! \file main.cpp
-    SquawkFeed CLI -- F2 squawk processing verbs (migration phase 1 of
+    SquawkFeed CLI -- F2 squawk processing verbs (migration phases 1-2 of
     Overlook tmp doc 31). Verbs:
 
       normalize <file.vtt>...   VTT -> <stem>.txt beside each input
-      digest                    (phase 2 -- delta digest builder)
+      digest [flags]            delta-aware observation digest builder
       post <digest.md> <rcpt>   (phase 3 -- broker delivery)
 
-    Only `normalize` exists so far; the other verbs are announced stubs
-    so the pipeline can point at this exe before each phase lands.
+    `post` is still an announced stub so the pipeline can point at this
+    exe before phase 3 lands.
 */
 
+#include <limits.h>
+#include <stdlib.h>
+
 #include "Normalizer.h"
+#include "DigestBuilder.h"
 
 using namespace Upp;
 using namespace SquawkFeed;
@@ -18,9 +22,10 @@ using namespace SquawkFeed;
 static void PrintUsage()
 {
 	Cout() << "SquawkFeed <verb> [args]\n"
-	       << "  normalize <file.vtt>...        write <stem>.txt beside each input\n"
-	       << "  digest [--days N] [...]        (not implemented yet -- phase 2)\n"
-	       << "  post <digest.md> <recipient>   (not implemented yet -- phase 3)\n";
+	       << "  normalize <file.vtt>...          write <stem>.txt beside each input\n"
+	       << "  digest [--days N] [--excerpt C] [--full] [--corpus D] [--outbox D]\n"
+	       << "                                 [--state F] build one delta digest\n"
+	       << "  post <digest.md> <recipient>     (not implemented yet -- phase 3)\n";
 }
 
 static String TranscriptPathFor(const String& vtt_path)
@@ -81,6 +86,120 @@ static int RunNormalize(const Vector<String>& args)
 	return fail ? 1 : 0;
 }
 
+// Strict integer parse for flag values (argparse rejects non-integers too).
+static bool SfParseInt(const String& s, int& out)
+{
+	const char *p = s;
+	char *end = nullptr;
+	long long v = strtoll(p, &end, 10);
+	if(end == p || *end != '\0' || v < INT_MIN || v > INT_MAX)
+		return false;
+	out = (int)v;
+	return true;
+}
+
+// Flag parser shared by the value-taking digest flags: accepts both
+// "--flag value" and "--flag=value", mirroring argparse. Returns false on
+// unknown/malformed input after reporting to Cerr.
+static bool DbTakeValue(const Vector<String>& args, int& i, const char *name,
+                        const char *&value)
+{
+	String pref = String("--") + name;
+	const String& a = args[i];
+	if(a == pref) {
+		if(i + 1 >= args.GetCount()) {
+			Cerr() << "SquawkFeed digest: " << pref << " requires a value\n";
+			return false;
+		}
+		value = ~args[++i];
+		return true;
+	}
+	if(a.StartsWith(pref + "=")) {
+		value = ~a.Mid((int)pref.GetLength() + 1);
+		return true;
+	}
+	return false;
+}
+
+static int RunDigest(const Vector<String>& args)
+{
+	DigestOptions opts;
+	for(int i = 0; i < args.GetCount(); ) {
+		const String& a = args[i];
+		const char *val = nullptr;
+		if(a == "--full") {
+			opts.full = true;
+			i++;
+			continue;
+		}
+		// --max-bytes is accepted-and-ignored on purpose: the Python tool
+		// defined it but never read it; keeping it preserves CLI parity for
+		// any invocation that still passes it.
+		if(a == "--days" || a.StartsWith("--days=")) {
+			if(!DbTakeValue(args, i, "days", val))
+				return 2;
+			if(!SfParseInt(String(val), opts.days)) {
+				Cerr() << "SquawkFeed digest: invalid integer '" << val << "' for --days\n";
+				return 2;
+			}
+			i++;
+			continue;
+		}
+		if(a == "--excerpt" || a.StartsWith("--excerpt=")) {
+			if(!DbTakeValue(args, i, "excerpt", val))
+				return 2;
+			if(!SfParseInt(String(val), opts.excerpt)) {
+				Cerr() << "SquawkFeed digest: invalid integer '" << val << "' for --excerpt\n";
+				return 2;
+			}
+			i++;
+			continue;
+		}
+		if(a == "--max-bytes" || a.StartsWith("--max-bytes=")) {
+			if(!DbTakeValue(args, i, "max-bytes", val))
+				return 2;
+			i++; // parsed, discarded (dead flag in the Python original)
+			continue;
+		}
+		if(a == "--corpus" || a.StartsWith("--corpus=")) {
+			if(!DbTakeValue(args, i, "corpus", val))
+				return 2;
+			opts.corpus = val;
+			i++;
+			continue;
+		}
+		if(a == "--outbox" || a.StartsWith("--outbox=")) {
+			if(!DbTakeValue(args, i, "outbox", val))
+				return 2;
+			opts.outbox = val;
+			i++;
+			continue;
+		}
+		if(a == "--state" || a.StartsWith("--state=")) {
+			if(!DbTakeValue(args, i, "state", val))
+				return 2;
+			opts.state = val;
+			i++;
+			continue;
+		}
+		Cerr() << "SquawkFeed digest: unrecognized argument " << a << "\n";
+		PrintUsage();
+		return 2;
+	}
+
+	DigestResult res = BuildDigest(opts);
+	if(!res.ok) {
+		Cerr() << "SquawkFeed digest: " << res.error << "\n";
+		return 1;
+	}
+	// Stdout contract shared with squawk_pipeline.ps1 stage 3: one line
+	// matching '(\d+) new videos' and one containing ' -> ' + md path.
+	Cout() << "digest: " << res.new_videos << " new videos across "
+	       << res.channels << " channels -> " << res.md_path << "\n";
+	Cout() << "message size: " << res.md_bytes << " bytes\n";
+	return 0;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine(); // fork convention: excludes argv[0]
@@ -98,8 +217,12 @@ CONSOLE_APP_MAIN
 		SetExitCode(RunNormalize(rest));
 		return;
 	}
-	if(verb == "digest" || verb == "post") {
-		Cerr() << "SquawkFeed " << verb << ": not implemented yet (migration phases 2/3).\n";
+	if(verb == "digest") {
+		SetExitCode(RunDigest(rest));
+		return;
+	}
+	if(verb == "post") {
+		Cerr() << "SquawkFeed post: not implemented yet (migration phase 3).\n";
 		SetExitCode(2);
 		return;
 	}
