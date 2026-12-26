@@ -1,0 +1,13 @@
+description "SweAgent Sandbox Observer -- hermetic memory-behavior harness (task 8)";
+
+uses
+        Core,
+        SweAgent,
+        SuperIntelligence/Provider;
+
+file
+        main.cpp,
+        Scenarios.cpp;
+
+mainconfig
+        "" = "";
