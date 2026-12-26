@@ -2,6 +2,16 @@
 
 NAMESPACE_UPP
 
+// The session context every tool dispatch pushes: the thread's project tag and
+// the personal-memory exclusion flag, both from this agent's config.
+static ToolSessionContext SessionContextForConfig(const AgentConfig& config)
+{
+	ToolSessionContext ctx;
+	ctx.project_tag = config.project_tag;
+	ctx.hide_personal = config.hide_personal_memory;
+	return ctx;
+}
+
 Agent::Agent(int max_steps_)
 	: max_steps(max_steps_), step(0)
 {
@@ -421,6 +431,7 @@ bool Agent::RunLocalCommand(const String& command, bool preserve_cancel)
 	else {
 		if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
 			shell->timeout_seconds = config.tool_timeout_secs;
+		tool->SetSessionContext(SessionContextForConfig(config));
 		observation = AsString(tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir
 		                                                                                : config.tool_dir,
 		                                                &cancel_requested));
@@ -655,6 +666,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			else {
 				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
 					shell->timeout_seconds = config.tool_timeout_secs;
+				tool->SetSessionContext(SessionContextForConfig(config));
 				Value res = tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir : config.tool_dir,
 				                                     &cancel_requested);
 				observation = AsString(res);

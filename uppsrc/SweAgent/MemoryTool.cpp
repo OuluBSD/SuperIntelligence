@@ -298,7 +298,7 @@ int SweMemoryStore::ImportLegacyNotes(const String& workspace_dir) {
 	return imported;
 }
 
-Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir) {
+Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir, const String& project_tag) {
 	ImportLegacyNotes(workspace_dir);
 	Vector<String> names;
 	String pdir = PersonalDir();
@@ -306,7 +306,10 @@ Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir) {
 		for(const MemoryRecord& rec : MemoryListScope(pdir))
 			names.Add(rec.name);
 	}
-	String prj = ProjectDirForWorkspace(workspace_dir);
+	String slug = ProjectSlugForTag(project_tag);
+	if(slug.IsEmpty())
+		slug = ProjectSlugForWorkspace(workspace_dir);
+	String prj = slug.IsEmpty() ? String() : ProjectDirForSlug(slug);
 	if(!prj.IsEmpty()) {
 		for(const MemoryRecord& rec : MemoryListScope(prj)) {
 			bool seen = false;
@@ -336,11 +339,16 @@ struct MemScopePair : Moveable<MemScopePair> {
 	String label;   // "personal" or the project slug
 };
 
-// The focused workspace's project scope. The label is the resolved slug
-// ("<org>/<repo>") itself -- never PlansRoot() string surgery on the dir:
-// orgs bound to their own roots make any path slicing produce garbage.
-static bool ActiveProjectScope(const String& workspace_dir, String& dir, String& label) {
-	String slug = SweMemoryStore::ProjectSlugForWorkspace(workspace_dir);
+// The focused project's scope. project_tag (a thread's #project tag) wins when
+// it names a registered project; otherwise the workspace heuristic decides. The
+// label is the resolved slug ("<org>/<repo>") itself -- never PlansRoot() string
+// surgery on the dir: orgs bound to their own roots make any path slicing
+// produce garbage.
+static bool ActiveProjectScope(const String& workspace_dir, const String& project_tag,
+                               String& dir, String& label) {
+	String slug = SweMemoryStore::ProjectSlugForTag(project_tag);
+	if(slug.IsEmpty())
+		slug = SweMemoryStore::ProjectSlugForWorkspace(workspace_dir);
 	if(slug.IsEmpty())
 		return false;
 	dir = SweMemoryStore::ProjectDirForSlug(slug);
@@ -350,7 +358,8 @@ static bool ActiveProjectScope(const String& workspace_dir, String& dir, String&
 	return true;
 }
 
-static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool include_personal) {
+static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool include_personal,
+                                         const String& project_tag) {
 	Vector<MemScopePair> scopes;
 	String pdir = SweMemoryStore::PersonalDir();
 	if(!pdir.IsEmpty() && include_personal && !SweMemoryStore::PersonalExcluded()) {
@@ -360,7 +369,7 @@ static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool inclu
 		scopes.Add(pick(p));
 	}
 	String dir, label;
-	if(ActiveProjectScope(workspace_dir, dir, label)) {
+	if(ActiveProjectScope(workspace_dir, project_tag, dir, label)) {
 		MemScopePair j;
 		j.dir = dir;
 		j.label = label;
@@ -372,10 +381,11 @@ static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool inclu
 Vector<SweMemoryStore::NoteHit> SweMemoryStore::SearchScopes(const String& workspace_dir,
                                                              const String& query,
                                                              const String& topic, int max_hits,
-                                                             bool include_personal) {
+                                                             bool include_personal,
+                                                             const String& project_tag) {
 	ImportLegacyNotes(workspace_dir);
 	Vector<NoteHit> hits;
-	for(const MemScopePair& scope : ActiveScopes(workspace_dir, include_personal)) {
+	for(const MemScopePair& scope : ActiveScopes(workspace_dir, include_personal, project_tag)) {
 		Vector<MemoryHit> found = MemorySearch(scope.dir, query, topic, max_hits <= 0 ? 50 : max_hits * 2);
 		for(const MemoryHit& h : found) {
 			NoteHit& hit = hits.Add();
@@ -435,16 +445,19 @@ Value MemorySaveTool::Execute(const ValueMap& args, const String& workspace_dir)
 
 	SweMemoryStore::ImportLegacyNotes(workspace_dir);
 
-	bool personal_allowed = include_personal && !SweMemoryStore::PersonalExcluded();
+	bool personal_allowed = include_personal && !session_ctx.hide_personal &&
+	                        !SweMemoryStore::PersonalExcluded();
 	String scope = ToLower(TrimBoth(AsString(args["scope"])));
 	String dir, label;
 	String problem;
 
 	auto choose_project = [&]() {
 		String prj, slug_label;
-		if(!ActiveProjectScope(workspace_dir, prj, slug_label)) {
-			problem = workspace_dir.IsEmpty() ? "no workspace directory is set"
-			                                      : "the workspace does not resolve to a registered project";
+		if(!ActiveProjectScope(workspace_dir, session_ctx.project_tag, prj, slug_label)) {
+			problem = session_ctx.project_tag.IsEmpty()
+			        ? (workspace_dir.IsEmpty() ? "no workspace directory is set"
+			                                   : "the workspace does not resolve to a registered project")
+			        : "the session's project tag does not name a registered project";
 			return false;
 		}
 		dir = prj;
@@ -559,7 +572,9 @@ Value MemorySearchTool::Execute(const ValueMap& args, const String& workspace_di
 		max_hits = max(1, (int)args["max_results"]);
 	String topic = AsString(args["topic"]);
 	Vector<SweMemoryStore::NoteHit> hits =
-		SweMemoryStore::SearchScopes(workspace_dir, query, topic, max_hits, include_personal);
+		SweMemoryStore::SearchScopes(workspace_dir, query, topic, max_hits,
+		                             include_personal && !session_ctx.hide_personal,
+		                             session_ctx.project_tag);
 	if(hits.IsEmpty())
 		return "No memory notes match the query.";
 	StringBuffer sb;

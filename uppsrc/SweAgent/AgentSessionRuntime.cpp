@@ -159,6 +159,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.max_steps = info.max_steps;
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt = PromptStore::Load(info.workspace_dir);
+	agent.config.project_tag = info.project;
 	if(!agent.config.api_key.IsEmpty() && !agent.config.api_key.StartsWith("${"))
 		return nullptr;
 
@@ -1349,10 +1350,13 @@ bool AgentSessionRuntime::SetProject(const String& id, const String& project, St
 		String old_project = session->info.project;
 		int64 old_updated = session->info.updated, old_modified = session->info.modified;
 		session->info.project = clean;
+		// The running agent picks the new tag up on its next tool dispatch.
+		session->agent.config.project_tag = clean;
 		// A tag is a change the user made to the thread, as a rename is: Last Modified follows it.
 		session->info.updated = session->info.modified = Now();
 		if(!SaveCatalogLocked()) {
 			session->info.project = old_project;
+			session->agent.config.project_tag = old_project;
 			session->info.updated = old_updated;
 			session->info.modified = old_modified;
 			error = "failed to persist agent catalog";

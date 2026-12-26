@@ -1,6 +1,14 @@
 #ifndef _SweAgent_Tool_h_
 #define _SweAgent_Tool_h_
 
+// Per-dispatch session context for scope-aware tools (memory, plans). The Agent
+// fills it from its config before every tool call; the base hook is a no-op so
+// only tools that care override SetSessionContext.
+struct ToolSessionContext : Moveable<ToolSessionContext> {
+	String project_tag;           // the thread's #project tag (raw text, may be empty)
+	bool   hide_personal = false;  // mirrors AgentConfig.hide_personal_memory
+};
+
 class Tool : public Moveable<Tool> {
 public:
 	virtual ~Tool() {}
@@ -10,6 +18,8 @@ public:
 	virtual String GetDescription() const = 0;
 	virtual ValueMap GetParametersSchema() const = 0;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const = 0;
+	// Called by the Agent right before Execute with the current session context.
+	virtual void SetSessionContext(const ToolSessionContext& ctx) {}
 	// True for tools that run commands or change files. A host that installs
 	// Agent::WhenApproveTool is asked before each call of such a tool.
 	virtual bool NeedsApproval() const { return false; }

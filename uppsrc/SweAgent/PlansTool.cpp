@@ -34,19 +34,24 @@ ManagerStore *PlansStoreFor(String& error) {
 	return &store;
 }
 
-// The project a parameter names, falling back to the workspace's own project.
-String ResolveProject(const String& project_param, const String& workspace_dir, ManagerStore& store,
-                      String& error) {
+// The project a parameter names, falling back to the session's project tag and
+// then to the workspace's own project.
+String ResolveProject(const String& project_param, const String& project_tag,
+                      const String& workspace_dir, ManagerStore& store, String& error) {
 	String slug = TrimBoth(project_param);
+	if(slug.IsEmpty())
+		slug = SweMemoryStore::ProjectSlugForTag(project_tag);
 	if(slug.IsEmpty() && !workspace_dir.IsEmpty())
 		slug = SweMemoryStore::ProjectSlugForWorkspace(workspace_dir);
 	if(slug.IsEmpty()) {
-		error = "no project given and the workspace does not resolve to one; pass 'project' as <org>/<repo>";
+		error = project_tag.IsEmpty()
+		      ? "no project given and the workspace does not resolve to one; pass 'project' as <org>/<repo>"
+		      : "the session's project tag does not name a registered project";
 		return String();
 	}
 	slug = store.ResolveProjectSlug(slug);
 	if(slug.IsEmpty()) {
-		error = "unknown project: " + TrimBoth(project_param);
+		error = "unknown project: " + (project_param.IsEmpty() ? project_tag : TrimBoth(project_param));
 		return String();
 	}
 	return slug;
@@ -69,7 +74,7 @@ Vector<String> PlansTasksTool::GetAliases() const {
 
 String PlansTasksTool::GetDescription() const {
 	return "List a managed project's phases, tasks and their status, or show one task in full. Parameters: "
-	       "project (string, optional: <org>/<repo>; defaults to the focused workspace's project), phase "
+	       "project (string, optional: <org>/<repo>; defaults to the session's project tag, then the focused workspace's project), phase "
 	       "(number, optional filter), seq (number, optional: print that task's full description, instructions "
 	       "and result). Read-only.";
 }
@@ -78,7 +83,7 @@ ValueMap PlansTasksTool::GetParametersSchema() const {
 	ValueMap properties;
 	ValueMap project_p;
 	project_p.Add("type", "string");
-	project_p.Add("description", "Project slug <org>/<repo>; omitted means the focused workspace's project.");
+	project_p.Add("description", "Project slug <org>/<repo>; omitted means the session's project tag, then the focused workspace's project.");
 	properties.Add("project", project_p);
 	ValueMap phase_p;
 	phase_p.Add("type", "number");
@@ -97,7 +102,7 @@ Value PlansTasksTool::Execute(const ValueMap& args, const String& workspace_dir)
 	ManagerStore* store = PlansStoreFor(error);
 	if(!store)
 		return "Error: " + error + ".";
-	String slug = ResolveProject(AsString(args["project"]), workspace_dir, *store, error);
+	String slug = ResolveProject(AsString(args["project"]), session_ctx.project_tag, workspace_dir, *store, error);
 	if(slug.IsEmpty())
 		return "Error: " + error + ".";
 
@@ -162,7 +167,7 @@ ValueMap PlansTaskSetTool::GetParametersSchema() const {
 	ValueMap properties;
 	ValueMap project_p;
 	project_p.Add("type", "string");
-	project_p.Add("description", "Project slug <org>/<repo>; omitted means the focused workspace's project.");
+	project_p.Add("description", "Project slug <org>/<repo>; omitted means the session's project tag, then the focused workspace's project.");
 	properties.Add("project", project_p);
 	ValueMap seq_p;
 	seq_p.Add("type", "number");
@@ -196,7 +201,7 @@ Value PlansTaskSetTool::Execute(const ValueMap& args, const String& workspace_di
 	int seq = (int)(IsNull(args["seq"]) ? Value(0) : args["seq"]);
 	if(seq <= 0)
 		return "Error: missing required parameter 'seq'.";
-	String slug = ResolveProject(AsString(args["project"]), workspace_dir, *store, error);
+	String slug = ResolveProject(AsString(args["project"]), session_ctx.project_tag, workspace_dir, *store, error);
 	if(slug.IsEmpty())
 		return "Error: " + error + ".";
 	const Task* t = FindTaskRow(*store, slug, seq);

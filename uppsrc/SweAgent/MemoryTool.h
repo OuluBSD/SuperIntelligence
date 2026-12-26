@@ -4,7 +4,8 @@
 // Native wiring to the Plans memory store (BazaarCore Manager package, Seppo's
 // 2026-12-25 plan). A session sees two scopes: personal memory (<root>/user-memory)
 // and the focused project's memory (<root>/<org>/<repo>/memory); the personal scope
-// can be excluded with SWEAGENT_MEMORY_NO_PERSONAL=1 or per-tool SetIncludePersonal.
+// can be excluded with SWEAGENT_MEMORY_NO_PERSONAL=1, AgentConfig.hide_personal_memory
+// (pushed via SetSessionContext), or per-tool SetIncludePersonal.
 // Every write funnels through the guarded MemorySet path -- interval + questionnaire
 // guards apply identically to agents and humans; erasure stays unguarded upstream.
 
@@ -30,8 +31,8 @@ public:
 	static int ImportLegacyNotes(const String& workspace_dir);
 
 	// Record names visible to the session (personal unless excluded, plus the
-	// focused project), sorted.
-	static Vector<String> ListNotes(const String& workspace_dir);
+	// focused project -- project_tag wins over the workspace heuristic), sorted.
+	static Vector<String> ListNotes(const String& workspace_dir, const String& project_tag = String());
 
 	static String SanitizeTitle(const String& title);
 
@@ -49,8 +50,11 @@ public:
 		int    score = 0;
 		Vector<String> snippets;
 	};
+	// project_tag (when it names a registered project) takes precedence over
+	// the workspace heuristic for the project scope; pass "" for workspace-only.
 	static Vector<NoteHit> SearchScopes(const String& workspace_dir, const String& query,
-	                                    const String& topic, int max_hits, bool include_personal);
+	                                    const String& topic, int max_hits, bool include_personal,
+	                                    const String& project_tag = String());
 };
 
 class MemorySaveTool : public Tool {
@@ -63,6 +67,11 @@ public:
 	// Per-session personal-scope toggle; defaults to the environment setting.
 	void SetIncludePersonal(bool v) { include_personal = v; }
 	bool include_personal = true;
+	// Dispatch-time session context: the thread's project tag wins over the
+	// workspace heuristic when it names a registered project, and hide_personal
+	// excludes the personal scope like SWEAGENT_MEMORY_NO_PERSONAL does.
+	void SetSessionContext(const ToolSessionContext& ctx) override { session_ctx = ctx; }
+	ToolSessionContext session_ctx;
 };
 
 class MemorySearchTool : public Tool {
@@ -74,6 +83,8 @@ public:
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
 	void SetIncludePersonal(bool v) { include_personal = v; }
 	bool include_personal = true;
+	void SetSessionContext(const ToolSessionContext& ctx) override { session_ctx = ctx; }
+	ToolSessionContext session_ctx;
 };
 
 #endif

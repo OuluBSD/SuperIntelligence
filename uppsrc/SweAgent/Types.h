@@ -32,6 +32,11 @@ struct AgentConfig : Moveable<AgentConfig> {
 	// Hide the personal memory scope from the UI's memory views (/memory picker, lists).
 	// The agent-side tools consult SWEAGENT_MEMORY_NO_PERSONAL instead.
 	bool hide_personal_memory = false;
+	// The thread's #project tag (raw text; "" when untagged). Pushed into the
+	// scope-aware tools at dispatch time so memory/plans calls honour the
+	// session's focus instead of guessing from the workspace alone. Runtime
+	// state: deliberately not serialized or visited.
+	String project_tag;
 
 	AgentConfig() = default;
 	AgentConfig(const AgentConfig& o)
@@ -60,7 +65,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  session_id(o.session_id),
 		  price_input_per_million(o.price_input_per_million),
 		  price_output_per_million(o.price_output_per_million),
-		  hide_personal_memory(o.hide_personal_memory) {}
+		  hide_personal_memory(o.hide_personal_memory),
+		  project_tag(o.project_tag) {}
 	AgentConfig(AgentConfig&&) = default;
 	AgentConfig& operator=(const AgentConfig& o) {
 		provider_endpoint = o.provider_endpoint;
@@ -89,6 +95,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		price_input_per_million = o.price_input_per_million;
 		price_output_per_million = o.price_output_per_million;
 		hide_personal_memory = o.hide_personal_memory;
+		project_tag = o.project_tag;
 		return *this;
 	}
 	AgentConfig& operator=(AgentConfig&&) = default;

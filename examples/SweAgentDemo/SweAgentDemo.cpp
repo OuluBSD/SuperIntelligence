@@ -6322,12 +6322,172 @@ static bool RunTest53()
 	return success;
 }
 
+// SI task 7 gap 1: the thread's #project tag and hide_personal_memory reach the
+// scope-aware tools at dispatch time, so memory/plans calls honour the session's
+// focus instead of resolving by workspace_dir alone.
+static bool RunTest54()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 54: Session Context for Tools                     ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_session_ctx_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+	SweMemoryStore::SetRootOverride(root);
+
+	// Register a fixture project with one phase and one task so tag resolution
+	// has something registered to find.
+	String prj = AppendFileName(root, "Acme/Demo");
+	RealizeDirectory(AppendFileName(prj, "phases"));
+	RealizeDirectory(AppendFileName(prj, "tasks"));
+	SaveFile(AppendFileName(prj, "project.json"),
+	         "{\n\t\"title\": \"Acme/Demo\",\n\t\"description\": \"fixture project\",\n"
+	         "\t\"status\": \"open\",\n\t\"slug\": \"Acme/Demo\",\n\t\"org\": \"Acme\",\n"
+	         "\t\"strategy\": 0,\n\t\"strategy_note\": \"\"\n}\n");
+	SaveFile(AppendFileName(prj, "phases/001-setup.json"),
+	         "{\n\t\"seq\": 1,\n\t\"project\": \"Acme/Demo\",\n\t\"title\": \"Setup\",\n"
+	         "\t\"description\": \"\",\n\t\"status\": \"open\",\n\t\"slug\": \"setup\"\n}\n");
+	SaveFile(AppendFileName(prj, "tasks/001-seeded-task.json"),
+	         "{\n\t\"seq\": 1,\n\t\"project\": \"Acme/Demo\",\n\t\"phase_seq\": 1,\n"
+	         "\t\"title\": \"seeded task\",\n\t\"description\": \"\",\n\t\"details\": \"\",\n"
+	         "\t\"instructions\": \"\",\n\t\"result\": \"\",\n\t\"status\": \"open\",\n"
+	         "\t\"link_next_task\": 0,\n\t\"urgency\": 0,\n\t\"urgency_note\": \"\",\n"
+	         "\t\"participation\": \"agent-doable\",\n\t\"slug\": \"seeded-task\"\n}\n");
+
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	// A workspace that resolves to nothing: every positive route below must come
+	// from the session context, never from the workspace heuristic.
+	String ws = AppendFileName(GetTempPath(), "sweagent_ctx_nowhere");
+	RealizeDirectory(ws);
+
+	// memory_save routed by the session tag ("#" prefix accepted like everywhere else).
+	MemorySaveTool save;
+	ToolSessionContext ctx;
+	ctx.project_tag = "#Acme/Demo";
+	save.SetSessionContext(ctx);
+	ValueMap v;
+	v.Add("title", Value("tag_route"));
+	v.Add("content", Value("Saved via the session tag; zebrafish token proves the search hit.\n"));
+	String r = save.Execute(v, ws);
+	check(r.Find("Memory saved: 'tag_route'") >= 0 && r.Find("Acme/Demo memory") >= 0,
+	      "the tag routes the save to the project scope: " + r);
+
+	// An untagged tool still lands in personal memory with the same workspace.
+	MemorySaveTool plain;
+	ValueMap p1;
+	p1.Add("title", Value("personal_note"));
+	p1.Add("content", Value("Untagged saves stay personal.\n"));
+	r = plain.Execute(p1, ws);
+	check(r.Find("personal memory") >= 0, "untagged: workspace-only behavior unchanged: " + r);
+
+	// memory_search sees the tagged record through the same tag.
+	MemorySearchTool search;
+	search.SetSessionContext(ctx);
+	ValueMap q;
+	q.Add("query", Value("zebrafish"));
+	r = search.Execute(q, ws);
+	check(r.Find("tag_route") >= 0 && r.Find("[Acme/Demo]") >= 0,
+	      "the tag routes the search to the project scope: " + r);
+
+	// hide_personal_memory refuses explicit personal writes ...
+	ToolSessionContext hid;
+	hid.hide_personal = true;
+	MemorySaveTool hsave;
+	hsave.SetSessionContext(hid);
+	ValueMap hv;
+	hv.Add("title", Value("should_not_land"));
+	hv.Add("content", Value("x\n"));
+	hv.Add("scope", Value("personal"));
+	r = hsave.Execute(hv, ws);
+	check(r.Find("Error: cannot save") >= 0 && r.Find("excluded") >= 0,
+	      "hide_personal refuses the personal scope: " + r);
+	// ... and drops personal from the auto scope (project unresolvable -> refusal).
+	ValueMap hv2;
+	hv2.Add("title", Value("should_not_land"));
+	hv2.Add("content", Value("y\n"));
+	r = hsave.Execute(hv2, ws);
+	// The auto scope tries project first (unresolvable here), then personal, which
+	// the context excludes -- so the refusal names the exclusion.
+	check(r.Find("Error: cannot save") >= 0 && r.Find("excluded") >= 0,
+	      "hide_personal leaves no fallback scope: " + r);
+	// Searches skip personal too.
+	MemorySearchTool hsearch;
+	hsearch.SetSessionContext(hid);
+	ValueMap hq;
+	hq.Add("query", Value("personal_note"));
+	r = hsearch.Execute(hq, ws);
+	check(r.Find("No memory notes match") >= 0, "hide_personal hides personal from search: " + r);
+
+	// plans_tasks resolves through the tag with no 'project' parameter.
+	PlansTasksTool pt;
+	pt.SetSessionContext(ctx);
+	r = pt.Execute(ValueMap(), ws);
+	check(r.Left(9) == "Acme/Demo" && r.Find("ph1 Setup") >= 0 && r.Find("#1 [open] seeded task") >= 0,
+	      "plans_tasks honours the session tag: " + r);
+
+	// With no tag, the workspace leaf-name heuristic still resolves Acme/Demo.
+	String ws2 = AppendFileName(GetTempPath(), "sweagent_ctx_ws/Demo");
+	RealizeDirectory(ws2);
+	MemorySaveTool fsave;
+	ValueMap fv;
+	fv.Add("title", Value("ws_fallback"));
+	fv.Add("content", Value("Reached through the workspace fallback.\n"));
+	r = fsave.Execute(fv, ws2);
+	check(r.Find("Acme/Demo memory") >= 0, "workspace fallback intact without a tag: " + r);
+
+	// Tags are free-form user input: one that names no registered project does
+	// not block the write -- resolution falls back to the workspace heuristic,
+	// exactly like the TUI's FocusedProjectSlug().
+	ToolSessionContext bad;
+	bad.project_tag = "Nope/Missing";
+	MemorySaveTool bsave;
+	bsave.SetSessionContext(bad);
+	ValueMap bv;
+	bv.Add("title", Value("bad_tag"));
+	bv.Add("content", Value("x\n"));
+	r = bsave.Execute(bv, ws2);
+	check(r.Find("Acme/Demo memory") >= 0, "an unregistered tag falls back to the workspace: " + r);
+
+	// AgentConfig carries the tag through copies (the plumbing Agents dispatch from).
+	AgentConfig cfg;
+	cfg.project_tag = "Acme/Demo";
+	AgentConfig copied(cfg);
+	AgentConfig assigned;
+	assigned = cfg;
+	check(copied.project_tag == "Acme/Demo" && assigned.project_tag == "Acme/Demo",
+	      "AgentConfig copy/assign carry the project tag");
+
+	SweMemoryStore::SetRootOverride(String());
+	DeleteFolderDeep(root);
+	DeleteFolderDeep(ws);
+	DeleteFolderDeep(AppendFileName(GetTempPath(), "sweagent_ctx_ws"));
+	Cout() << (success ? "Task 54 PASSED (session context for tools)\n" : "Task 54 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 54) {
+			bool success = RunTest54();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 53) {
 			bool success = RunTest53();
 			SetExitCode(success ? 0 : 1);
@@ -6562,6 +6722,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest46()) all_ok = false;
 		if(!RunTest52()) all_ok = false;
 		if(!RunTest53()) all_ok = false;
+		if(!RunTest54()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

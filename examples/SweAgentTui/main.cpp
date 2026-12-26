@@ -1165,7 +1165,9 @@ class SweAgentTuiWindow : public TopWindow {
 		if(!model.IsEmpty())
 			agent_.config.model_name = model;
 		if(agent_.config.system_prompt.IsEmpty())
-			agent_.config.system_prompt = "You are a helpful assistant. Respond clearly and concisely.";
+			// Same resolution as AgentSessionRuntime: local override, repo default,
+			// compiled fallback -- never a divergent hardcoded prompt.
+			agent_.config.system_prompt = PromptStore::Load(workspace_);
 		if(!settings_error.IsEmpty())
 			status_.SetText("Settings warning: " + settings_error);
 		else
