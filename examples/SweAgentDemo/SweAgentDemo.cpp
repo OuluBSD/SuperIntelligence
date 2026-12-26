@@ -1866,6 +1866,81 @@ static bool RunTest25()
 		return false;
 	}
 
+	// Tool-level topics: comma-splitting on write, omitted keeps the stored list,
+	// replacement and clearing, and the search tool honoring the topic filter.
+	auto probe_args = [](const char* content, const char* topics) {
+		ValueMap m;
+		m.Add("title", Value("topic probe"));
+		m.Add("content", Value(content));
+		m.Add("scope", Value("personal"));
+		if(topics)
+			m.Add("topics", Value(topics));
+		return m;
+	};
+	String rs = save_tool.Execute(probe_args("zephyr quokka alignment probe\n", " ui ,  smoke "), ws);
+	if(rs.Find("Memory saved: 'topic probe'") < 0 || rs.Find("created") < 0) {
+		Cerr() << "FAILED: topics create mismatch: " << rs << "\n";
+		return false;
+	}
+	MemoryRecord tprobe;
+	if(!MemoryGet(pdir, "topic probe", tprobe)) {
+		Cerr() << "FAILED: topic probe unreadable\n";
+		return false;
+	}
+	if(tprobe.topics.GetCount() != 2 || tprobe.topics[0] != "ui" || tprobe.topics[1] != "smoke") {
+		Cerr() << "FAILED: topics not split/trimmed on write\n";
+		return false;
+	}
+	rs = save_tool.Execute(probe_args("zephyr quokka alignment probe v2\n", NULL), ws);
+	if(rs.Find("updated") < 0) {
+		Cerr() << "FAILED: topics-preserving edit mismatch: " << rs << "\n";
+		return false;
+	}
+	if(!MemoryGet(pdir, "topic probe", tprobe) ||
+	   tprobe.topics.GetCount() != 2 || tprobe.text.Find("v2") < 0) {
+		Cerr() << "FAILED: text-only edit clobbered stored topics\n";
+		return false;
+	}
+	ValueMap tq;
+	tq.Add("query", Value("quokka"));
+	tq.Add("topic", Value("smoke"));
+	rs = AsString(search_tool.Execute(tq, ws));
+	if(rs.Find("topic probe [personal]") < 0) {
+		Cerr() << "FAILED: topic-filtered search miss: " << rs << "\n";
+		return false;
+	}
+	tq.Clear();
+	tq.Add("query", Value("quokka"));
+	tq.Add("topic", Value("nope"));
+	if(AsString(search_tool.Execute(tq, ws)).Find("No memory notes match") < 0) {
+		Cerr() << "FAILED: wrong-topic search should be empty\n";
+		return false;
+	}
+	rs = save_tool.Execute(probe_args("zephyr quokka alignment probe v3\n", "gamma"), ws);
+	if(rs.Find("updated") < 0) {
+		Cerr() << "FAILED: topic replacement mismatch: " << rs << "\n";
+		return false;
+	}
+	if(!MemoryGet(pdir, "topic probe", tprobe) ||
+	   tprobe.topics.GetCount() != 1 || tprobe.topics[0] != "gamma") {
+		Cerr() << "FAILED: replace-semantics mismatch\n";
+		return false;
+	}
+	// An explicit empty list clears the topics.
+	rs = save_tool.Execute(probe_args("zephyr quokka alignment probe v4", ""), ws);
+	if(rs.Find("updated") < 0) {
+		Cerr() << "FAILED: topic clear mismatch: " << rs << "\n";
+		return false;
+	}
+	if(!MemoryGet(pdir, "topic probe", tprobe) || !tprobe.topics.IsEmpty()) {
+		Cerr() << "FAILED: empty topic list did not clear\n";
+		return false;
+	}
+	if(!MemoryDelete(pdir, "topic probe")) {
+		Cerr() << "FAILED: topic probe cleanup failed\n";
+		return false;
+	}
+
 	// Per-tool personal exclusion.
 	MemorySaveTool offline_tool;
 	offline_tool.include_personal = false;
@@ -1909,7 +1984,7 @@ static bool RunTest25()
 	DeleteFolderDeep(ws);
 	DeleteFolderDeep(ws2);
 	DeleteFolderDeep(root);
-	Cout() << "Task 25 PASSED (Verified guarded save, ranked search, questionnaire, penalty, erase and import)\n";
+	Cout() << "Task 25 PASSED (Verified guarded save, topics, ranked search, questionnaire, penalty, erase and import)\n";
 	return true;
 }
 

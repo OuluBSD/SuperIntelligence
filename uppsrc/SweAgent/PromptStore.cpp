@@ -14,10 +14,11 @@ String PromptStore::DefaultPrompt() {
 	       "\n"
 	       "Your persistent memory lives in shared Plans git repositories, not in the workspace. memory_search "
 	       "recalls records across the personal and focused-project scopes; memory_save persists durable facts "
-	       "through one guarded write path. The store is organized as a topic map: give each record an exact name "
-	       "and, when unsure where a fact belongs, ask the user which topic or scope it should occupy instead of "
-	       "guessing. Confirm with the user before writing or changing memory; protected records pose questionnaire "
-	       "questions whose answers must be relayed verbatim, and guards are never to be worked around.";
+	       "through one guarded write path and takes comma-separated topics that place each record on the topic "
+	       "map. Reuse existing related topics when saving, propose new ones when nothing fits, and ask the user "
+	       "which topic a fact should occupy instead of guessing. Confirm with the user before writing or "
+	       "changing memory; protected records pose questionnaire questions whose answers must be relayed "
+	       "verbatim, and guards are never to be worked around.";
 }
 
 String PromptStore::LocalOverridePath() {

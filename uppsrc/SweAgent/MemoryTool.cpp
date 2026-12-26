@@ -35,6 +35,21 @@ static String ExpandHome(String path) {
 	return NormalizePath(path);
 }
 
+// Comma-separated list -> trimmed non-empty entries ("a, b ,,c" -> a,b,c).
+static Vector<String> SplitTopicList(const String& text) {
+	Vector<String> topics;
+	int start = 0;
+	for(int i = 0; i <= text.GetCount(); i++) {
+		if(i < text.GetCount() && text[i] != ',')
+			continue;
+		String t = TrimBoth(text.Mid(start, i - start));
+		if(!t.IsEmpty())
+			topics.Add(t);
+		start = i + 1;
+	}
+	return topics;
+}
+
 static String g_root_override;
 
 String SweMemoryStore::PlansRoot() {
@@ -312,9 +327,10 @@ Vector<String> MemorySaveTool::GetAliases() const {
 String MemorySaveTool::GetDescription() const {
 	return "Persist a durable memory record in the shared Plans store (personal and focused-project scopes). "
 	       "Parameters: title (string, required), content (string, required), scope (string, optional: "
-	       "'personal' or 'project', default project when resolvable else personal), answers (array of strings, "
-	       "optional: replies to a protected record's questionnaire). Writes go through the guarded path; a "
-	       "refusal explains the wait or asks the user the protection questions.";
+	       "'personal' or 'project', default project when resolvable else personal), topics (string, optional: "
+	       "comma-separated list placing the record on the topic map; replaces the stored list), answers (array "
+	       "of strings, optional: replies to a protected record's questionnaire). Writes go through the guarded "
+	       "path; a refusal explains the wait or asks the user the protection questions.";
 }
 
 ValueMap MemorySaveTool::GetParametersSchema() const {
@@ -322,6 +338,10 @@ ValueMap MemorySaveTool::GetParametersSchema() const {
 	properties.Add("title", MemStringParam("Short record name; stable identity across sessions."));
 	properties.Add("content", MemStringParam("Full record text (markdown allowed)."));
 	properties.Add("scope", MemStringParam("Target scope: 'personal' or 'project'; omitted means project first, then personal."));
+	properties.Add("topics", MemStringParam("Comma-separated topics placing the record on the topic map; "
+	                                        "replaces the previous list (an empty string clears it). "
+	                                        "Omit to keep what is stored. When unsure where a fact belongs, "
+	                                        "ask the user which topic it should occupy."));
 	properties.Add("answers", MemStringParam("Answers to the protected record's questions, in order, when editing one."));
 	ValueArray required;
 	required.Add("title");
@@ -402,7 +422,17 @@ Value MemorySaveTool::Execute(const ValueMap& args, const String& workspace_dir)
 			answers.Add(AsString(av[i]));
 	}
 
-	MemoryWriteResult r = MemorySet(dir, title, content, "SweAgent", answers, MemoryNowEpoch());
+	// Topics are optional metadata: key present (even empty) -> replace the stored
+	// list; key absent -> leave stored topics alone. Presence matters because
+	// Value::IsNull() also reports true for an empty string.
+	const Vector<String>* topics_ptr = nullptr;
+	Vector<String> topics_store;
+	if(args.Find("topics") >= 0) {
+		topics_store = SplitTopicList(AsString(args["topics"]));
+		topics_ptr = &topics_store;
+	}
+
+	MemoryWriteResult r = MemorySet(dir, title, content, "SweAgent", answers, MemoryNowEpoch(), topics_ptr);
 	if(!r.ok) {
 		StringBuffer sb;
 		sb << "Error: refused to write '" << title << "': " << r.error << "\n";
