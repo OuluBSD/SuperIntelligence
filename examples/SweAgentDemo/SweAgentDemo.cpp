@@ -1895,6 +1895,15 @@ static bool RunTest25()
 		Cerr() << "FAILED: legacy import idempotence mismatch\n";
 		return false;
 	}
+	// A successful import retires the legacy directory out of scope.
+	if(DirectoryExists(AppendFileName(ws2, AppendFileName(".sweagent", "memory")))) {
+		Cerr() << "FAILED: legacy directory not retired\n";
+		return false;
+	}
+	if(!FileExists(AppendFileName(ws2, AppendFileName(".sweagent", "memory.imported/legacy_note.md")))) {
+		Cerr() << "FAILED: retired note file missing\n";
+		return false;
+	}
 
 	SweMemoryStore::SetRootOverride(String());
 	DeleteFolderDeep(ws);

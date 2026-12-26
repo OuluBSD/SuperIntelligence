@@ -140,6 +140,30 @@ String SweMemoryStore::ProjectDirForWorkspace(const String& workspace_dir) {
 	return MemoryScopeDir(*StoreFor(PlansRoot()), slug);
 }
 
+String SweMemoryStore::ProjectSlugForTag(const String& tag) {
+	String name = TrimBoth(tag);
+	if(name.StartsWith("#"))
+		name = TrimBoth(name.Mid(1));
+	if(name.IsEmpty())
+		return String();
+	String root = PlansRoot();
+	if(root.IsEmpty())
+		return String();
+	return StoreFor(root)->ResolveProjectSlug(name);
+}
+
+String SweMemoryStore::ProjectDirForSlug(const String& slug) {
+	if(slug.IsEmpty())
+		return String();
+	String root = PlansRoot();
+	if(root.IsEmpty())
+		return String();
+	ManagerStore* store = StoreFor(root);
+	if(!store->FindProject(store->ResolveProjectSlug(slug)))
+		return String();
+	return MemoryScopeDir(*store, slug);
+}
+
 bool SweMemoryStore::PersonalExcluded() {
 	String v = ToLower(TrimBoth(GetEnv("SWEAGENT_MEMORY_NO_PERSONAL")));
 	return v == "1" || v == "true" || v == "yes" || v == "on";
@@ -163,7 +187,33 @@ int SweMemoryStore::ImportLegacyNotes(const String& workspace_dir) {
 		dir = PersonalDir();
 	if(dir.IsEmpty())
 		return 0;
-	return MemoryImportNotes(key, dir, "mgr-import", MemoryNowEpoch());
+	int imported = MemoryImportNotes(key, dir, "mgr-import", MemoryNowEpoch());
+	// Retire the legacy directory afterwards so notes written there later cannot
+	// drift back into scope; failures just leave the originals in place.
+	String retired = AppendFileName(GetFileFolder(src), "memory.imported");
+	RealizeDirectory(retired);
+	FindFile ff(AppendFileName(src, "*.md"));
+	while(ff) {
+		if(ff.IsFile()) {
+			String full = ff.GetPath();
+			int cut = -1;
+			for(int i = 0; i < full.GetCount(); i++)
+				if(full[i] == '/')
+					cut = i;
+			FileMove(full, AppendFileName(retired, full.Mid(cut + 1)));
+		}
+		ff.Next();
+	}
+	bool left_any = false;
+	FindFile rest(src);
+	while(rest) {
+		if(rest.IsFile())
+			left_any = true;
+		rest.Next();
+	}
+	if(!left_any)
+		DirectoryDelete(src);
+	return imported;
 }
 
 Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir) {

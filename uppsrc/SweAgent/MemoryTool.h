@@ -19,6 +19,10 @@ public:
 	static String PersonalDir();                            // <root>/user-memory or ""
 	static String ProjectSlugForWorkspace(const String& ws); // registered slug or ""
 	static String ProjectDirForWorkspace(const String& ws); // resolved slug dir or ""
+	// A thread's project tag ("#name" or bare name): the registered slug it names, or "".
+	static String ProjectSlugForTag(const String& tag);
+	// The memory directory of a registered slug, or "".
+	static String ProjectDirForSlug(const String& slug);
 	static bool   PersonalExcluded();                       // env toggle
 
 	// Idempotent one-time import of legacy <ws>/.sweagent/memory/*.md notes into

@@ -29,6 +29,9 @@ struct AgentConfig : Moveable<AgentConfig> {
 	String session_id;
 	double price_input_per_million = 0.0;
 	double price_output_per_million = 0.0;
+	// Hide the personal memory scope from the UI's memory views (/memory picker, lists).
+	// The agent-side tools consult SWEAGENT_MEMORY_NO_PERSONAL instead.
+	bool hide_personal_memory = false;
 
 	AgentConfig() = default;
 	AgentConfig(const AgentConfig& o)
@@ -56,7 +59,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  loop_global_limit(o.loop_global_limit),
 		  session_id(o.session_id),
 		  price_input_per_million(o.price_input_per_million),
-		  price_output_per_million(o.price_output_per_million) {}
+		  price_output_per_million(o.price_output_per_million),
+		  hide_personal_memory(o.hide_personal_memory) {}
 	AgentConfig(AgentConfig&&) = default;
 	AgentConfig& operator=(const AgentConfig& o) {
 		provider_endpoint = o.provider_endpoint;
@@ -84,6 +88,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		session_id = o.session_id;
 		price_input_per_million = o.price_input_per_million;
 		price_output_per_million = o.price_output_per_million;
+		hide_personal_memory = o.hide_personal_memory;
 		return *this;
 	}
 	AgentConfig& operator=(AgentConfig&&) = default;
@@ -112,7 +117,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 			("loop_global_limit", loop_global_limit)
 			("session_id", session_id)
 			("price_input_per_million", price_input_per_million)
-			("price_output_per_million", price_output_per_million);
+			("price_output_per_million", price_output_per_million)
+			("hide_personal_memory", hide_personal_memory);
 	}
 
 	void Visit(Vis& vis) {
@@ -139,7 +145,8 @@ struct AgentConfig : Moveable<AgentConfig> {
 		   ("loop_global_limit", loop_global_limit)
 		   ("session_id", session_id)
 		   ("price_input_per_million", price_input_per_million)
-		   ("price_output_per_million", price_output_per_million);
+		   ("price_output_per_million", price_output_per_million)
+		   ("hide_personal_memory", hide_personal_memory);
 	}
 };
 

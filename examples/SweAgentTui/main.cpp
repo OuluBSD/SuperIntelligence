@@ -2582,6 +2582,17 @@ class SessionWindow : public TopWindow {
 		}
 		return config_.workspace_dir;
 	}
+	// The project whose memory and tasks are in focus: the thread's project tag wins when it
+	// names a registered project, the workspace scan-root heuristic is the fallback.
+	String FocusedProjectSlug() {
+		AgentSessionInfo info;
+		if(details_ && runtime_ && runtime_->GetInfo(selected_id_, info) && !info.project.IsEmpty()) {
+			String slug = SweMemoryStore::ProjectSlugForTag(info.project);
+			if(!slug.IsEmpty())
+				return slug;
+		}
+		return SweMemoryStore::ProjectSlugForWorkspace(FocusedWorkspace());
+	}
 	struct MemRow : Moveable<MemRow> {
 		String dir;    // the scope directory
 		String scope;  // "personal" or the project slug
@@ -2628,21 +2639,22 @@ class SessionWindow : public TopWindow {
 			}
 		};
 		String pdir = SweMemoryStore::PersonalDir();
-		if(!pdir.IsEmpty() && !SweMemoryStore::PersonalExcluded())
+		if(!pdir.IsEmpty() && !config_.hide_personal_memory && !SweMemoryStore::PersonalExcluded())
 			add_scope(pdir, "personal", MemoryListScope(pdir));
-		String slug = SweMemoryStore::ProjectSlugForWorkspace(FocusedWorkspace());
-		if(!slug.IsEmpty())
-			add_scope(SweMemoryStore::ProjectDirForWorkspace(FocusedWorkspace()), slug,
-			          MemoryListScope(SweMemoryStore::ProjectDirForWorkspace(FocusedWorkspace())));
+		String slug = FocusedProjectSlug();
+		if(!slug.IsEmpty()) {
+			String prj = SweMemoryStore::ProjectDirForSlug(slug);
+			add_scope(prj, slug, MemoryListScope(prj));
+		}
 		return rows;
 	}
-	enum { MEM_VIEW = 1, MEM_EDIT = 2, MEM_ERASE = 3 };
+	enum { MEM_VIEW = 1, MEM_EDIT = 2, MEM_ERASE = 3, MEM_TOGGLE_PERSONAL = 4 };
 	void ShowMemory() {
 		while(true) {
 			Vector<MemRow> rows = MemoryRows();
 			PickerSpec s;
 			s.id = "memory";
-			s.title = "Memory records";
+			s.title = config_.hide_personal_memory ? "Memory records (personal hidden)" : "Memory records";
 			s.placeholder = "Search records";
 			s.large = true;
 			for(int i = 0; i < rows.GetCount(); i++) {
@@ -2650,10 +2662,25 @@ class SessionWindow : public TopWindow {
 				it.keywords = rows[i].text;
 				it.value = i;
 			}
-			s.hints << "enter" << "view" << "ctrl+e" << "guarded edit" << "ctrl+d" << "erase";
+			s.hints << "enter" << "view" << "ctrl+e" << "guarded edit" << "ctrl+d" << "erase"
+			       << "ctrl+y" << (config_.hide_personal_memory ? "show personal" : "hide personal");
 			s.actions.Add(PickerAction(K_CTRL_E, MEM_EDIT));
 			s.actions.Add(PickerAction(K_CTRL_D, MEM_ERASE, "Press ctrl+d again to erase"));
+			s.actions.Add(PickerAction(K_CTRL_Y, MEM_TOGGLE_PERSONAL));
 			PickerResult r = RunPicker(s);
+			if(r.action == MEM_TOGGLE_PERSONAL) {
+				config_.hide_personal_memory = !config_.hide_personal_memory;
+				if(!fake_) {
+					String serr;
+					if(!AuthStore::SaveSettings(config_, serr)) {
+						ShowToast("Saving the toggle failed: " + serr);
+						continue;
+					}
+				}
+				ShowToast(config_.hide_personal_memory ? "Personal memory hidden from this view"
+				                                       : "Personal memory shown in this view");
+				continue;
+			}
 			if(r.action == MEM_EDIT && r.item >= 0) {
 				EnterMemEdit(rows[r.item]);
 				return;
@@ -2745,11 +2772,10 @@ class SessionWindow : public TopWindow {
 		ManagerStore store;
 		store.SetRootDir(root);
 		store.LoadAll();
-		String slug = SweMemoryStore::ProjectSlugForWorkspace(FocusedWorkspace());
+		String slug = FocusedProjectSlug();
 		if(slug.IsEmpty()) {
-			ShowPopup(ErrorSpec("The focused workspace (" + FocusedWorkspace() +
-			                    ") does not resolve to a managed project.\nLink one with /workspace, "
-			                    "or start the thread inside the project directory."));
+			ShowPopup(ErrorSpec("No managed project in focus.\nTag the thread with its project "
+			                    "(#name, /tag) or link/focus its workspace folder."));
 			return;
 		}
 		while(true) {
