@@ -1,0 +1,12 @@
+description "SquawkFeed console application -- CLI verbs over the SquawkFeed library (F2 squawk migration). App/lib split so consumers like SweAgentCli can link the processing library without dragging in a second CONSOLE_APP_MAIN.";
+
+uses
+	Core,
+	SquawkFeed,
+	SweAgent;
+
+file
+	main.cpp;
+
+mainconfig
+	"" = "";

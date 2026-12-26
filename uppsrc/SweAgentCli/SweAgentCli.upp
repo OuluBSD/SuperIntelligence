@@ -2,6 +2,8 @@ description "Interactive CLI for the SweAgent headless agent\377";
 
 uses
 	Core,
+	Core/Ext,
+	SquawkFeed,
 	SweAgent;
 
 file
