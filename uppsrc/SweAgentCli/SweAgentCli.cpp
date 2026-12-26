@@ -1,5 +1,8 @@
 #include <Core/Core.h>
 #include <Core/Ext/ConsoleInput.h>
+#include <SquawkFeed/DigestBuilder.h>
+#include <SquawkFeed/Normalizer.h>
+#include <SquawkFeed/Post.h>
 #include <SweAgent/SweAgent.h>
 #include <atomic>
 #include <mutex>
@@ -47,6 +50,120 @@ static String SanitizeLine(const String& line) {
 			out.Cat(c);
 	}
 	return TrimBoth(out);
+}
+
+// Fork has no String::ToInt and ScanInt lacks a String overload -- same
+// idiom SquawkFeed main.cpp uses: strict strtoll with fallback on junk.
+static int ParseIntOr(const String& s, int fallback) {
+	const char *p = s;
+	char *end = nullptr;
+	long long v = strtoll(p, &end, 10);
+	if(end == p || *end != '\0')
+		return fallback;
+	return (int)v;
+}
+
+// ---------------------------------------------------------------------------
+// F2 squawk orchestration (migration phase 4): the data-pipeline stages
+// normalize-missing -> delta digest -> broker post, all through SquawkFeed.
+// Harvest stays outside by design (yt-dlp ops tooling); broker runtime
+// liveness belongs to the scheduler wrapper (squawk_pipeline.ps1), which
+// keeps the auto-launch logic and hands a live runtime to this chain.
+// Returns process status (0 good, 1 stage failure, 2 usage).
+// ---------------------------------------------------------------------------
+static int RunSquawkChain(const Vector<String>& args) {
+	SquawkFeed::DigestOptions opts; // defaults: production corpus/outbox/state
+	for(int i = 0; i < args.GetCount(); i++) {
+		const String& a = args[i];
+		auto next = [&]() -> String {
+			return (i + 1 < args.GetCount()) ? args[++i] : String();
+		};
+		if(a == "--days")         opts.days    = ParseIntOr(next(), opts.days);
+		else if(a == "--excerpt") opts.excerpt = ParseIntOr(next(), opts.excerpt);
+		else if(a == "--full")    opts.full    = true;
+		else if(a == "--corpus")  opts.corpus  = next();
+		else if(a == "--outbox")  opts.outbox  = next();
+		else if(a == "--state")   opts.state   = next();
+		else {
+			Cerr() << "/squawk: unknown option " << a << "\n";
+			return 2;
+		}
+	}
+
+	// Stage A -- normalize every VTT lacking its .txt twin. Enumeration
+	// follows the DigestBuilder house idiom (FindFile object + free Sort);
+	// order is irrelevant here since we process ALL missing twins anyway.
+	int normalized = 0;
+	Vector<String> chan_names;
+	{
+		FindFile ff(AppendFileName(opts.corpus, "*"));
+		while(ff) {
+			if(ff.IsDirectory() && ff.GetName() != "." && ff.GetName() != "..")
+				chan_names.Add(ff.GetName());
+			ff++;
+		}
+	}
+	for(int ci = 0; ci < chan_names.GetCount(); ci++) {
+		String chan_dir = AppendFileName(opts.corpus, chan_names[ci]);
+		Vector<String> vtt_names;
+		{
+			FindFile ff(AppendFileName(chan_dir, "*.vtt"));
+			while(ff) {
+				if(!ff.IsDirectory())
+					vtt_names.Add(ff.GetName());
+				ff++;
+			}
+		}
+		for(int vi = 0; vi < vtt_names.GetCount(); vi++) {
+			String vtt = AppendFileName(chan_dir, vtt_names[vi]);
+			int sep = vtt.GetLength();
+			while(sep > 0 && vtt[sep - 1] != '/' && vtt[sep - 1] != '\\')
+				sep--;
+			String stem = vtt.Mid(sep);             // "<date>-<videoid>.vtt"
+			int dot = -1;
+			for(int k = stem.GetLength() - 1; k >= 0; k--)
+				if(stem[k] == '.') { dot = k; break; }
+			if(dot >= 0)
+				stem = stem.Left(dot);
+			String twin = vtt.Mid(0, sep) + stem + ".txt";
+			if(FileExists(twin))
+				continue;
+			if(!SaveFile(twin, SquawkFeed::NormalizeVtt(LoadFile(vtt)))) {
+				Cerr() << "/squawk: failed writing " << twin << "\n";
+				return 1;
+			}
+			normalized++;
+		}
+	}
+	Cout() << "normalized " << normalized << " vtt(s)\n";
+
+	// Stage B -- delta digest.
+	SquawkFeed::DigestResult res = SquawkFeed::BuildDigest(opts);
+	if(!res.ok) {
+		Cerr() << "/squawk: digest failed: " << res.error << "\n";
+		return 1;
+	}
+	Cout() << "digest: " << res.new_videos << " new videos across "
+	       << res.channels << " channels -> " << res.md_path << "\n";
+
+	// Stage C -- deliver when there is something new.
+	if(res.new_videos <= 0 || res.md_path.IsEmpty()) {
+		Cout() << "no new videos -- nothing to post\n";
+		return 0;
+	}
+	String socket = GetEnv("SWEAGENT_SOCKET");
+	if(socket.IsEmpty())
+		socket = R"~(C:\Users\sblo\squawk\runtime\agent-runtime\sessions.sock)~";
+	String recipient = GetEnv("SQUAWK_RECIPIENT");
+	if(recipient.IsEmpty())
+		recipient = "digest-receiver";
+	String error;
+	if(!SquawkFeed::PostDigestText(LoadFile(res.md_path), socket, recipient, error)) {
+		Cerr() << "/squawk: post failed: " << error
+		       << " -- digest stays in place for retry\n";
+		return 1;
+	}
+	return 0;
 }
 
 static void AddStandardTools(Agent& agent) {
@@ -156,6 +273,14 @@ CONSOLE_APP_MAIN {
 				SetExitCode(1);
 				return;
 			}
+			if(argv[i + 1].StartsWith("/squawk")) {
+				Vector<String> sa = Split(argv[i + 1], ' ', true);
+				Vector<String> sub;               // drop the "/squawk" token itself
+				for(int k = 1; k < sa.GetCount(); k++)
+					sub.Add(sa[k]);
+				SetExitCode(RunSquawkChain(sub));
+				return;
+			}
 			Cout() << cli.HandleLine(argv[i + 1]) << "\n";
 			SetExitCode(0);
 			return;
@@ -179,6 +304,12 @@ CONSOLE_APP_MAIN {
 	repl.InstallSignalHandler();
 	repl.AddSlashCommand("/help", "Show SweAgent commands", [&](const String&) {
 		Cout() << cli.HandleLine("/help") << "\n";
+	});
+	repl.AddSlashCommand("/squawk", "Run the squawk pipeline (normalize/digest/post) [flags]",
+	[&](const String& a) {
+		Vector<String> sub = Split(a, ' ', true);
+		if(RunSquawkChain(sub) != 0)
+			Cout() << "[squawk: stage failed -- see errors above]\n";
 	});
 	for(int i = 0; i < (int)(sizeof(s_commands) / sizeof(s_commands[0])); i++) {
 		if(String(s_commands[i].name) == "/help")
