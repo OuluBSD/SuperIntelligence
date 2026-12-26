@@ -1,0 +1,12 @@
+description "Squawk feed processing: VTT normalization, delta digest building, broker delivery (F2 squawk migration from Python glue)";
+
+uses
+	Core;
+
+file
+	main.cpp,
+	Normalizer.h,
+	Normalizer.cpp;
+
+mainconfig
+	"" = "";
