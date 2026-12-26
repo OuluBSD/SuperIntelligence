@@ -1,11 +1,10 @@
 #include <Core/Core.h>
+#include <Core/Ext/ConsoleInput.h>
 #include <SweAgent/SweAgent.h>
-#include <termios.h>
-#include <unistd.h>
-#include <poll.h>
-#include <errno.h>
 #include <atomic>
 #include <mutex>
+#include <iostream>
+#include <string>
 
 using namespace Upp;
 
@@ -15,65 +14,29 @@ using namespace Upp;
 static std::mutex s_stdin_lock;
 static std::atomic<bool> s_prompt_active{false};
 
-// One answer line from the terminal (canonical mode); false = EOF or Ctrl+C.
+// One answer line from the terminal; false = EOF or interrupt request.
+// Portable by design: a plain line read (the same convention Core/Ext
+// ReplSession uses), so no termios/poll plumbing leaks into the app. A
+// Ctrl+C arriving mid-line is trapped portably by ReplSession and honoured
+// once the line completes, instead of aborting the read byte-by-byte.
 static bool ReadApprovalAnswer(String& answer) {
 	s_prompt_active = true;
 	bool ok = false;
 	{
 		std::lock_guard<std::mutex> lock(s_stdin_lock);
-		answer.Clear();
-		for(;;) {
-			if(ReplSession::WasInterrupted())
-				break;
-			pollfd pfd;
-			pfd.fd = STDIN_FILENO;
-			pfd.events = POLLIN;
-			pfd.revents = 0;
-			int n = poll(&pfd, 1, 100);
-			if(n == 0 || (n < 0 && errno == EINTR))
-				continue;
-			if(n < 0)
-				break;
-			char c = 0;
-			ssize_t r = read(STDIN_FILENO, &c, 1);
-			if(r < 0 && errno == EINTR)
-				continue;
-			if(r != 1)
-				break;
-			if(c == '\n') {
-				ok = true;
-				break;
-			}
-			answer.Cat(c);
+		std::string sline;
+		ok = static_cast<bool>(std::getline(std::cin, sline));
+		if(ok)
+			answer.Set(sline.data(), (int)sline.size());
+		else
+			answer.Clear();
+		if(ok && ReplSession::WasInterrupted()) {
+			ok = false;
+			answer.Clear();
 		}
 	}
 	s_prompt_active = false;
 	return ok;
-}
-
-static bool PollEscKey(int timeout_ms, String& typed_sink) {
-	termios oldt;
-	if(tcgetattr(STDIN_FILENO, &oldt) != 0)
-		return false;
-	termios raw = oldt;
-	raw.c_lflag &= ~(ICANON | ECHO);
-	tcsetattr(STDIN_FILENO, TCSANOW, &raw);
-	pollfd pfd;
-	pfd.fd = STDIN_FILENO;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	bool esc = false;
-	while(poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-		char c = 0;
-		if(read(STDIN_FILENO, &c, 1) != 1)
-			break;
-		if((unsigned char)c == 27)
-			esc = true;
-		else
-			typed_sink.Cat(c);
-	}
-	tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
-	return esc;
 }
 
 static String SanitizeLine(const String& line) {
@@ -172,7 +135,7 @@ CONSOLE_APP_MAIN {
 	cli.SetLiveOutput(true);
 
 	ConsoleToolApproval approval;
-	approval.interactive = isatty(STDIN_FILENO);
+	approval.interactive = ConsoleInput::IsTty();
 	approval.WhenReadAnswer = ReadApprovalAnswer;
 	approval.WhenWrite = [](const String& text) {
 		Cout() << text;
@@ -246,7 +209,7 @@ CONSOLE_APP_MAIN {
 			}
 			{
 				std::lock_guard<std::mutex> lock(s_stdin_lock);
-				if(!s_prompt_active && PollEscKey(50, pending_input))
+				if(!s_prompt_active && ConsoleInput::PollKey(50, pending_input))
 					cli.CancelTask();
 			}
 			if(!s_prompt_active && ReplSession::WasInterrupted()) {
