@@ -1,20 +1,44 @@
 #ifndef _SweAgent_MemoryTool_h_
 #define _SweAgent_MemoryTool_h_
 
+// Native wiring to the Plans memory store (BazaarCore Manager package, Seppo's
+// 2026-12-25 plan). A session sees two scopes: personal memory (<root>/user-memory)
+// and the focused project's memory (<root>/<org>/<repo>/memory); the personal scope
+// can be excluded with SWEAGENT_MEMORY_NO_PERSONAL=1 or per-tool SetIncludePersonal.
+// Every write funnels through the guarded MemorySet path -- interval + questionnaire
+// guards apply identically to agents and humans; erasure stays unguarded upstream.
+
 class SweMemoryStore {
 public:
-	static String GetMemoryDir(const String& workspace_dir);
-	static String SanitizeTitle(const String& title);
-	static bool SaveNote(const String& workspace_dir, const String& title, const String& content);
-	static bool LoadNote(const String& workspace_dir, const String& title, String& content);
-	static bool DeleteNote(const String& workspace_dir, const String& title);
+	// Root of the Plans repositories ("", never hardcoded when manager config
+	// is absent). Honors SWEAGENT_PLANS_ROOT and SetRootOverride so tests run
+	// against an isolated root instead of the live one.
+	static String PlansRoot();
+	static void   SetRootOverride(const String& dir);
+
+	static String PersonalDir();                            // <root>/user-memory or ""
+	static String ProjectSlugForWorkspace(const String& ws); // registered slug or ""
+	static String ProjectDirForWorkspace(const String& ws); // resolved slug dir or ""
+	static bool   PersonalExcluded();                       // env toggle
+
+	// Idempotent one-time import of legacy <ws>/.sweagent/memory/*.md notes into
+	// the best-resolved scope; at most once per workspace per process.
+	static int ImportLegacyNotes(const String& workspace_dir);
+
+	// Record names visible to the session (personal unless excluded, plus the
+	// focused project), sorted.
 	static Vector<String> ListNotes(const String& workspace_dir);
+
+	static String SanitizeTitle(const String& title);
+
 	struct NoteHit : Moveable<NoteHit> {
 		String title;
-		int score = 0;
+		String scope;   // "personal" or the project slug
+		int    score = 0;
 		Vector<String> snippets;
 	};
-	static Vector<NoteHit> SearchNotes(const String& workspace_dir, const String& query, int max_hits);
+	static Vector<NoteHit> SearchScopes(const String& workspace_dir, const String& query,
+	                                    const String& topic, int max_hits, bool include_personal);
 };
 
 class MemorySaveTool : public Tool {
@@ -24,6 +48,9 @@ public:
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+	// Per-session personal-scope toggle; defaults to the environment setting.
+	void SetIncludePersonal(bool v) { include_personal = v; }
+	bool include_personal = true;
 };
 
 class MemorySearchTool : public Tool {
@@ -33,6 +60,8 @@ public:
 	virtual String GetDescription() const override;
 	virtual ValueMap GetParametersSchema() const override;
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+	void SetIncludePersonal(bool v) { include_personal = v; }
+	bool include_personal = true;
 };
 
 #endif

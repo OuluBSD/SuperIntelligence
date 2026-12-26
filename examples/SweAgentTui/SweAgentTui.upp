@@ -3,6 +3,7 @@ description "CtrlCore TUI vertical slice for SweAgent";
 uses
 	CtrlLib,
 	SweAgent,
+	Manager,
 	TerminalCore;
 
 file

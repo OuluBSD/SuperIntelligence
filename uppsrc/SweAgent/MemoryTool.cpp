@@ -1,6 +1,8 @@
 #include "SweAgent.h"
 #include "MemoryTool.h"
 
+#include <Manager/Manager.h>
+
 NAMESPACE_UPP
 
 static ValueMap MemStringParam(const String& description) {
@@ -25,24 +27,165 @@ static ValueMap MemToolJsonSchema(const ValueMap& properties, const ValueArray& 
 	return schema;
 }
 
-static int MemCountTerm(const String& text, const String& term) {
-	if(term.IsEmpty())
-		return 0;
-	int count = 0;
-	int pos = 0;
-	while(true) {
-		int found = text.Find(term, pos);
-		if(found < 0)
-			break;
-		count++;
-		pos = found + term.GetCount();
-	}
-	return count;
+static String ExpandHome(String path) {
+	if(path == "~")
+		return GetHomeDirectory();
+	if(path.StartsWith("~/"))
+		return AppendFileName(GetHomeDirectory(), path.Mid(2));
+	return NormalizePath(path);
 }
 
-String SweMemoryStore::GetMemoryDir(const String& workspace_dir) {
-	String base = workspace_dir.IsEmpty() ? String(".") : workspace_dir;
-	return AppendFileName(base, AppendFileName(".sweagent", "memory"));
+static String g_root_override;
+
+String SweMemoryStore::PlansRoot() {
+	if(!g_root_override.IsEmpty())
+		return g_root_override;
+	String env = TrimBoth(GetEnv("SWEAGENT_PLANS_ROOT"));
+	if(!env.IsEmpty())
+		return ExpandHome(env);
+	String root;
+	bool has_configured_root;
+	if(!ManagerLoadRoot(root, has_configured_root))
+		return String();
+	return root;
+}
+
+void SweMemoryStore::SetRootOverride(const String& dir) {
+	g_root_override = dir;
+}
+
+// Store handle per resolved root; LoadAll once per root so repeated tool calls
+// do not rescan the repository tree.
+static ManagerStore* StoreFor(const String& root) {
+	static ManagerStore store;
+	static String loaded_for;
+	if(loaded_for != root) {
+		store.SetRootDir(root);
+		store.LoadAll();
+		loaded_for = root;
+	}
+	return &store;
+}
+
+String SweMemoryStore::PersonalDir() {
+	String root = PlansRoot();
+	if(root.IsEmpty())
+		return String();
+	return AppendFileName(root, "user-memory");
+}
+
+String SweMemoryStore::ProjectSlugForWorkspace(const String& workspace_dir) {
+	if(workspace_dir.IsEmpty())
+		return String();
+	String root = PlansRoot();
+	if(root.IsEmpty())
+		return String();
+	ManagerStore* store = StoreFor(root);
+	String full = ExpandHome(workspace_dir);
+
+	// Preferred: the workspace sits under a configured scan root, so the org and
+	// the first path component give the candidate slug.
+	Vector<ManagerScanRoot> roots;
+	if(ManagerLoadScanRoots(roots)) {
+		for(const ManagerScanRoot& r : roots) {
+			String base = r.dir;
+			while(base.GetCount() > 1 && base.EndsWith("/"))
+				base.Left(base.GetCount() - 1);
+			if(!full.StartsWith(base + "/"))
+				continue;
+			String rel = full.Mid(base.GetCount() + 1);
+			int slash = rel.Find('/');
+			String repo = slash < 0 ? rel : rel.Left(slash);
+			if(repo.IsEmpty())
+				continue;
+			String slug = r.org + "/" + repo;
+			if(store->FindProject(slug))
+				return slug;
+		}
+	}
+
+	// Fallback: exactly one registered project whose repository name matches the
+	// workspace directory name.
+	String base_name = full;
+	while(base_name.GetCount() > 1 && base_name.EndsWith("/"))
+		base_name.Left(base_name.GetCount() - 1);
+	int cut = -1;
+	for(int i = 0; i < base_name.GetCount(); i++)
+		if(base_name[i] == '/')
+			cut = i;
+	String leaf = cut < 0 ? base_name : base_name.Mid(cut + 1);
+	if(!leaf.IsEmpty()) {
+		String match;
+		int matches = 0;
+		for(const Project& p : store->Projects()) {
+			String repo = p.slug;
+			int s = repo.Find('/');
+			if(s >= 0)
+				repo = repo.Mid(s + 1);
+			if(repo == leaf) {
+				match = p.slug;
+				matches++;
+			}
+		}
+		if(matches == 1)
+			return match;
+	}
+	return String();
+}
+
+String SweMemoryStore::ProjectDirForWorkspace(const String& workspace_dir) {
+	String slug = ProjectSlugForWorkspace(workspace_dir);
+	if(slug.IsEmpty())
+		return String();
+	return MemoryScopeDir(*StoreFor(PlansRoot()), slug);
+}
+
+bool SweMemoryStore::PersonalExcluded() {
+	String v = ToLower(TrimBoth(GetEnv("SWEAGENT_MEMORY_NO_PERSONAL")));
+	return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+static Vector<String> g_imported_ws;
+
+int SweMemoryStore::ImportLegacyNotes(const String& workspace_dir) {
+	if(workspace_dir.IsEmpty())
+		return 0;
+	String key = ExpandHome(workspace_dir);
+	for(const String& done : g_imported_ws)
+		if(done == key)
+			return 0;
+	g_imported_ws.Add(key);
+	String src = AppendFileName(AppendFileName(key, ".sweagent"), "memory");
+	if(!DirectoryExists(src))
+		return 0;
+	String dir = ProjectDirForWorkspace(key);
+	if(dir.IsEmpty())
+		dir = PersonalDir();
+	if(dir.IsEmpty())
+		return 0;
+	return MemoryImportNotes(key, dir, "mgr-import", MemoryNowEpoch());
+}
+
+Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir) {
+	ImportLegacyNotes(workspace_dir);
+	Vector<String> names;
+	String pdir = PersonalDir();
+	if(!pdir.IsEmpty() && !PersonalExcluded()) {
+		for(const MemoryRecord& rec : MemoryListScope(pdir))
+			names.Add(rec.name);
+	}
+	String prj = ProjectDirForWorkspace(workspace_dir);
+	if(!prj.IsEmpty()) {
+		for(const MemoryRecord& rec : MemoryListScope(prj)) {
+			bool seen = false;
+			for(const String& n : names)
+				if(n == rec.name) seen = true;
+			if(!seen)
+				names.Add(rec.name);
+		}
+	}
+	Sort(names);
+	return names;
 }
 
 String SweMemoryStore::SanitizeTitle(const String& title) {
@@ -55,101 +198,54 @@ String SweMemoryStore::SanitizeTitle(const String& title) {
 	return s;
 }
 
-bool SweMemoryStore::SaveNote(const String& workspace_dir, const String& title, const String& content) {
-	if(title.IsEmpty())
-		return false;
-	String path = AppendFileName(GetMemoryDir(workspace_dir), SanitizeTitle(title) + ".md");
-	RealizeDirectory(GetFileFolder(path));
-	return SaveFile(path, content);
-}
+// Scope directories visible to one operation, paired with display labels.
+struct MemScopePair : Moveable<MemScopePair> {
+	String dir;
+	String label;   // "personal" or the project slug
+};
 
-bool SweMemoryStore::LoadNote(const String& workspace_dir, const String& title, String& content) {
-	content.Clear();
-	if(title.IsEmpty())
-		return false;
-	String path = AppendFileName(GetMemoryDir(workspace_dir), SanitizeTitle(title) + ".md");
-	if(!FileExists(path))
-		return false;
-	content = LoadFile(path);
-	return !content.IsVoid();
-}
-
-bool SweMemoryStore::DeleteNote(const String& workspace_dir, const String& title) {
-	if(title.IsEmpty())
-		return false;
-	String path = AppendFileName(GetMemoryDir(workspace_dir), SanitizeTitle(title) + ".md");
-	if(!FileExists(path))
-		return true;
-	return FileDelete(path);
-}
-
-Vector<String> SweMemoryStore::ListNotes(const String& workspace_dir) {
-	Vector<String> notes;
-	String dir = GetMemoryDir(workspace_dir);
-	if(!DirectoryExists(dir))
-		return notes;
-	FindFile ff(AppendFileName(dir, "*.md"));
-	while(ff) {
-		String name = ff.GetName();
-		if(name.EndsWith(".md"))
-			notes.Add(name.Left(name.GetCount() - 3));
-		ff++;
+static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool include_personal) {
+	Vector<MemScopePair> scopes;
+	String root = SweMemoryStore::PlansRoot();
+	String pdir = SweMemoryStore::PersonalDir();
+	if(!pdir.IsEmpty() && include_personal && !SweMemoryStore::PersonalExcluded()) {
+		MemScopePair p;
+		p.dir = pdir;
+		p.label = "personal";
+		scopes.Add(pick(p));
 	}
-	Sort(notes);
-	return notes;
+	String prj = SweMemoryStore::ProjectDirForWorkspace(workspace_dir);
+	if(!prj.IsEmpty()) {
+		MemScopePair j;
+		j.dir = prj;
+		// "<root>/<org>/<repo>/memory" -> "<org>/<repo>"
+		String rel = prj.Mid(root.GetCount() + 1);
+		if(rel.EndsWith("/memory"))
+			rel = rel.Left(rel.GetCount() - String("/memory").GetCount());
+		j.label = rel.IsEmpty() ? prj : rel;
+		scopes.Add(pick(j));
+	}
+	return scopes;
 }
 
-Vector<SweMemoryStore::NoteHit> SweMemoryStore::SearchNotes(const String& workspace_dir, const String& query, int max_hits) {
+Vector<SweMemoryStore::NoteHit> SweMemoryStore::SearchScopes(const String& workspace_dir,
+                                                             const String& query,
+                                                             const String& topic, int max_hits,
+                                                             bool include_personal) {
+	ImportLegacyNotes(workspace_dir);
 	Vector<NoteHit> hits;
-	String q = TrimBoth(query);
-	if(q.IsEmpty())
-		return hits;
-	Vector<String> terms;
-	Vector<String> raw = Split(q, ' ', true);
-	for(int i = 0; i < raw.GetCount(); i++) {
-		String t = ToLower(TrimBoth(raw[i]));
-		if(!t.IsEmpty())
-			terms.Add(t);
-	}
-	if(terms.IsEmpty())
-		return hits;
-	Vector<String> notes = ListNotes(workspace_dir);
-	String dir = GetMemoryDir(workspace_dir);
-	for(int n = 0; n < notes.GetCount(); n++) {
-		String content = LoadFile(AppendFileName(dir, notes[n] + ".md"));
-		if(content.IsVoid())
-			continue;
-		String low = ToLower(content);
-		int score = 0;
-		for(int i = 0; i < terms.GetCount(); i++)
-			score += MemCountTerm(low, terms[i]);
-		if(score <= 0)
-			continue;
-		NoteHit& hit = hits.Add();
-		hit.title = notes[n];
-		hit.score = score;
-		Vector<String> lines = Split(content, '\n');
-		for(int i = 0; i < lines.GetCount() && hit.snippets.GetCount() < 5; i++) {
-			String low_line = ToLower(lines[i]);
-			bool matches = false;
-			for(int t = 0; t < terms.GetCount(); t++) {
-				if(low_line.Find(terms[t]) >= 0) {
-					matches = true;
-					break;
-				}
-			}
-			if(matches) {
-				String snippet = TrimBoth(lines[i]);
-				if(snippet.GetCount() > 200)
-					snippet = snippet.Mid(0, 200) + "...";
-				hit.snippets.Add(snippet);
-			}
+	for(const MemScopePair& scope : ActiveScopes(workspace_dir, include_personal)) {
+		Vector<MemoryHit> found = MemorySearch(scope.dir, query, topic, max_hits <= 0 ? 50 : max_hits * 2);
+		for(const MemoryHit& h : found) {
+			NoteHit& hit = hits.Add();
+			hit.title = h.name;
+			hit.scope = scope.label;
+			hit.score = h.score;
+			for(const String& s : h.snippets)
+				hit.snippets.Add(s);   // element-wise: the staged Vector is move-only
 		}
 	}
-	for(int i = 0; i < hits.GetCount() - 1; i++)
-		for(int j = 0; j < hits.GetCount() - 1 - i; j++)
-			if(hits[j].score < hits[j + 1].score)
-				Swap(hits[j], hits[j + 1]);
+	Sort(hits, [](const NoteHit& a, const NoteHit& b){ return a.score > b.score; });
 	if(max_hits <= 0)
 		max_hits = 10;
 	if(hits.GetCount() > max_hits)
@@ -164,13 +260,19 @@ Vector<String> MemorySaveTool::GetAliases() const {
 }
 
 String MemorySaveTool::GetDescription() const {
-	return "Persist a durable memory note in the workspace (.sweagent/memory). Parameters: title (string, required) and content (string, required). Use to record reusable facts, decisions and outcomes.";
+	return "Persist a durable memory record in the shared Plans store (personal and focused-project scopes). "
+	       "Parameters: title (string, required), content (string, required), scope (string, optional: "
+	       "'personal' or 'project', default project when resolvable else personal), answers (array of strings, "
+	       "optional: replies to a protected record's questionnaire). Writes go through the guarded path; a "
+	       "refusal explains the wait or asks the user the protection questions.";
 }
 
 ValueMap MemorySaveTool::GetParametersSchema() const {
 	ValueMap properties;
-	properties.Add("title", MemStringParam("Short note title; becomes the file name."));
-	properties.Add("content", MemStringParam("Full note content (markdown text)."));
+	properties.Add("title", MemStringParam("Short record name; stable identity across sessions."));
+	properties.Add("content", MemStringParam("Full record text (markdown allowed)."));
+	properties.Add("scope", MemStringParam("Target scope: 'personal' or 'project'; omitted means project first, then personal."));
+	properties.Add("answers", MemStringParam("Answers to the protected record's questions, in order, when editing one."));
 	ValueArray required;
 	required.Add("title");
 	required.Add("content");
@@ -184,9 +286,91 @@ Value MemorySaveTool::Execute(const ValueMap& args, const String& workspace_dir)
 		return "Error: missing required parameter 'title'.";
 	if(content.IsEmpty())
 		return "Error: missing required parameter 'content'.";
-	if(!SweMemoryStore::SaveNote(workspace_dir, title, content))
-		return "Error: failed to save memory note.";
-	return "Memory note saved as '" + SweMemoryStore::SanitizeTitle(title) + "'.";
+
+	SweMemoryStore::ImportLegacyNotes(workspace_dir);
+
+	bool personal_allowed = include_personal && !SweMemoryStore::PersonalExcluded();
+	String scope = ToLower(TrimBoth(AsString(args["scope"])));
+	String dir, label;
+	String problem;
+
+	auto choose_project = [&]() {
+		String prj = SweMemoryStore::ProjectDirForWorkspace(workspace_dir);
+		if(prj.IsEmpty()) {
+			problem = workspace_dir.IsEmpty() ? "no workspace directory is set"
+			                                      : "the workspace does not resolve to a registered project";
+			return false;
+		}
+		dir = prj;
+		String root = SweMemoryStore::PlansRoot();
+		String rel = prj.Mid(root.GetCount() + 1);
+		if(rel.EndsWith("/memory"))
+			rel = rel.Left(rel.GetCount() - String("/memory").GetCount());
+		label = rel.IsEmpty() ? prj : rel;
+		return true;
+	};
+
+	auto choose_personal = [&]() {
+		String pdir = SweMemoryStore::PersonalDir();
+		if(!personal_allowed) {
+			problem = "personal scope is excluded for this session";
+			return false;
+		}
+		if(pdir.IsEmpty()) {
+			problem = "no Plans root is configured";
+			return false;
+		}
+		dir = pdir;
+		label = "personal";
+		return true;
+	};
+
+	bool chosen;
+	if(scope == "personal")
+		chosen = choose_personal();
+	else if(scope == "project")
+		chosen = choose_project();
+	else {
+		// Auto: project first, personal as fallback (mirrors the read scope).
+		chosen = choose_project();
+		if(!chosen)
+			chosen = choose_personal();
+	}
+	if(!chosen) {
+		String root = SweMemoryStore::PlansRoot();
+		if(root.IsEmpty())
+			return "Error: no Plans root is configured; ask the user to set one with "
+			       "'mgr config set root <path>' (or ManagerApp) before saving memory.";
+		return Format("Error: cannot save '%s': %s. Choose another scope or register the project.",
+		              title, problem);
+	}
+
+	Vector<String> answers;
+	Value av = args["answers"];
+	if(IsValueArray(av)) {
+		for(int i = 0; i < av.GetCount(); i++)
+			answers.Add(AsString(av[i]));
+	}
+
+	MemoryWriteResult r = MemorySet(dir, title, content, "SweAgent", answers, MemoryNowEpoch());
+	if(!r.ok) {
+		StringBuffer sb;
+		sb << "Error: refused to write '" << title << "': " << r.error << "\n";
+		if(r.guard.wait_secs > 0) {
+			sb << Format("Guard: try again in %d second(s)%s.\n", r.guard.wait_secs,
+			             r.guard.penalty ? " (wrong-answer penalty)" : String());
+		}
+		MemoryRecord rec;
+		if(MemoryGet(dir, title, rec) && !rec.policy.questions.IsEmpty()) {
+			sb << "This record is protected; relay these questions to the user verbatim and retry "
+			      "with their answers in 'answers':\n";
+			for(int i = 0; i < rec.policy.questions.GetCount(); i++)
+				sb << Format("  %d. %s\n", i + 1, rec.policy.questions[i].question);
+		}
+		return String(sb);
+	}
+	return Format("Memory saved: '%s' in %s memory (%s).", title, label,
+	              r.created ? "created" : "updated");
 }
 
 Vector<String> MemorySearchTool::GetAliases() const {
@@ -196,13 +380,17 @@ Vector<String> MemorySearchTool::GetAliases() const {
 }
 
 String MemorySearchTool::GetDescription() const {
-	return "Search previously saved memory notes by keywords (case-insensitive, ranked). Parameters: query (string, required), max_results (number, optional, default 10). Returns ranked notes with matching line snippets.";
+	return "Search memory records in the shared Plans store by keywords (case-insensitive, ranked across the "
+	       "personal and focused-project scopes). Parameters: query (string, required), topic (string, optional "
+	       "filter), max_results (number, optional, default 10). Returns ranked records with matching line "
+	       "snippets and their scope.";
 }
 
 ValueMap MemorySearchTool::GetParametersSchema() const {
 	ValueMap properties;
 	properties.Add("query", MemStringParam("Space-separated search keywords."));
-	properties.Add("max_results", MemNumberParam("Maximum number of notes to return (default 10)."));
+	properties.Add("topic", MemStringParam("Restrict to records carrying this topic (exact, case-insensitive)."));
+	properties.Add("max_results", MemNumberParam("Maximum number of records to return (default 10)."));
 	ValueArray required;
 	required.Add("query");
 	return MemToolJsonSchema(properties, required);
@@ -215,12 +403,14 @@ Value MemorySearchTool::Execute(const ValueMap& args, const String& workspace_di
 	int max_hits = 10;
 	if(!IsNull(args["max_results"]))
 		max_hits = max(1, (int)args["max_results"]);
-	Vector<SweMemoryStore::NoteHit> hits = SweMemoryStore::SearchNotes(workspace_dir, query, max_hits);
+	String topic = AsString(args["topic"]);
+	Vector<SweMemoryStore::NoteHit> hits =
+		SweMemoryStore::SearchScopes(workspace_dir, query, topic, max_hits, include_personal);
 	if(hits.IsEmpty())
 		return "No memory notes match the query.";
 	StringBuffer sb;
 	for(int i = 0; i < hits.GetCount(); i++) {
-		sb << Format("%d. ", i + 1) << hits[i].title << " (score " << Format("%d", hits[i].score) << ")\n";
+		sb << Format("%d. %s [%s] (score %d)\n", i + 1, hits[i].title, hits[i].scope, hits[i].score);
 		for(int j = 0; j < hits[i].snippets.GetCount(); j++)
 			sb << "    | " << hits[i].snippets[j] << "\n";
 	}

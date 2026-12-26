@@ -3,6 +3,7 @@ description "Core headless SWE-Agent framework for U++\377";
 uses
 	Core,
 	Core/SSL,
+	Manager,
 	SuperIntelligence/Provider,
 	SuperIntelligence/Conversation;
 
@@ -28,6 +29,10 @@ file
 	Skills.cpp,
 	MemoryTool.h,
 	MemoryTool.cpp,
+	PromptStore.h,
+	PromptStore.cpp,
+	PlansTool.h,
+	PlansTool.cpp,
 	WebSearch.h,
 	WebSearch.cpp,
 	McpClient.h,

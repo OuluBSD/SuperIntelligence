@@ -26,6 +26,12 @@
   The transcript is `Agent::conversation`, a `Conversation` (SuperIntelligence/Conversation): `config.system_prompt`
   as its system prompt, then one branch of user, assistant (reasoning, tool calls, model, usage) and tool messages;
   requests are built with `GetMessages()` (= `BuildPrompt()`), so the shared chat view can show it as is.
+  Session prompts come from `PromptStore::Load`: local override `~/.sweagent/system-prompt.txt` beats the repository
+  default `<plans-root>/agent/system-prompt.md`, which beats the compiled fallback (`SweAgentDemo test 25` covers the
+  store side). `MemoryTool.h` wires `memory_save` / `memory_search` into the BazaarCore Manager Plans store: personal
+  (`<root>/user-memory`) plus focused-project scopes resolved from scan roots, guarded writes via `MemorySet`, legacy
+  `.sweagent/memory/*.md` notes imported once per workspace. Isolate tests with `SweMemoryStore::SetRootOverride` or
+  `SWEAGENT_PLANS_ROOT`; exclude the personal scope with `SWEAGENT_MEMORY_NO_PERSONAL=1`.
   `Agent::tool_mode` filters the tools of a request ("ask": none, "plan": tools without `NeedsApproval()`, else all;
   `AgentSessionRuntime::SetAgentMode`, catalog field `agent_mode`). `Agent::Compact` summarizes the context in one
   request without tools; the summary (finish `compaction`) becomes `Conversation::context_start` and leads later

@@ -22,6 +22,8 @@ NAMESPACE_UPP
 #include "ProfileStore.h"
 #include "Skills.h"
 #include "MemoryTool.h"
+#include "PromptStore.h"
+#include "PlansTool.h"
 #include "WebSearch.h"
 #include "McpClient.h"
 #include "LspClient.h"

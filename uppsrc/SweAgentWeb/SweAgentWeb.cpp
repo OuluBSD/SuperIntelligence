@@ -12,6 +12,8 @@ static void AddStandardTools(Agent& agent) {
 	agent.AddTool(new TodoWriteTool);
 	agent.AddTool(new MemorySaveTool);
 	agent.AddTool(new MemorySearchTool);
+	agent.AddTool(new PlansTasksTool);
+	agent.AddTool(new PlansTaskSetTool);
 	agent.AddTool(new GitTool);
 	agent.AddTool(new CronCreateTool);
 	agent.AddTool(new CronListTool);

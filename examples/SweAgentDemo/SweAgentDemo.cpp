@@ -1,4 +1,5 @@
 #include <SweAgent/SweAgent.h>
+#include <Manager/Manager.h>
 #include <cstdlib>
 #include <SuperIntelligence/Provider/Provider.h>
 #include <chrono>
@@ -1695,13 +1696,20 @@ static bool RunTest41()
 static bool RunTest25()
 {
 	Cout() << "========================================================\n";
-	Cout() << "=== Task 25: Memory Save & Ranked Search Tools       ===\n";
+	Cout() << "=== Task 25: Plans Memory Store & Guarded Writes     ===\n";
 	Cout() << "========================================================\n";
+
+	// Isolated root override so the live Plans store is never touched.
+	String root = AppendFileName(GetTempPath(), "sweagent_memory_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+	SweMemoryStore::SetRootOverride(root);
 
 	String ws = AppendFileName(GetTempPath(), "sweagent_memory_test");
 	RealizeDirectory(ws);
-	String memdir = SweMemoryStore::GetMemoryDir(ws);
-	DeleteFolderDeep(memdir);
 
 	MemorySaveTool save_tool;
 	MemorySearchTool search_tool;
@@ -1710,7 +1718,8 @@ static bool RunTest25()
 	n1.Add("title", Value("build_commands"));
 	n1.Add("content", Value("The project uses uppbuilder.\nBuild with: uppbuilder examples/SweAgentDemo -m CLANG\n"));
 	String r = save_tool.Execute(n1, ws);
-	if(r != "Memory note saved as 'build_commands'.") {
+	if(r.Find("Memory saved: 'build_commands'") < 0 || r.Find("personal memory") < 0 ||
+	   r.Find("created") < 0) {
 		Cerr() << "FAILED: Save note 1 output mismatch: " << r << "\n";
 		return false;
 	}
@@ -1719,7 +1728,8 @@ static bool RunTest25()
 	n2.Add("title", Value("architecture"));
 	n2.Add("content", Value("SweAgent is headless. The agent loop is a ReAct loop.\n"));
 	r = save_tool.Execute(n2, ws);
-	if(r != "Memory note saved as 'architecture'.") {
+	if(r.Find("Memory saved: 'architecture'") < 0 || r.Find("personal memory") < 0 ||
+	   r.Find("created") < 0) {
 		Cerr() << "FAILED: Save note 2 output mismatch: " << r << "\n";
 		return false;
 	}
@@ -1734,7 +1744,7 @@ static bool RunTest25()
 	q.Add("query", Value("headless"));
 	r = search_tool.Execute(q, ws);
 	if(r.Find("architecture") < 0 || r.Find("SweAgent is headless.") < 0 ||
-	   r.Find("(score 1)") < 0) {
+	   r.Find("[personal]") < 0 || r.Find("(score 1)") < 0) {
 		Cerr() << "FAILED: Single-term search mismatch: " << r << "\n";
 		return false;
 	}
@@ -1743,7 +1753,7 @@ static bool RunTest25()
 	q2.Add("query", Value("uppbuilder build"));
 	r = search_tool.Execute(q2, ws);
 	if(r.Find("build_commands") < 0 || r.Find("architecture") >= 0 ||
-	   r.Find("(score 5)") < 0) {
+	   r.Find("(score 10)") < 0) {
 		Cerr() << "FAILED: Ranked multi-term search mismatch: " << r << "\n";
 		return false;
 	}
@@ -1782,35 +1792,115 @@ static bool RunTest25()
 		Cerr() << "FAILED: SanitizeTitle mismatch\n";
 		return false;
 	}
-	ValueMap n3;
-	n3.Add("title", Value("a b/c"));
-	n3.Add("content", Value("sanitized title note\n"));
-	if(save_tool.Execute(n3, ws) != "Memory note saved as 'a_b_c'.") {
-		Cerr() << "FAILED: sanitized title save mismatch\n";
-		return false;
-	}
-	if(!FileExists(AppendFileName(memdir, "a_b_c.md"))) {
-		Cerr() << "FAILED: sanitized title file missing\n";
+
+	// Guarded edit path: protect with a questionnaire, refuse a wrong answer
+	// with a penalty, accept the correct one once the window has passed.
+	String pdir = SweMemoryStore::PersonalDir();
+	MemoryPolicy pol;
+	MemoryQuestion mq;
+	mq.question = "What loop drives SweAgent?";
+	mq.answer = "ReAct";
+	pol.questions.Add(mq);
+	pol.protect = true;
+	MemoryWriteResult pw = MemorySetPolicy(pdir, "architecture", pol, "test",
+	                                       Vector<String>(), MemoryNowEpoch());
+	if(!pw.ok) {
+		Cerr() << "FAILED: policy apply: " << pw.error << "\n";
 		return false;
 	}
 
-	String content;
-	if(!SweMemoryStore::LoadNote(ws, "architecture", content) ||
-	   content.Find("ReAct") < 0) {
-		Cerr() << "FAILED: LoadNote mismatch\n";
+	ValueArray wrong_answers;
+	wrong_answers.Add(Value("wrong"));
+	ValueMap bad;
+	bad.Add("title", Value("architecture"));
+	bad.Add("content", Value("tampered text\n"));
+	bad.Add("answers", Value(wrong_answers));
+	r = save_tool.Execute(bad, ws);
+	if(r.Find("Error: refused") < 0 || r.Find("relay these questions") < 0) {
+		Cerr() << "FAILED: Wrong-answer refusal mismatch: " << r << "\n";
+		return false;
+	}
+	MemoryRecord tampered;
+	if(MemoryGet(pdir, "architecture", tampered) && tampered.text.Find("tampered") >= 0) {
+		Cerr() << "FAILED: protected record was overwritten\n";
 		return false;
 	}
 
-	if(!SweMemoryStore::DeleteNote(ws, "build_commands") ||
-	   SweMemoryStore::ListNotes(ws).GetCount() != 2) {
-		Cerr() << "FAILED: DeleteNote mismatch\n";
+	// Even the correct answer stays refused while the penalty window is open.
+	ValueArray right_answers;
+	right_answers.Add(Value("ReAct"));
+	ValueMap good;
+	good.Add("title", Value("architecture"));
+	good.Add("content", Value("SweAgent is headless. Loop: ReAct.\n"));
+	good.Add("answers", Value(right_answers));
+	r = save_tool.Execute(good, ws);
+	if(r.Find("refused") < 0 || r.Find("Guard:") < 0) {
+		Cerr() << "FAILED: Penalty-window refusal mismatch: " << r << "\n";
 		return false;
 	}
 
-	SweMemoryStore::DeleteNote(ws, "architecture");
-	SweMemoryStore::DeleteNote(ws, "a b/c");
-	DeleteFolderDeep(memdir);
-	Cout() << "Task 25 PASSED (Verified save, list, ranked search, sanitize and delete)\n";
+	// Raw IO time travel: clear the penalty instead of waiting five minutes.
+	MemoryRecord rec;
+	if(!MemoryGet(pdir, "architecture", rec)) {
+		Cerr() << "FAILED: record unreadable after refusals\n";
+		return false;
+	}
+	rec.policy.penalty_until = 0;
+	if(!MemorySaveRecord(rec, AppendFileName(pdir, MemoryFileName("architecture")))) {
+		Cerr() << "FAILED: penalty reset not persisted\n";
+		return false;
+	}
+	r = save_tool.Execute(good, ws);
+	if(r.Find("Memory saved: 'architecture'") < 0 || r.Find("updated") < 0) {
+		Cerr() << "FAILED: Correct-answer update mismatch: " << r << "\n";
+		return false;
+	}
+
+	// Erasure stays unguarded even while the record is protected.
+	if(!MemoryDelete(pdir, "architecture")) {
+		Cerr() << "FAILED: guarded delete mismatch\n";
+		return false;
+	}
+	if(SweMemoryStore::ListNotes(ws).GetCount() != 1) {
+		Cerr() << "FAILED: list after erase mismatch\n";
+		return false;
+	}
+
+	// Per-tool personal exclusion.
+	MemorySaveTool offline_tool;
+	offline_tool.include_personal = false;
+	ValueMap sp;
+	sp.Add("title", Value("no-personal"));
+	sp.Add("content", Value("x"));
+	sp.Add("scope", Value("personal"));
+	r = offline_tool.Execute(sp, ws);
+	if(r.Find("cannot save") < 0 || r.Find("excluded") < 0) {
+		Cerr() << "FAILED: personal exclusion mismatch: " << r << "\n";
+		return false;
+	}
+
+	// One-time import of legacy workspace notes.
+	String ws2 = AppendFileName(GetTempPath(), "sweagent_import_ws");
+	RealizeDirectory(AppendFileName(ws2, ".sweagent/memory"));
+	SaveFile(AppendFileName(ws2, AppendFileName(".sweagent/memory", "legacy_note.md")),
+	         "imported body\n");
+	if(SweMemoryStore::ImportLegacyNotes(ws2) != 1) {
+		Cerr() << "FAILED: legacy import count mismatch\n";
+		return false;
+	}
+	bool found_legacy = false;
+	for(const String& n : SweMemoryStore::ListNotes(ws2))
+		if(n == "legacy_note") found_legacy = true;
+	if(!found_legacy || SweMemoryStore::ImportLegacyNotes(ws2) != 0) {
+		Cerr() << "FAILED: legacy import idempotence mismatch\n";
+		return false;
+	}
+
+	SweMemoryStore::SetRootOverride(String());
+	DeleteFolderDeep(ws);
+	DeleteFolderDeep(ws2);
+	DeleteFolderDeep(root);
+	Cout() << "Task 25 PASSED (Verified guarded save, ranked search, questionnaire, penalty, erase and import)\n";
 	return true;
 }
 
@@ -2447,7 +2537,6 @@ static bool RunTest34()
 	String ws = AppendFileName(GetTempPath(), "sweagent_cli_test");
 	RealizeDirectory(ws);
 	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
-	DeleteFolderDeep(SweMemoryStore::GetMemoryDir(ws));
 	DeleteFolderDeep(SkillStore::GetSkillsDir(ws));
 
 	ScriptedMockProvider prov;
@@ -2531,6 +2620,11 @@ static bool RunTest34()
 		Cerr() << "FAILED: /todos empty mismatch\n";
 		return false;
 	}
+	// Isolated memory root so the /memory checks never touch the live store.
+	String mem_root = AppendFileName(GetTempPath(), "sweagent_cli_mem_root");
+	DeleteFolderDeep(mem_root);
+	RealizeDirectory(mem_root);
+	SweMemoryStore::SetRootOverride(mem_root);
 	if(cli.HandleLine("/memory") != "No memory notes.") {
 		Cerr() << "FAILED: /memory empty mismatch\n";
 		return false;
@@ -2544,6 +2638,8 @@ static bool RunTest34()
 		Cerr() << "FAILED: /memory search mismatch\n";
 		return false;
 	}
+	SweMemoryStore::SetRootOverride(String());
+	DeleteFolderDeep(mem_root);
 
 	if(cli.HandleLine("/skills") != "No skills.") {
 		Cerr() << "FAILED: /skills empty mismatch\n";
@@ -2620,7 +2716,6 @@ static bool RunTest34()
 	FileDelete(AppendFileName(ws, "cli_marker.txt"));
 	FileDelete(export_path);
 	DeleteFolderDeep(SessionStore::GetSessionDir(ws));
-	DeleteFolderDeep(SweMemoryStore::GetMemoryDir(ws));
 	DeleteFolderDeep(skills_dir);
 	Cout() << "Task 34 PASSED (Verified commands, task output, sessions, memory, skills)\n";
 	return true;
@@ -4229,6 +4324,8 @@ static bool RunTest44()
 		expected.Add("file_write");
 		expected.Add("file_edit");
 		expected.Add("list_dir");
+		expected.Add("plans_tasks");      // native Plans tools joined the standard set
+		expected.Add("plans_task_set");
 		if(counts.GetCount() != 1 || counts[0] != expected.GetCount() || names.GetCount() != expected.GetCount())
 			success = false;
 		for(int i = 0; success && i < expected.GetCount(); i++)
@@ -4540,10 +4637,12 @@ static bool RunTest45()
 		expected_names.Add("file_write");
 		expected_names.Add("file_edit");
 		expected_names.Add("list_dir");
+		expected_names.Add("plans_tasks");
+		expected_names.Add("plans_task_set");
 		check(ready && provider.StreamCalls() == 0 && log.Snapshot().empty(),
 		      "default runtime continues using non-streaming provider calls");
-		check(tool_counts.GetCount() == 1 && tool_counts[0] == 5 && tool_names.GetCount() == 5,
-		      "default runtime still advertises all five standard tools");
+		check(tool_counts.GetCount() == 1 && tool_counts[0] == 7 && tool_names.GetCount() == 7,
+		      "default runtime still advertises all seven standard tools");
 		for(int i = 0; i < min(tool_names.GetCount(), expected_names.GetCount()); i++)
 			check(tool_names[i] == expected_names[i], "default tool name/order remains compatible");
 		OpenAiCompatibleProvider adapter;
@@ -6453,6 +6552,8 @@ CONSOLE_APP_MAIN
 	agent.AddTool(new TodoWriteTool);
 	agent.AddTool(new MemorySaveTool);
 	agent.AddTool(new MemorySearchTool);
+	agent.AddTool(new PlansTasksTool);
+	agent.AddTool(new PlansTaskSetTool);
 	agent.AddTool(new GitTool);
 	agent.AddTool(new CronCreateTool);
 	agent.AddTool(new CronListTool);

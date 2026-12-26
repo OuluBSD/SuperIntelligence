@@ -1,5 +1,6 @@
 #include <CtrlLib/CtrlLib.h>
 #include <SweAgent/SweAgent.h>
+#include <Manager/Manager.h>
 #ifdef PLATFORM_TUI
 #include <CtrlCore/TuiFontSys.h>
 #include <CtrlCore/TuiDraw.h>
@@ -1710,7 +1711,7 @@ public:
 static bool FrontPageCommand(int id) {
 	switch(id) {
 	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
-	case CMD_SESSIONS: case CMD_MENUBAR:
+	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS:
 		return true;
 	}
 	return false;
@@ -1778,6 +1779,10 @@ class SessionWindow : public TopWindow {
 	BusyNote busy_note_;                          // the input bar's note after a refused send
 	VectorMap<String, HistoryBrowse> browse_;     // by session: Up/Down through its earlier prompts (Task51)
 	bool shell_mode_ = false;
+	// Memory record editing state (/memory -> ctrl+e): the composer temporarily holds the
+	// record text; ctrl+s saves through the guarded path, esc restores the stashed input.
+	String mem_edit_dir_, mem_edit_name_, mem_edit_draft_;
+	bool mem_edit_mode_ = false;
 	VectorMap<String, String> job_kind_;          // by session: "compact" or "shell" while that job runs
 	VectorMap<String, String> turn_mode_;         // by group key: the agent mode its footer shows
 
@@ -2484,6 +2489,8 @@ class SessionWindow : public TopWindow {
 		}
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
+		case CMD_MEMORY: ShowMemory(); return true;
+		case CMD_TASKS: ShowTasks(); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
 			if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
@@ -2563,6 +2570,236 @@ class SessionWindow : public TopWindow {
 		SetShellMode(false);
 		ResetHistory();
 		ShowToast(Format("Draft stashed (%d)", Recall().Stash().GetCount()));
+	}
+	// ---- Native Plans views (/memory, /tasks): the records and tasks live in the Plans
+	// repositories (BazaarCore Manager package), reached through SweMemoryStore's resolution
+	// so SWEAGENT_PLANS_ROOT / SetRootOverride isolate them like everywhere else. ----
+	String FocusedWorkspace() {
+		AgentSessionInfo info;
+		if(details_ && runtime_ && runtime_->GetInfo(selected_id_, info)) {
+			if(!info.linked_workspace.IsEmpty()) return info.linked_workspace;
+			if(!info.workspace_dir.IsEmpty()) return info.workspace_dir;
+		}
+		return config_.workspace_dir;
+	}
+	struct MemRow : Moveable<MemRow> {
+		String dir;    // the scope directory
+		String scope;  // "personal" or the project slug
+		String name;
+		String text;
+		String author;
+		int    modified = 0;
+		bool   guarded = false;  // has any protection marker
+		bool   penalized = false;
+		Vector<String> topics;
+	};
+	static String MemRowInfo(const MemRow& row) {
+		String s;
+		if(row.guarded) {
+			s = "[protected";
+			if(row.penalized)
+				s += ", penalized";
+			s += "]";
+		}
+		if(!row.topics.IsEmpty()) {
+			if(!s.IsEmpty()) s += " ";
+			s += Join(row.topics, ",");
+		}
+		return s;
+	}
+	Vector<MemRow> MemoryRows() {
+		Vector<MemRow> rows;
+		auto add_scope = [&rows](const String& dir, const String& scope,
+		                         const Vector<MemoryRecord>& records) {
+			for(const MemoryRecord& rec : records) {
+				MemRow r;
+				r.dir = dir;
+				r.scope = scope;
+				r.name = rec.name;
+				r.text = rec.text;
+				r.author = rec.author;
+				r.modified = rec.modified;
+				r.guarded = rec.policy.protect || rec.policy.interval_secs > 0 ||
+				             !rec.policy.questions.IsEmpty();
+				r.penalized = rec.policy.penalty_until > MemoryNowEpoch();
+				for(const String& t : rec.topics)
+					r.topics.Add(t);
+				rows.Add(pick(r));
+			}
+		};
+		String pdir = SweMemoryStore::PersonalDir();
+		if(!pdir.IsEmpty() && !SweMemoryStore::PersonalExcluded())
+			add_scope(pdir, "personal", MemoryListScope(pdir));
+		String slug = SweMemoryStore::ProjectSlugForWorkspace(FocusedWorkspace());
+		if(!slug.IsEmpty())
+			add_scope(SweMemoryStore::ProjectDirForWorkspace(FocusedWorkspace()), slug,
+			          MemoryListScope(SweMemoryStore::ProjectDirForWorkspace(FocusedWorkspace())));
+		return rows;
+	}
+	enum { MEM_VIEW = 1, MEM_EDIT = 2, MEM_ERASE = 3 };
+	void ShowMemory() {
+		while(true) {
+			Vector<MemRow> rows = MemoryRows();
+			PickerSpec s;
+			s.id = "memory";
+			s.title = "Memory records";
+			s.placeholder = "Search records";
+			s.large = true;
+			for(int i = 0; i < rows.GetCount(); i++) {
+				PickerItem& it = s.items.Add(PickerItem(rows[i].name, MemRowInfo(rows[i]), rows[i].scope));
+				it.keywords = rows[i].text;
+				it.value = i;
+			}
+			s.hints << "enter" << "view" << "ctrl+e" << "guarded edit" << "ctrl+d" << "erase";
+			s.actions.Add(PickerAction(K_CTRL_E, MEM_EDIT));
+			s.actions.Add(PickerAction(K_CTRL_D, MEM_ERASE, "Press ctrl+d again to erase"));
+			PickerResult r = RunPicker(s);
+			if(r.action == MEM_EDIT && r.item >= 0) {
+				EnterMemEdit(rows[r.item]);
+				return;
+			}
+			if(r.action == MEM_ERASE && r.item >= 0) {
+				if(MemoryDelete(rows[r.item].dir, rows[r.item].name))
+					ShowToast(Format("Erased '%s' -- deletion is unguarded by design", rows[r.item].name));
+				else
+					ShowPopup(ErrorSpec("cannot erase '" + rows[r.item].name + "'"));
+				continue;
+			}
+			if(r.item >= 0) {
+				const MemRow& row = rows[r.item];
+				String head = Format("%s   [%s]\nAuthor: %s\nModified: %d\nTopics: %s\n\n",
+				                     row.name, row.scope,
+				                     row.author.IsEmpty() ? "(unknown)" : row.author, row.modified,
+				                     row.topics.IsEmpty() ? "(none)" : Join(row.topics, ", "));
+				PopupSpec d;
+				d.id = "memory-record";
+				d.message = head + row.text;
+				d.fill = true;
+				RunPopup(d);
+				continue;
+			}
+			return; // ESC
+		}
+	}
+	// The composer becomes the record editor: its text is the draft, ctrl+s saves through the
+	// guarded path (questionnaire answers asked one popup at a time), esc restores the input.
+	void EnterMemEdit(const MemRow& row) {
+		mem_edit_draft_ = String(~composer_);
+		mem_edit_dir_ = row.dir;
+		mem_edit_name_ = row.name;
+		mem_edit_mode_ = true;
+		HideSlash();
+		SetShellMode(false);
+		composer_.Set(row.text);
+		composer_.SetCursor(composer_.GetLength());
+		SyncComposerHeight();
+		if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
+		status_.SetText(Format("Editing memory '%s' in %s -- ctrl+s saves, esc discards",
+		                       row.name, row.scope));
+	}
+	void ExitMemEdit(const String& status_text) {
+		mem_edit_mode_ = false;
+		composer_.Set(mem_edit_draft_);
+		composer_.SetCursor(composer_.GetLength());
+		SyncComposerHeight();
+		mem_edit_dir_.Clear();
+		mem_edit_name_.Clear();
+		status_.SetText(status_text);
+	}
+	void CancelMemEdit() { ExitMemEdit("Memory edit discarded"); }
+	void SaveMemEdit() {
+		MemoryRecord rec;
+		MemoryGet(mem_edit_dir_, mem_edit_name_, rec); // a missing record reads as unprotected
+		Vector<String> answers;
+		for(int i = 0; i < rec.policy.questions.GetCount(); i++) {
+			PopupSpec q;
+			q.id = "memory-question";
+			q.message = Format("%d/%d  %s", i + 1, rec.policy.questions.GetCount(),
+			                   rec.policy.questions[i].question);
+			q.input = true;
+			q.masked = false;
+			PopupResult r = RunPopup(q);
+			if(r.choice < 0)
+				return; // esc drops the save attempt; the edit stays open
+			answers.Add(r.input);
+		}
+		MemoryWriteResult w = MemorySet(mem_edit_dir_, mem_edit_name_, String(~composer_),
+		                                "SweAgentTui", answers, MemoryNowEpoch());
+		if(!w.ok) {
+			String msg = "Refused: " + w.error;
+			if(w.guard.wait_secs > 0)
+				msg << Format("\nTry again in %d second(s).", w.guard.wait_secs);
+			ShowPopup(ErrorSpec(msg));
+			return;
+		}
+		ExitMemEdit(Format("Memory '%s' saved", mem_edit_name_));
+	}
+	// /tasks: the focused project's tasks that are not done or cancelled, grouped by phase.
+	void ShowTasks() {
+		String root = SweMemoryStore::PlansRoot();
+		if(root.IsEmpty()) {
+			ShowPopup(ErrorSpec("No Plans root is configured; ask the user to run "
+			                    "'mgr config set root <path>' first."));
+			return;
+		}
+		ManagerStore store;
+		store.SetRootDir(root);
+		store.LoadAll();
+		String slug = SweMemoryStore::ProjectSlugForWorkspace(FocusedWorkspace());
+		if(slug.IsEmpty()) {
+			ShowPopup(ErrorSpec("The focused workspace (" + FocusedWorkspace() +
+			                    ") does not resolve to a managed project.\nLink one with /workspace, "
+			                    "or start the thread inside the project directory."));
+			return;
+		}
+		while(true) {
+			Vector<const Task*> tasks;
+			PickerSpec s;
+			s.id = "tasks";
+			s.title = "Tasks - " + slug;
+			s.placeholder = "Search tasks";
+			s.large = true;
+			for(const Phase* ph : store.PhasesFor(slug)) {
+				bool any = false;
+				for(const Task* t : store.TasksForPhase(slug, ph->seq)) {
+					String st = ToLower(t->status);
+					if(st == "done" || st == "cancelled")
+						continue;
+					PickerItem& it = s.items.Add(PickerItem(Format("#%d %s", t->seq, t->title),
+					                                        Format("%s u%d", st.IsEmpty() ? "open" : st,
+					                                                t->urgency == 0 ? 3 : t->urgency),
+					                                        Format("ph%d %s", ph->seq, ph->title)));
+					it.keywords = t->description + " " + t->instructions;
+					it.value = tasks.GetCount();
+					tasks.Add(t);
+					any = true;
+				}
+				if(!any)
+					continue;
+			}
+			if(tasks.IsEmpty()) {
+				ShowToast(Format("No open tasks in %s", slug));
+				return;
+			}
+			s.hints << "enter" << "view";
+			PickerResult r = RunPicker(s);
+			if(r.item < 0)
+				return;
+			const Task* t = tasks[r.item];
+			PopupSpec d;
+			d.id = "task-record";
+			d.message = Format("#%d  %s\nStatus: %s\nUrgency: %d%s\nParticipation: %s\n\nDescription:\n%s\n\n"
+			                   "Instructions:\n%s\n\nResult:\n%s",
+			                  t->seq, t->title, t->status.IsEmpty() ? "open" : t->status,
+			                  t->urgency == 0 ? 3 : t->urgency,
+			                  t->urgency_note.IsEmpty() ? String() : " (" + t->urgency_note + ")",
+			                  t->participation,
+			                  t->description.IsEmpty() ? String("(empty)") : t->description,
+			                  t->instructions.IsEmpty() ? String("(empty)") : t->instructions,
+			                  t->result.IsEmpty() ? String("(empty)") : t->result);
+			d.fill = true;
+			RunPopup(d);
+		}
 	}
 	// ctrl+o, /stashes: the stashed drafts, newest first; the chosen one replaces the input.
 	// Picker themes: kilo's Stash dialog (ctrl+d twice deletes, the list comes back); others:
@@ -3405,6 +3642,14 @@ public:
 	}
 	bool HandleKey(dword key) {
 		if(popup_open_ || (key & K_KEYUP)) return false; // keys of a popup belong to the popup
+		// Memory record editing (/memory -> ctrl+e): the composer holds the record text and only
+		// the save/cancel chords are ours -- everything else types into the editor, so no send
+		// key (enter/f5/ctrl+d) can fire while a record is open.
+		if(mem_edit_mode_) {
+			if(key == K_CTRL_S) { SaveMemEdit(); return true; }
+			if(key == K_ESCAPE) { CancelMemEdit(); return true; }
+			return false;
+		}
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
 		// The leader chord (kilo's <leader>, ctrl+x here): ctrl+x arms it, then 1-9 opens the nth
@@ -3702,7 +3947,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /unstash /stashes /menubar /quit /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -3714,8 +3959,9 @@ static bool RunComposerModeTests()
 	st.cursor = 0;
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
 	ok &= Check(rows.GetCount() == 10 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
-	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[8].StartsWith("\xe2\x94\x83 /yolo"),
-	            "the slash popup: ten rows right above the input bar (/yolo after /tag)");
+	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[8].StartsWith("\xe2\x94\x83 /yolo") &&
+	            rows[9].StartsWith("\xe2\x94\x83 /memory"),
+	            "the slash popup: ten rows right above the input bar (/memory two below /tag)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&
