@@ -2771,6 +2771,7 @@ class SessionWindow : public TopWindow {
 		}
 		ManagerStore store;
 		store.SetRootDir(root);
+		store.ApplyConfigBindings();
 		store.LoadAll();
 		String slug = FocusedProjectSlug();
 		if(slug.IsEmpty()) {

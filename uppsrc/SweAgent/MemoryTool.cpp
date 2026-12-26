@@ -135,12 +135,14 @@ void SweMemoryStore::SetRootOverride(const String& dir) {
 }
 
 // Store handle per resolved root; LoadAll once per root so repeated tool calls
-// do not rescan the repository tree.
+// do not rescan the repository tree. Bindings ride along with the config read
+// on every root switch (sandbox configs carry none -> zero-behavior change).
 static ManagerStore* StoreFor(const String& root) {
 	static ManagerStore store;
 	static String loaded_for;
 	if(loaded_for != root) {
 		store.SetRootDir(root);
+		store.ApplyConfigBindings();
 		store.LoadAll();
 		loaded_for = root;
 	}
@@ -334,9 +336,22 @@ struct MemScopePair : Moveable<MemScopePair> {
 	String label;   // "personal" or the project slug
 };
 
+// The focused workspace's project scope. The label is the resolved slug
+// ("<org>/<repo>") itself -- never PlansRoot() string surgery on the dir:
+// orgs bound to their own roots make any path slicing produce garbage.
+static bool ActiveProjectScope(const String& workspace_dir, String& dir, String& label) {
+	String slug = SweMemoryStore::ProjectSlugForWorkspace(workspace_dir);
+	if(slug.IsEmpty())
+		return false;
+	dir = SweMemoryStore::ProjectDirForSlug(slug);
+	if(dir.IsEmpty())
+		return false;
+	label = slug;
+	return true;
+}
+
 static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool include_personal) {
 	Vector<MemScopePair> scopes;
-	String root = SweMemoryStore::PlansRoot();
 	String pdir = SweMemoryStore::PersonalDir();
 	if(!pdir.IsEmpty() && include_personal && !SweMemoryStore::PersonalExcluded()) {
 		MemScopePair p;
@@ -344,15 +359,11 @@ static Vector<MemScopePair> ActiveScopes(const String& workspace_dir, bool inclu
 		p.label = "personal";
 		scopes.Add(pick(p));
 	}
-	String prj = SweMemoryStore::ProjectDirForWorkspace(workspace_dir);
-	if(!prj.IsEmpty()) {
+	String dir, label;
+	if(ActiveProjectScope(workspace_dir, dir, label)) {
 		MemScopePair j;
-		j.dir = prj;
-		// "<root>/<org>/<repo>/memory" -> "<org>/<repo>"
-		String rel = prj.Mid(root.GetCount() + 1);
-		if(rel.EndsWith("/memory"))
-			rel = rel.Left(rel.GetCount() - String("/memory").GetCount());
-		j.label = rel.IsEmpty() ? prj : rel;
+		j.dir = dir;
+		j.label = label;
 		scopes.Add(pick(j));
 	}
 	return scopes;
@@ -430,18 +441,14 @@ Value MemorySaveTool::Execute(const ValueMap& args, const String& workspace_dir)
 	String problem;
 
 	auto choose_project = [&]() {
-		String prj = SweMemoryStore::ProjectDirForWorkspace(workspace_dir);
-		if(prj.IsEmpty()) {
+		String prj, slug_label;
+		if(!ActiveProjectScope(workspace_dir, prj, slug_label)) {
 			problem = workspace_dir.IsEmpty() ? "no workspace directory is set"
 			                                      : "the workspace does not resolve to a registered project";
 			return false;
 		}
 		dir = prj;
-		String root = SweMemoryStore::PlansRoot();
-		String rel = prj.Mid(root.GetCount() + 1);
-		if(rel.EndsWith("/memory"))
-			rel = rel.Left(rel.GetCount() - String("/memory").GetCount());
-		label = rel.IsEmpty() ? prj : rel;
+		label = slug_label;
 		return true;
 	};
 

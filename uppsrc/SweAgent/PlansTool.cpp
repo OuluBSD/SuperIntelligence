@@ -27,6 +27,7 @@ ManagerStore *PlansStoreFor(String& error) {
 	}
 	if(loaded_for != root) {
 		store.SetRootDir(root);
+		store.ApplyConfigBindings();
 		store.LoadAll();
 		loaded_for = root;
 	}
