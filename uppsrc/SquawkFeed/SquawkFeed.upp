@@ -1,14 +1,17 @@
 description "Squawk feed processing: VTT normalization, delta digest building, broker delivery (F2 squawk migration from Python glue)";
 
 uses
-	Core;
+	Core,
+	SweAgent;
 
 file
 	main.cpp,
 	Normalizer.h,
 	Normalizer.cpp,
 	DigestBuilder.h,
-	DigestBuilder.cpp;
+	DigestBuilder.cpp,
+	Post.h,
+	Post.cpp;
 
 mainconfig
 	"" = "";

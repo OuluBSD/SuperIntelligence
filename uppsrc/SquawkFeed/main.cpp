@@ -4,10 +4,7 @@
 
       normalize <file.vtt>...   VTT -> <stem>.txt beside each input
       digest [flags]            delta-aware observation digest builder
-      post <digest.md> <rcpt>   (phase 3 -- broker delivery)
-
-    `post` is still an announced stub so the pipeline can point at this
-    exe before phase 3 lands.
+      post [--socket F] <md> [recipient]   broker delivery (phase 3)
 */
 
 #include <limits.h>
@@ -15,6 +12,7 @@
 
 #include "Normalizer.h"
 #include "DigestBuilder.h"
+#include "Post.h"
 
 using namespace Upp;
 using namespace SquawkFeed;
@@ -25,7 +23,8 @@ static void PrintUsage()
 	       << "  normalize <file.vtt>...          write <stem>.txt beside each input\n"
 	       << "  digest [--days N] [--excerpt C] [--full] [--corpus D] [--outbox D]\n"
 	       << "                                 [--state F] build one delta digest\n"
-	       << "  post <digest.md> <recipient>     (not implemented yet -- phase 3)\n";
+	       << "  post [--socket F] <digest.md> [recipient]\n"
+	       << "                                 deliver via the session broker\n";
 }
 
 static String TranscriptPathFor(const String& vtt_path)
@@ -200,6 +199,66 @@ static int RunDigest(const Vector<String>& args)
 	return 0;
 }
 
+static int RunPost(const Vector<String>& args)
+{
+	String socket_path;
+	String md_path;
+	String recipient;
+	for(int i = 0; i < args.GetCount(); ) {
+		const char *val = nullptr;
+		if(args[i] == "--socket" || args[i].StartsWith("--socket=")) {
+			if(!DbTakeValue(args, i, "socket", val))
+				return 2;
+			socket_path = val;
+			i++;
+			continue;
+		}
+		if(md_path.IsEmpty()) {
+			md_path = args[i];
+			i++;
+			continue;
+		}
+		if(recipient.IsEmpty()) {
+			recipient = args[i];
+			i++;
+			continue;
+		}
+		Cerr() << "SquawkFeed post: unexpected argument " << args[i] << "\n";
+		PrintUsage();
+		return 2;
+	}
+	if(md_path.IsEmpty() || !FileExists(md_path)) {
+		Cerr() << "SquawkFeed post: digest file not found"
+		       << (md_path.IsEmpty() ? String(" (none given)") : " " + md_path) << "\n";
+		return 2;
+	}
+
+	// Recipient resolution matches the retired Python: argv wins, then env,
+	// then the production default session id.
+	if(recipient.IsEmpty())
+		recipient = GetEnv("SQUAWK_RECIPIENT");
+	if(recipient.IsEmpty())
+		recipient = "digest-receiver";
+
+	// Socket resolution: explicit flag > env > the same ConfigFile-relative
+	// default SweAgentSend derives. The pipeline always sets SWEAGENT_SOCKET.
+	if(socket_path.IsEmpty())
+		socket_path = GetEnv("SWEAGENT_SOCKET");
+	if(socket_path.IsEmpty())
+		socket_path = AppendFileName(AppendFileName(
+			GetFileFolder(ConfigFile("neutral_agent_sessions.json")),
+			"agent-runtime"), "sessions.sock");
+
+	String text = LoadFile(md_path); // CRLF preserved verbatim; broker text is raw bytes
+	String error;
+	if(!PostDigestText(text, socket_path, recipient, error)) {
+		Cerr() << "SquawkFeed post: " << error
+		       << " -- digest stays in place for retry\n";
+		return 1;
+	}
+	return 0;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine(); // fork convention: excludes argv[0]
@@ -222,8 +281,7 @@ CONSOLE_APP_MAIN
 		return;
 	}
 	if(verb == "post") {
-		Cerr() << "SquawkFeed post: not implemented yet (migration phase 3).\n";
-		SetExitCode(2);
+		SetExitCode(RunPost(rest));
 		return;
 	}
 	if(verb == "--help" || verb == "-h") {
