@@ -13,9 +13,13 @@
 // Raw Winsock for the loopback broker transport plus the kernel32 process calls used by the
 // takeover escalation. Core.h already includes winsock2.h/ws2tcpip.h before windows.h on
 // win32; these repeats are guarded no-ops that keep this file's dependencies visible at top.
+// iphlpapi backs GetExtendedTcpTable -- the owner-PID lookup that tells a live broker from a
+// recycled-port impostor when judging a leftover endpoint descriptor.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h>
+#pragma comment(lib, "iphlpapi.lib")
 #endif
 
 NAMESPACE_UPP
@@ -1722,8 +1726,15 @@ static bool sReadBrokerEndpointFile(const String& path, int& port, int& pid)
 	if(!IsValueMap(parsed))
 		return false;
 	ValueMap endpoint(parsed);
-	port = AsInt(endpoint["port"]);
-	pid = AsInt(endpoint["pid"]);
+	// The fork's Value has no AsInt(); ParseJSON yields numbers as doubles, so accept
+	// either numeric flavor explicitly -- anything else (missing key, string, container)
+	// leaves the field at 0 and fails the sanity check below.
+	Value pv = endpoint["port"];
+	Value idv = endpoint["pid"];
+	if(pv.Is<double>() || pv.Is<int>())
+		port = (int)pv;
+	if(idv.Is<double>() || idv.Is<int>())
+		pid = (int)idv;
 	return port > 0 && port < 65536;
 }
 
@@ -1784,6 +1795,38 @@ static int64_t sWinBrokerConnectPath(const String& path, int timeout_ms)
 	if(!sReadBrokerEndpointFile(path, port, pid))
 		return -1;
 	return sWinBrokerConnectPort(port, timeout_ms);
+}
+
+// The Windows stand-in for SO_PEERCRED ownership: which pid owns the TCP LISTEN row on a
+// given loopback port? StartBroker needs this to judge a leftover endpoint descriptor --
+// a connect probe alone cannot tell "the described owner still serves here" from "some
+// unrelated process recycled the port", and engaging the takeover ladder against an
+// impostor would both fail (the dead pid cannot be terminated) and poke a foreign service.
+// Returns the owning pid, -1 when no listener holds the port (definitively stale), or -2
+// when the table could not be read (caller falls back to a plain reachability probe).
+static int sWinListenerOwnerPid(int port)
+{
+	DWORD size = 0;
+	DWORD rc = ::GetExtendedTcpTable(NULL, &size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+	if(rc != ERROR_INSUFFICIENT_BUFFER)
+		return -2;
+	MIB_TCPTABLE_OWNER_PID *tbl = (MIB_TCPTABLE_OWNER_PID *)malloc(size);
+	if(!tbl)
+		return -2;
+	rc = ::GetExtendedTcpTable(tbl, &size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+	int owner = -1;
+	if(rc == NO_ERROR) {
+		for(DWORD i = 0; i < tbl->dwNumEntries; i++) {
+			const MIB_TCPROW_OWNER_PID& row = tbl->table[i];
+			if(row.dwState == MIB_TCP_STATE_LISTEN &&
+			   ntohs((u_short)row.dwLocalPort) == (u_short)port) {
+				owner = (int)row.dwOwningPid;
+				break;
+			}
+		}
+	}
+	free(tbl);
+	return owner;
 }
 
 // Windows counterpart of FreeBrokerPath: the descriptor file names the owner pid (the role
@@ -1899,16 +1942,31 @@ void AgentSessionRuntime::StartBroker()
 		int port = 0;
 		int pid = 0;
 		bool described = sReadBrokerEndpointFile(broker_path_, port, pid);
-		int64 probe = described ? sWinBrokerConnectPort(port, 750) : -1;
+		int self_pid = (int)::GetCurrentProcessId();
+		int owner_pid = described ? sWinListenerOwnerPid(port) : -2;
+		bool verified_owner = described && pid > 0 && pid != self_pid && owner_pid == pid;
+		// Reach for the connect probe only when the endpoint might really be the described
+		// owner's: a verified owner, or an unreadable ownership table (plain-probe fallback).
+		// A foreign listener or an empty port means the descriptor is litter -- sweep it
+		// without touching whoever now holds the port.
+		int64 probe = -1;
+		if(described && (verified_owner || owner_pid == -2)) {
+			probe = sWinBrokerConnectPort(port, 750);
+			if(probe >= 0)
+				::closesocket((SOCKET)probe);
+		}
 		if(probe >= 0) {
-			::closesocket((SOCKET)probe);
 			String why = sWinFreeBrokerPath(pid, broker_path_);
 			broker_takeover_ = why.IsEmpty() ? Format("took over the session broker from PID %d (the previous instance is closed)", pid) : why;
 			if(!why.IsEmpty())
 				return;
 		}
-		else if(!FileDelete(broker_path_))
-			return; // a stale descriptor we cannot clear: refuse to fight over the path
+		else {
+			if(!FileDelete(broker_path_))
+				return; // a stale descriptor we cannot clear: refuse to fight over the path
+			if(verified_owner)
+				broker_takeover_ = "the previous instance stopped answering the broker; took the path over";
+		}
 	}
 	SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if(fd == INVALID_SOCKET)

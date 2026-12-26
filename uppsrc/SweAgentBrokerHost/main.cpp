@@ -16,7 +16,9 @@ CONSOLE_APP_MAIN
 	const Vector<String>& cmd = CommandLine();
 	String catalog_path;
 	bool seed = false;
-	for(int i = 1; i < cmd.GetCount(); i++) {
+	// This fork's CommandLine() excludes argv[0] -- cmd[0] is the first real
+	// argument (same convention SweAgentSend relies on).
+	for(int i = 0; i < cmd.GetCount(); i++) {
 		String arg = cmd[i];
 		if(arg == "--help" || arg == "-h") {
 			Cout() << "SweAgentBrokerHost [catalog.json] [--seed]\n"
