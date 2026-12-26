@@ -193,6 +193,10 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		agent.AddTool(new ListDirTool);
 		agent.AddTool(new PlansTasksTool);
 		agent.AddTool(new PlansTaskSetTool);
+		// The shared Plans memory scopes join the standard set so sessions can
+		// save/recall through the guarded path instead of shelling out to mgr.
+		agent.AddTool(new MemorySaveTool);
+		agent.AddTool(new MemorySearchTool);
 	}
 
 	if(SessionStore::Exists(info.workspace_dir, info.id)) {

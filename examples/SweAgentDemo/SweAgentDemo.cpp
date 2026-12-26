@@ -4458,6 +4458,8 @@ static bool RunTest44()
 		expected.Add("list_dir");
 		expected.Add("plans_tasks");      // native Plans tools joined the standard set
 		expected.Add("plans_task_set");
+		expected.Add("memory_save");      // shared Plans memory scopes joined too
+		expected.Add("memory_search");
 		if(counts.GetCount() != 1 || counts[0] != expected.GetCount() || names.GetCount() != expected.GetCount())
 			success = false;
 		for(int i = 0; success && i < expected.GetCount(); i++)
@@ -4771,10 +4773,12 @@ static bool RunTest45()
 		expected_names.Add("list_dir");
 		expected_names.Add("plans_tasks");
 		expected_names.Add("plans_task_set");
+		expected_names.Add("memory_save");
+		expected_names.Add("memory_search");
 		check(ready && provider.StreamCalls() == 0 && log.Snapshot().empty(),
 		      "default runtime continues using non-streaming provider calls");
-		check(tool_counts.GetCount() == 1 && tool_counts[0] == 7 && tool_names.GetCount() == 7,
-		      "default runtime still advertises all seven standard tools");
+		check(tool_counts.GetCount() == 1 && tool_counts[0] == 9 && tool_names.GetCount() == 9,
+		      "default runtime still advertises all nine standard tools");
 		for(int i = 0; i < min(tool_names.GetCount(), expected_names.GetCount()); i++)
 			check(tool_names[i] == expected_names[i], "default tool name/order remains compatible");
 		OpenAiCompatibleProvider adapter;
@@ -6468,6 +6472,41 @@ static bool RunTest54()
 	assigned = cfg;
 	check(copied.project_tag == "Acme/Demo" && assigned.project_tag == "Acme/Demo",
 	      "AgentConfig copy/assign carry the project tag");
+
+	// End-to-end through the real session runtime: the /tag scenario Seppo hit live.
+	// A tagged session's agent calls memory_save with no 'project' argument and the
+	// record must land in the tagged project's scope, never in personal memory.
+	{
+		String ws_dir = AppendFileName(root, "runtime-ws");
+		RealizeDirectory(ws_dir);
+		String catalog = AppendFileName(root, "agent-catalog.json");
+		ToolPolicyMockProvider peer_provider;
+		peer_provider.script.Add(MakeToolCallResponse("mem1", "memory_save",
+			"{\"title\":\"runtime_tag_route\",\"content\":\"written via the live session tag path.\"}"));
+		peer_provider.script.Add(MakeContentResponse("Done."));
+		AgentSessionRuntime rt(catalog, [&](const AgentSessionInfo&) -> LlmProvider* { return &peer_provider; });
+		AgentConfig rconfig;
+		rconfig.workspace_dir = ws_dir;   // resolves to nothing registered
+		rconfig.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		rconfig.model_name = "test/mock";
+		String id, error;
+		check(rt.Create("Tagged", rconfig, id, error), "runtime session created: " + error);
+		check(rt.SetProject(id, "Acme/Demo", error), "thread tagged: " + error);
+		check(rt.Send(id, "remember this for the project", error), "prompt queued: " + error);
+		check(WaitForRuntimeReady(rt, id, peer_provider, 2), "the turn completed");
+		MemoryRecord rec;
+		String prj_memory = SweMemoryStore::ProjectDirForSlug("Acme/Demo");
+		bool landed = !prj_memory.IsEmpty() && MemoryGet(prj_memory, "runtime_tag_route", rec) &&
+		              rec.text.Find("live session tag path") >= 0;
+		check(landed, "memory_save from the tagged session landed in the project scope");
+		String personal = SweMemoryStore::PersonalDir();
+		bool leaked = false;
+		if(!personal.IsEmpty())
+			for(const MemoryRecord& r : MemoryListScope(personal))
+				leaked |= r.name == "runtime_tag_route";
+		check(!leaked, "nothing leaked into personal memory");
+		rt.Shutdown();
+	}
 
 	SweMemoryStore::SetRootOverride(String());
 	DeleteFolderDeep(root);
