@@ -1,14 +1,17 @@
 #include "SweAgent.h"
 
+#ifdef PLATFORM_POSIX
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <cstdlib>
+#endif
 
 NAMESPACE_UPP
 
+#ifdef PLATFORM_POSIX
 LspClient::LspClient() {
 	stdin_fd = -1;
 	stdout_fd = -1;
@@ -390,5 +393,96 @@ Vector<Value> LspClient::DrainNotifications() {
 bool LspClient::IsOpen(const String& file_path) const {
 	return open_files.Find(PathToUri(file_path)) >= 0;
 }
+#else
+
+// Windows (and any non-POSIX build): Start()/Stop() and the frame I/O drive the server
+// process through fork + execvp and raw pipe fds, which have no one-file equivalent here.
+// Like TeamRunner's AgentTeamWorkspace fallback this keeps the package compiling and every
+// entry point fails gracefully with a clear message, so LspTool reports "unavailable"
+// instead of dragging <unistd.h> into the build.
+LspClient::LspClient() {
+	stdin_fd = -1;
+	stdout_fd = -1;
+	pid = -1;
+	next_id = 1;
+	initialized = false;
+}
+
+LspClient::~LspClient() {
+}
+
+bool LspClient::Start(const String& command) {
+	error = "LspClient: language server support is not available on this platform";
+	return false;
+}
+
+void LspClient::Stop() {
+	initialized = false;
+	read_buffer.Clear();
+	notifications.Clear();
+	open_files.Clear();
+}
+
+bool LspClient::IsRunning() const {
+	return false;
+}
+
+String LspClient::GetError() const {
+	return error;
+}
+
+bool LspClient::Initialize(const String& root_path, int timeout_ms) {
+	error = "LspClient: server not running";
+	return false;
+}
+
+bool LspClient::DidOpen(const String& file_path, const String& text, const String& language_id) {
+	error = "LspClient: server not running";
+	return false;
+}
+
+bool LspClient::DidClose(const String& file_path) {
+	error = "LspClient: server not running";
+	return false;
+}
+
+Value LspClient::Request(const String& method, const Value& params, int timeout_ms) {
+	error = "LspClient: server not running";
+	return Value();
+}
+
+void LspClient::Notify(const String& method, const Value& params) {
+}
+
+Vector<Value> LspClient::DrainNotifications() {
+	return Vector<Value>();
+}
+
+bool LspClient::IsOpen(const String& file_path) const {
+	return false;
+}
+
+bool LspClient::WriteFrame(const String& payload) {
+	error = "LspClient: server not running";
+	return false;
+}
+
+bool LspClient::ReadMessage(String& payload_out, int deadline_msecs) {
+	error = "LspClient: server not running";
+	return false;
+}
+
+bool LspClient::HarvestBuffer(int deadline_msecs) {
+	return true;
+}
+
+bool LspClient::WaitReadable(int fd, int timeout_ms) {
+	return false;
+}
+
+String LspClient::PathToUri(const String& path) {
+	return "file://" + path;
+}
+#endif
 
 END_UPP_NAMESPACE

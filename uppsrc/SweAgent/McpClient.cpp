@@ -1,11 +1,13 @@
 #include "SweAgent.h"
 
+#ifdef PLATFORM_POSIX
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <cstdlib>
+#endif
 
 NAMESPACE_UPP
 
@@ -37,6 +39,7 @@ static String McpAsText(const Value& v) {
 	return v.IsVoid() || IsNull(v) ? String() : AsString(v);
 }
 
+#ifdef PLATFORM_POSIX
 McpClient::McpClient() {
 	stdin_fd = -1;
 	stdout_fd = -1;
@@ -370,6 +373,95 @@ Value McpClient::CallTool(const String& tool_name, const Value& args, int timeou
 	params.Add("arguments", args);
 	return Request("tools/call", Value(params), timeout_ms);
 }
+
+#else
+
+// ---------------------------------------------------------------------------
+// Non-POSIX builds: stdio child-process MCP servers are unavailable here.
+// Every entry point mirrors the POSIX contract but fails gracefully with an
+// explanatory error, so callers degrade instead of failing to link.
+// ---------------------------------------------------------------------------
+
+McpClient::McpClient() {
+	stdin_fd = -1;
+	stdout_fd = -1;
+	pid = -1;
+	next_id = 1;
+	initialized = false;
+}
+
+McpClient::~McpClient() {
+}
+
+bool McpClient::IsRunning() const {
+	return false;
+}
+
+String McpClient::GetError() const {
+	return error;
+}
+
+bool McpClient::Start(const String& command) {
+	error = "McpClient: MCP server support is not available on this platform";
+	return false;
+}
+
+void McpClient::Stop() {
+	stdin_fd = -1;
+	stdout_fd = -1;
+	pid = -1;
+	initialized = false;
+	read_buffer.Clear();
+	notifications.Clear();
+	protocol_version.Clear();
+}
+
+bool McpClient::WaitReadable(int fd, int timeout_ms) {
+	return false;
+}
+
+bool McpClient::HarvestBuffer(int deadline_msecs) {
+	return true;
+}
+
+bool McpClient::ReadLine(String& line_out, int deadline_msecs) {
+	error = "McpClient: server not running";
+	return false;
+}
+
+bool McpClient::WriteLine(const String& payload) {
+	error = "McpClient: server not running";
+	return false;
+}
+
+Value McpClient::Request(const String& method, const Value& params, int timeout_ms) {
+	error = "McpClient: server not running";
+	return Value();
+}
+
+void McpClient::Notify(const String& method, const Value& params) {
+}
+
+bool McpClient::Initialize(const String& client_name, int timeout_ms) {
+	error = "McpClient: server not running";
+	return false;
+}
+
+Vector<Value> McpClient::DrainNotifications() {
+	return Vector<Value>();
+}
+
+Vector<String> McpClient::ListTools(int timeout_ms) {
+	error = "McpClient: server not running";
+	return Vector<String>();
+}
+
+Value McpClient::CallTool(const String& tool_name, const Value& args, int timeout_ms) {
+	error = "McpClient: server not running";
+	return Value();
+}
+
+#endif // PLATFORM_POSIX
 
 McpTool::McpTool(const String& server_command)
 	: server_command(server_command)

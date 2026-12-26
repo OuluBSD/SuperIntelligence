@@ -249,7 +249,10 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 // per-turn sequence as the text deltas).
 enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS, TEXT_AND_REASONING_DELTAS };
 
-enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, ERROR, CANCELLED, REASONING_DELTA };
+// STREAM_ERROR was ERROR until 2026-12-26: the Windows SDK's wingdi.h carries a legacy
+// "#define ERROR 0" that Core.h's win32 branch pulls into every translation unit, and a
+// macro-expanded enumerator is a syntax error -- keep new kinds away from WinAPI macro names.
+enum class AgentSessionStreamKind { TEXT_DELTA, COMPLETE, STREAM_ERROR, CANCELLED, REASONING_DELTA };
 
 struct AgentSessionStreamEvent : Moveable<AgentSessionStreamEvent> {
 	String session_id;
@@ -413,7 +416,8 @@ private:
 	void StartBroker();
 	void StopBroker();
 	void RunBroker();
-	void HandleBrokerClient(int fd);
+	// int64 so a Windows SOCKET (UINT_PTR) fits without truncation; POSIX fds are ints anyway.
+	void HandleBrokerClient(int64_t fd);
 	void PruneReceiptsLocked(int64 now);
 	bool SetArchivedLocked(const String& id, bool archived, String& error);
 	bool IsBusyLocked(const RuntimeSession& session) const;

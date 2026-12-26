@@ -1,0 +1,11 @@
+description "Headless SweAgent session-broker host for message ingestion and ops\377";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	main.cpp;
+
+mainconfig
+	"" = "";

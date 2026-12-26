@@ -34,6 +34,7 @@
 | `examples/SweAgentDemo` | `examples/SweAgentDemo` | Console App | SWE-agent test suite and runner |
 | `examples/Playground` | `examples/Playground` | GUI App | Standalone AI Playground workbench |
 | `AgentSessionManager` | `uppsrc/AgentSessionManager` | Console App | AI agent CLI session inspector and converter (Claude, Kilo, Antigravity) |
+| `SweAgentBrokerHost` | `uppsrc/SweAgentBrokerHost` | Console App | Headless session/message broker host for ops and ingestion tests (`--seed` plants the squawk/digest-receiver sessions); works on Linux (AF_UNIX) and Windows (loopback TCP descriptor) |
 | `Analysis/CorpusScore` | `uppsrc/Analysis/CorpusScore` | Console App / Lib | Headless personal-corpus scoring CLI (unigram, bigram, chargram, cooccurrence) |
 | `tests/ChatCheck` | `tests/ChatCheck` | Test Suite | Chat client and conversation checks (`--openrouter` for a live run) |
 | `tests/ChatCtrlCheck` | `tests/ChatCtrlCheck` | Test Suite (GUI) | Chat GUI checks; run under Xvfb with a scratch HOME (`--shots=DIR` saves each layout x style) |

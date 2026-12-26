@@ -9,6 +9,18 @@
 #include <poll.h>
 #include <signal.h>
 #endif
+#if defined(PLATFORM_WIN32)
+// Raw Winsock for the loopback broker transport plus the kernel32 process calls used by the
+// takeover escalation. Core.h already includes winsock2.h/ws2tcpip.h before windows.h on
+// win32; these repeats are guarded no-ops that keep this file's dependencies visible at top.
+// iphlpapi backs GetExtendedTcpTable -- the owner-PID lookup that tells a live broker from a
+// recycled-port impostor when judging a leftover endpoint descriptor.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#pragma comment(lib, "iphlpapi.lib")
+#endif
 
 NAMESPACE_UPP
 
@@ -48,6 +60,8 @@ enum { JOB_NONE, JOB_COMPACT, JOB_SHELL };
 
 // SWEAGENT_BROKER_SOCKET overrides the broker socket path so isolated test runs
 // do not collide with a live instance owning the default <catalog>/agent-runtime/sessions.sock.
+// On Windows the same path holds a one-line JSON endpoint descriptor (loopback host/port/pid)
+// instead of a bound socket file -- see the PLATFORM_WIN32 blocks at the bottom of this file.
 static String ResolveBrokerSocketPath(const String& catalog_path)
 {
 	String override_path = GetEnv("SWEAGENT_BROKER_SOCKET");
@@ -1134,7 +1148,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				terminal.error = turn_error.IsEmpty() ? String("Task cancelled") : turn_error;
 			}
 			else {
-				terminal.kind = AgentSessionStreamKind::ERROR;
+				terminal.kind = AgentSessionStreamKind::STREAM_ERROR;
 				terminal.error = turn_error.IsEmpty() ? String("agent turn failed") : turn_error;
 			}
 			if(WhenStream)
@@ -1679,6 +1693,196 @@ static String FreeBrokerPath(pid_t owner, const String& path)
 }
 #endif
 
+#if defined(PLATFORM_WIN32)
+// Windows transport decision (full rationale in C:\Users\sblo\squawk\windows-support-report.md):
+// AF_UNIX exists on Win10+ but behaves differently enough from the Linux socket API that the
+// broker listens on 127.0.0.1 instead and leaves a one-line JSON endpoint descriptor at the
+// usual socket path: {"transport":"tcp","host":"127.0.0.1","port":N,"pid":P}. The wire protocol
+// stays byte-for-byte the Linux one -- one JSON request line out, one JSON reply line back --
+// only the carriage differs, so external producers reach it with stdlib sockets alone. The
+// descriptor's pid field plays the role SO_PEERCRED gives on Linux and drives the takeover
+// escalation below; the loopback-only bind plus the user-profile ACL inherited by the descriptor
+// file stand in for the chmod 0600 the Linux socket file gets.
+static std::atomic<int64_t> sWinBrokerListener = -1;
+
+static void sEnsureWinsockStarted()
+{
+	ONCELOCK {
+		WSADATA data;
+		WSAStartup(MAKEWORD(2, 2), &data);
+	}
+}
+
+// Reads the endpoint descriptor; false when missing, unreadable, or nonsense -- every caller
+// reads that as "no broker is listening there".
+static bool sReadBrokerEndpointFile(const String& path, int& port, int& pid)
+{
+	port = 0;
+	pid = 0;
+	String text = LoadFile(path);
+	if(text.IsEmpty())
+		return false;
+	Value parsed = ParseJSON(text);
+	if(!IsValueMap(parsed))
+		return false;
+	ValueMap endpoint(parsed);
+	// The fork's Value has no AsInt(); ParseJSON yields numbers as doubles, so accept
+	// either numeric flavor explicitly -- anything else (missing key, string, container)
+	// leaves the field at 0 and fails the sanity check below.
+	Value pv = endpoint["port"];
+	Value idv = endpoint["pid"];
+	if(pv.Is<double>() || pv.Is<int>())
+		port = (int)pv;
+	if(idv.Is<double>() || idv.Is<int>())
+		pid = (int)idv;
+	return port > 0 && port < 65536;
+}
+
+// Connects to the loopback endpoint with a bound, mirroring sBrokerConnect's contract: >=0 the
+// connected socket, -1 refused or failed outright, -2 still connecting past the deadline (an
+// overflowed accept queue). The fork pins _WIN32_WINNT to XP levels, so select()/WSAPoll are off
+// the table: an EINPROGRESS-equivalent is polled through getpeername/SO_ERROR on a GetTickCount
+// deadline instead. The descriptor comes back blocking for the RPC caller.
+static int64_t sWinBrokerConnectPort(int port, int timeout_ms)
+{
+	SOCKET sock = ::socket(AF_INET, SOCK_STREAM, 0);
+	if(sock == INVALID_SOCKET)
+		return -1;
+	sockaddr_in address;
+	memset(&address, 0, sizeof(address));
+	address.sin_family = AF_INET;
+	address.sin_port = htons((u_short)port);
+	address.sin_addr.s_addr = inet_addr("127.0.0.1");
+	u_long nonblocking = 1;
+	::ioctlsocket(sock, FIONBIO, &nonblocking);
+	int rc = ::connect(sock, (sockaddr*)&address, sizeof(address));
+	if(rc != 0) {
+		int err = ::WSAGetLastError();
+		if(err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+			::closesocket(sock);
+			return -1;
+		}
+		DWORD started = ::GetTickCount();
+		for(;;) {
+			Sleep(5);
+			sockaddr_in peer;
+			int peer_len = sizeof(peer);
+			if(::getpeername(sock, (sockaddr*)&peer, &peer_len) == 0)
+				break; // connected while we were watching
+			int pending = 0;
+			int pending_len = sizeof(pending);
+			::getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&pending, &pending_len);
+			if(pending != 0) {
+				::closesocket(sock);
+				return -1;
+			}
+			if(::GetTickCount() - started >= (DWORD)timeout_ms) {
+				::closesocket(sock);
+				return -2;
+			}
+		}
+	}
+	nonblocking = 0;
+	::ioctlsocket(sock, FIONBIO, &nonblocking);
+	return (int64_t)sock; // loopback connects normally complete synchronously above
+}
+
+static int64_t sWinBrokerConnectPath(const String& path, int timeout_ms)
+{
+	sEnsureWinsockStarted();
+	int port = 0;
+	int pid = 0;
+	if(!sReadBrokerEndpointFile(path, port, pid))
+		return -1;
+	return sWinBrokerConnectPort(port, timeout_ms);
+}
+
+// The Windows stand-in for SO_PEERCRED ownership: which pid owns the TCP LISTEN row on a
+// given loopback port? StartBroker needs this to judge a leftover endpoint descriptor --
+// a connect probe alone cannot tell "the described owner still serves here" from "some
+// unrelated process recycled the port", and engaging the takeover ladder against an
+// impostor would both fail (the dead pid cannot be terminated) and poke a foreign service.
+// Returns the owning pid, -1 when no listener holds the port (definitively stale), or -2
+// when the table could not be read (caller falls back to a plain reachability probe).
+static int sWinListenerOwnerPid(int port)
+{
+	DWORD size = 0;
+	DWORD rc = ::GetExtendedTcpTable(NULL, &size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+	if(rc != ERROR_INSUFFICIENT_BUFFER)
+		return -2;
+	MIB_TCPTABLE_OWNER_PID *tbl = (MIB_TCPTABLE_OWNER_PID *)malloc(size);
+	if(!tbl)
+		return -2;
+	rc = ::GetExtendedTcpTable(tbl, &size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+	int owner = -1;
+	if(rc == NO_ERROR) {
+		for(DWORD i = 0; i < tbl->dwNumEntries; i++) {
+			const MIB_TCPROW_OWNER_PID& row = tbl->table[i];
+			if(row.dwState == MIB_TCP_STATE_LISTEN &&
+			   ntohs((u_short)row.dwLocalPort) == (u_short)port) {
+				owner = (int)row.dwOwningPid;
+				break;
+			}
+		}
+	}
+	free(tbl);
+	return owner;
+}
+
+// Windows counterpart of FreeBrokerPath: the descriptor file names the owner pid (the role
+// SO_PEERCRED plays on Linux), so the ladder is the cooperative "takeover" RPC -- standing in
+// for SIGTERM, since a Windows console process has no graceful termination signal -- then
+// TerminateProcess (the SIGKILL analog) against an owner that keeps holding. Unlike the Linux
+// side this does NOT kill an owner that released politely but stayed alive: a blind kill of a
+// descriptor pid could hit a recycled one, and the leftover instance is harmless because
+// SaveCatalogLocked refuses to persist without the broker. Returns empty once the path is free,
+// else why the owner would not yield.
+static String sWinFreeBrokerPath(int owner, const String& path)
+{
+	sEnsureWinsockStarted();
+	if(owner <= 0 || owner == (int)::GetCurrentProcessId())
+		return "the process holding the session broker could not be identified";
+	auto listening = [&]() {
+		int64 probe = sWinBrokerConnectPath(path, 100);
+		if(probe >= 0)
+			::closesocket((SOCKET)probe);
+		return probe >= 0;
+	};
+	int64 coop = sWinBrokerConnectPath(path, 250);
+	if(coop >= 0) {
+		// Best effort; older builds answer "unknown command" and nobody reads the reply.
+		ValueMap request;
+		request.Add("command", "takeover");
+		String payload = AsJSON(Value(request)) + "\n";
+		const char* data = ~payload;
+		int remaining = payload.GetCount();
+		while(remaining > 0) {
+			int sent = ::send((SOCKET)coop, data, remaining, 0);
+			if(sent <= 0)
+				break;
+			data += sent;
+			remaining -= sent;
+		}
+		::closesocket((SOCKET)coop);
+	}
+	for(int i = 0; i < 30 && listening(); i++)
+		Sleep(50);
+	if(listening()) {
+		HANDLE process = ::OpenProcess(PROCESS_TERMINATE, FALSE, owner);
+		if(process) {
+			::TerminateProcess(process, 0);
+			::CloseHandle(process);
+		}
+		for(int i = 0; i < 10 && listening(); i++)
+			Sleep(50);
+	}
+	if(listening())
+		return Format("PID %d kept the session broker", owner);
+	FileDelete(path); // a killed owner leaves its descriptor behind
+	return String();
+}
+#endif
+
 void AgentSessionRuntime::StartBroker()
 {
 #ifdef PLATFORM_LINUX
@@ -1725,6 +1929,73 @@ void AgentSessionRuntime::StartBroker()
 	broker_stop_.store(false);
 	broker_fd_.store(fd);
 	broker_ready_ = true;
+#elif defined(PLATFORM_WIN32)
+	sEnsureWinsockStarted();
+	String directory = GetFileFolder(broker_path_);
+	if(directory.IsEmpty())
+		return;
+	RealizeDirectory(directory);
+	// The descriptor file stands in for the socket inode: a leftover one names the previous
+	// owner (pid + loopback port), which drives the same probe/takeover/stale-sweep flow as the
+	// lstat/probe/unlink sequence above.
+	if(FileExists(broker_path_)) {
+		int port = 0;
+		int pid = 0;
+		bool described = sReadBrokerEndpointFile(broker_path_, port, pid);
+		int self_pid = (int)::GetCurrentProcessId();
+		int owner_pid = described ? sWinListenerOwnerPid(port) : -2;
+		bool verified_owner = described && pid > 0 && pid != self_pid && owner_pid == pid;
+		// Reach for the connect probe only when the endpoint might really be the described
+		// owner's: a verified owner, or an unreadable ownership table (plain-probe fallback).
+		// A foreign listener or an empty port means the descriptor is litter -- sweep it
+		// without touching whoever now holds the port.
+		int64 probe = -1;
+		if(described && (verified_owner || owner_pid == -2)) {
+			probe = sWinBrokerConnectPort(port, 750);
+			if(probe >= 0)
+				::closesocket((SOCKET)probe);
+		}
+		if(probe >= 0) {
+			String why = sWinFreeBrokerPath(pid, broker_path_);
+			broker_takeover_ = why.IsEmpty() ? Format("took over the session broker from PID %d (the previous instance is closed)", pid) : why;
+			if(!why.IsEmpty())
+				return;
+		}
+		else {
+			if(!FileDelete(broker_path_))
+				return; // a stale descriptor we cannot clear: refuse to fight over the path
+			if(verified_owner)
+				broker_takeover_ = "the previous instance stopped answering the broker; took the path over";
+		}
+	}
+	SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if(fd == INVALID_SOCKET)
+		return;
+	sockaddr_in address;
+	memset(&address, 0, sizeof(address));
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = inet_addr("127.0.0.1");
+	address.sin_port = 0; // the OS picks the port; the descriptor publishes it below
+	if(::bind(fd, (sockaddr*)&address, sizeof(address)) != 0 || ::listen(fd, 16) != 0) {
+		::closesocket(fd);
+		FileDelete(broker_path_);
+		return;
+	}
+	sockaddr_in bound;
+	int bound_len = sizeof(bound);
+	::getsockname(fd, (sockaddr*)&bound, &bound_len);
+	ValueMap endpoint;
+	endpoint.Add("transport", "tcp");
+	endpoint.Add("host", "127.0.0.1");
+	endpoint.Add("port", ntohs(bound.sin_port));
+	endpoint.Add("pid", (int)::GetCurrentProcessId());
+	if(!SaveFile(broker_path_, AsJSON(Value(endpoint)) + "\n")) {
+		::closesocket(fd);
+		return;
+	}
+	broker_stop_.store(false);
+	sWinBrokerListener.store((int64_t)fd);
+	broker_ready_ = true;
 #endif
 }
 
@@ -1742,6 +2013,35 @@ void AgentSessionRuntime::StopBroker()
 	if(broker_thread_.joinable())
 		broker_thread_.join();
 	::unlink(~broker_path_);
+	broker_ready_ = false;
+#elif defined(PLATFORM_WIN32)
+	if(!broker_ready_)
+		return;
+	broker_stop_.store(true);
+	int64_t fd = sWinBrokerListener.exchange(-1);
+	if(fd >= 0) {
+		// Wake the blocked accept() with a self-connect before tearing the listener down, so
+		// RunBroker always observes the stop flag instead of parking in accept forever.
+		sockaddr_in bound;
+		int bound_len = sizeof(bound);
+		if(::getsockname((SOCKET)fd, (sockaddr*)&bound, &bound_len) == 0) {
+			SOCKET wake = ::socket(AF_INET, SOCK_STREAM, 0);
+			if(wake != INVALID_SOCKET) {
+				sockaddr_in address;
+				memset(&address, 0, sizeof(address));
+				address.sin_family = AF_INET;
+				address.sin_addr.s_addr = inet_addr("127.0.0.1");
+				address.sin_port = bound.sin_port;
+				::connect(wake, (sockaddr*)&address, sizeof(address));
+				::closesocket(wake);
+			}
+		}
+		::shutdown((SOCKET)fd, SD_BOTH);
+		::closesocket((SOCKET)fd);
+	}
+	if(broker_thread_.joinable())
+		broker_thread_.join();
+	FileDelete(broker_path_);
 	broker_ready_ = false;
 #endif
 }
@@ -1767,16 +2067,82 @@ void AgentSessionRuntime::RunBroker()
 		HandleBrokerClient(client);
 		::close(client);
 	}
+#elif defined(PLATFORM_WIN32)
+	sEnsureWinsockStarted();
+	while(!broker_stop_.load()) {
+		int64_t server = sWinBrokerListener.load();
+		if(server < 0)
+			return;
+		SOCKET client = ::accept((SOCKET)server, nullptr, nullptr);
+		if(client == INVALID_SOCKET) {
+			if(broker_stop_.load())
+				return;
+			Sleep(10);
+			continue;
+		}
+		if(broker_stop_.load()) {
+			::closesocket(client); // StopBroker's wake-up connection, nothing to serve
+			return;
+		}
+		DWORD timeout = 3000; // the POSIX side's timeval {3, 0} receive bound, in milliseconds
+		::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+		HandleBrokerClient((int64_t)client);
+		::closesocket(client);
+	}
 #endif
 }
 
-void AgentSessionRuntime::HandleBrokerClient(int fd)
+// One parsed broker request map in, the reply map out: the list/send/takeover contract every
+// platform's client loop serves -- HandleBrokerClient below is only the I/O shell around this,
+// so the wire behavior cannot drift between transports. TAKEOVER asks the caller to release its
+// listener; which socket/path mechanics that involves is platform-side, so the verdict comes
+// back as an action instead of mutating broker state here.
+enum AgentBrokerCommandAction { AGENT_BROKER_COMMAND_REPLIED, AGENT_BROKER_COMMAND_RELEASE_LISTENER };
+
+static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runtime, ValueMap& args,
+                                                       ValueMap& response, String& error)
+{
+	String command = args["command"];
+	bool ok = false;
+	bool release = false;
+	if(command == "list") {
+		ValueArray list;
+		for(const AgentSessionInfo& info : runtime.List()) {
+			ValueMap entry;
+			entry.Add("id", info.id);
+			entry.Add("name", info.name);
+			entry.Add("status", info.status);
+			list.Add(entry);
+		}
+		response.Add("sessions", list);
+		ok = true;
+	}
+	else if(command == "send") {
+		bool waits = false;
+		ok = runtime.SendFrom(args["sender"], args["recipient"], args["text"], waits, error,
+		                      args["request_id"]);
+		response.Add("status", waits ? "waiting_for_approval" : "queued");
+	}
+	else if(command == "takeover") {
+		ok = true;
+		response.Add("message", "releasing");
+		release = true;
+	}
+	else
+		error = "unknown command";
+	response.Add("ok", ok);
+	if(!error.IsEmpty())
+		response.Add("message", error);
+	return release ? AGENT_BROKER_COMMAND_RELEASE_LISTENER : AGENT_BROKER_COMMAND_REPLIED;
+}
+
+void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 {
 #ifdef PLATFORM_LINUX
 	String request;
 	char buffer[2048];
 	while(request.GetCount() <= 128 * 1024) {
-		ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
+		ssize_t count = ::recv((int)fd, buffer, sizeof(buffer), 0);
 		if(count <= 0)
 			return;
 		int newline = -1;
@@ -1790,33 +2156,11 @@ void AgentSessionRuntime::HandleBrokerClient(int fd)
 	if(!IsValueMap(parsed))
 		return;
 	ValueMap args(parsed);
-	String command = args["command"];
 	ValueMap response;
-	bool ok = false;
 	String error;
-	if(command == "list") {
-		ValueArray list;
-		for(const AgentSessionInfo& info : List()) {
-			ValueMap entry;
-			entry.Add("id", info.id);
-			entry.Add("name", info.name);
-			entry.Add("status", info.status);
-			list.Add(entry);
-		}
-		response.Add("sessions", list);
-		ok = true;
-	}
-	else if(command == "send") {
-		bool waits = false;
-		ok = SendFrom(args["sender"], args["recipient"], args["text"], waits, error,
-		              args["request_id"]);
-		response.Add("status", waits ? "waiting_for_approval" : "queued");
-	}
-	else if(command == "takeover") {
+	if(sEvaluateBrokerCommand(*this, args, response, error) == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
 		// A newcomer claims this broker (one SweAgentTui at a time): release the listener and
 		// the path at once so it can bind; our own process ends by the signal from its side.
-		ok = true;
-		response.Add("message", "releasing");
 		broker_stop_.store(true);
 		int server = broker_fd_.exchange(-1);
 		if(server >= 0) {
@@ -1825,16 +2169,55 @@ void AgentSessionRuntime::HandleBrokerClient(int fd)
 		}
 		::unlink(~broker_path_);
 	}
-	else
-		error = "unknown command";
-	response.Add("ok", ok);
-	if(!error.IsEmpty())
-		response.Add("message", error);
 	String output = AsJSON(Value(response)) + "\n";
 	const char* data = ~output;
 	int remaining = output.GetCount();
 	while(remaining > 0) {
-		ssize_t sent = ::send(fd, data, remaining, MSG_NOSIGNAL);
+		ssize_t sent = ::send((int)fd, data, remaining, MSG_NOSIGNAL);
+		if(sent <= 0)
+			return;
+		data += sent;
+		remaining -= sent;
+	}
+#elif defined(PLATFORM_WIN32)
+	// Same frame protocol as the Linux loop above -- one JSON request line in, one reply line
+	// out -- carried by a loopback TCP connection instead of an AF_UNIX socket.
+	String request;
+	char buffer[2048];
+	SOCKET sock = (SOCKET)fd;
+	while(request.GetCount() <= 128 * 1024) {
+		int count = ::recv(sock, buffer, sizeof(buffer), 0);
+		if(count <= 0)
+			return;
+		int newline = -1;
+		for(int i = 0; i < count; i++)
+			if(buffer[i] == '\n') { newline = i; break; }
+		request.Cat(buffer, newline >= 0 ? newline : count);
+		if(newline >= 0)
+			break;
+	}
+	Value parsed = ParseJSON(request);
+	if(!IsValueMap(parsed))
+		return;
+	ValueMap args(parsed);
+	ValueMap response;
+	String error;
+	if(sEvaluateBrokerCommand(*this, args, response, error) == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
+		// A newcomer claims this broker: release the listener and the descriptor file at once
+		// so it can bind; our own process ends by the TerminateProcess from its side.
+		broker_stop_.store(true);
+		int64_t server = sWinBrokerListener.exchange(-1);
+		if(server >= 0) {
+			::shutdown((SOCKET)server, SD_BOTH);
+			::closesocket((SOCKET)server);
+		}
+		FileDelete(broker_path_);
+	}
+	String output = AsJSON(Value(response)) + "\n";
+	const char* data = ~output;
+	int remaining = output.GetCount();
+	while(remaining > 0) {
+		int sent = ::send(sock, data, remaining, 0); // no MSG_NOSIGNAL here: Winsock has no SIGPIPE
 		if(sent <= 0)
 			return;
 		data += sent;
@@ -1898,11 +2281,70 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 		return false;
 	}
 	return true;
+#elif defined(PLATFORM_WIN32)
+	if(socket_path.IsEmpty()) {
+		error = "invalid local broker path";
+		return false;
+	}
+	sEnsureWinsockStarted();
+	int port = 0;
+	int pid = 0;
+	if(!sReadBrokerEndpointFile(socket_path, port, pid)) {
+		error = "agent message broker is not running";
+		return false;
+	}
+	(void)pid; // the client needs the endpoint only; the owner pid matters to takeover callers
+	int64_t fd = sWinBrokerConnectPort(port, 750); // a wedged owner must not park us either
+	if(fd < 0) {
+		error = "agent message broker is not running";
+		return false;
+	}
+	SOCKET sock = (SOCKET)fd;
+	DWORD timeout = 3000;
+	::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+	String payload = AsJSON(Value(request)) + "\n";
+	const char* data = ~payload;
+	int remaining = payload.GetCount();
+	while(remaining > 0) {
+		int sent = ::send(sock, data, remaining, 0);
+		if(sent <= 0) {
+			::closesocket(sock);
+			error = "failed to send request to agent broker";
+			return false;
+		}
+		data += sent;
+		remaining -= sent;
+	}
+	String reply;
+	char buffer[2048];
+	while(reply.GetCount() <= 128 * 1024) {
+		int count = ::recv(sock, buffer, sizeof(buffer), 0);
+		if(count <= 0)
+			break;
+		int newline = -1;
+		for(int i = 0; i < count; i++)
+			if(buffer[i] == '\n') { newline = i; break; }
+		reply.Cat(buffer, newline >= 0 ? newline : count);
+		if(newline >= 0)
+			break;
+	}
+	::closesocket(sock);
+	Value parsed = ParseJSON(reply);
+	if(!IsValueMap(parsed)) {
+		error = "invalid response from agent broker";
+		return false;
+	}
+	response = ValueMap(parsed);
+	if(IsNull(response["ok"]) || AsString(response["ok"]) != "true") {
+		error = response["message"];
+		return false;
+	}
+	return true;
 #else
 	(void)socket_path;
 	(void)request;
 	(void)response;
-	error = "local agent messaging is currently supported on Linux";
+	error = "local agent messaging is currently supported on Linux and Windows";
 	return false;
 #endif
 }
@@ -1912,11 +2354,13 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 {
 	response.Clear();
 	error.Clear();
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_WIN32)
 #ifdef PLATFORM_LINUX
 	if(socket_path.IsEmpty() || socket_path.GetCount() >= (int)sizeof(sockaddr_un::sun_path)) {
 		error = "invalid local broker path";
 		return false;
 	}
+#endif
 	for(int attempt = 0; attempt < 2; attempt++) {
 		ValueMap one_response;
 		String one_error;
@@ -1935,14 +2379,14 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 #else
 	(void)socket_path;
 	(void)request;
-	error = "local agent messaging is currently supported on Linux";
+	error = "local agent messaging is currently supported on Linux and Windows";
 	return false;
 #endif
 }
 
 bool AgentSessionRuntime::SaveCatalogLocked()
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_WIN32)
 	// Only the process that owns the broker may persist: a second instance loads nothing and
 	// would otherwise save its empty catalog over the owner's file (the Dec-24 thread-list loss).
 	if(!broker_ready_)
