@@ -10,9 +10,9 @@
 #include <limits.h>
 #include <stdlib.h>
 
-#include "Normalizer.h"
-#include "DigestBuilder.h"
-#include "Post.h"
+#include <SquawkFeed/Normalizer.h>
+#include <SquawkFeed/DigestBuilder.h>
+#include <SquawkFeed/Post.h>
 
 using namespace Upp;
 using namespace SquawkFeed;

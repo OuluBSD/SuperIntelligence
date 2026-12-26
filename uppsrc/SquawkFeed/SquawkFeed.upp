@@ -5,7 +5,6 @@ uses
 	SweAgent;
 
 file
-	main.cpp,
 	Normalizer.h,
 	Normalizer.cpp,
 	DigestBuilder.h,
