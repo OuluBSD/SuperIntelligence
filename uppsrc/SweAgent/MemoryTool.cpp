@@ -50,6 +50,71 @@ static Vector<String> SplitTopicList(const String& text) {
 	return topics;
 }
 
+// Test-only guard bypass (-1 undecided; 0/1 explicit in-process override).
+// The observer dual-run mode sets this (or SWEAGENT_MEMORY_BYPASS) to run the
+// same scenarios with guards off; production builds never enable it.
+static int g_guards_bypass = -1;
+
+void SweMemoryStore::SetGuardsBypass(bool on) {
+	g_guards_bypass = on ? 1 : 0;
+}
+
+bool SweMemoryStore::GuardsBypass() {
+	if(g_guards_bypass >= 0)
+		return g_guards_bypass != 0;
+	String v = ToLower(TrimBoth(GetEnv("SWEAGENT_MEMORY_BYPASS")));
+	return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+// Observer-only write path: the record semantics of MemorySet minus
+// EvaluateMemoryEdit, so refusals cannot happen. The duplication is deliberate
+// and test-only -- the guarded MemorySet stays the single production writer.
+static MemoryWriteResult MemorySetGuardless(const String& dir, const String& name,
+                                            const String& text, const String& author, int now,
+                                            const Vector<String>* topics) {
+	MemoryWriteResult r;
+	if(name.IsEmpty()) {
+		r.error = "empty record name";
+		return r;
+	}
+	String path = AppendFileName(dir, MemoryFileName(name));
+	bool exists = FileExists(path);
+	MemoryRecord rec;
+	if(exists && !MemoryLoadRecord(rec, path)) {
+		r.error = Format("cannot read existing record: %s", path);
+		return r;
+	}
+	if(!DirectoryExists(dir) && !RealizeDirectory(dir)) {
+		r.error = Format("cannot create %s", dir);
+		return r;
+	}
+	if(!exists) {
+		rec.name = name;
+		rec.created = now;
+		r.created = true;
+	}
+	rec.text = text;
+	rec.modified = now;
+	rec.author = author;
+	if(topics) {
+		Vector<String> clean;
+		for(int i = 0; i < topics->GetCount(); i++) {
+			String t = TrimBoth((*topics)[i]);
+			if(!t.IsEmpty())
+				clean.Add(t);
+		}
+		rec.topics.Clear();
+		for(int i = 0; i < clean.GetCount(); i++)
+			rec.topics.Add(clean[i]);
+	}
+	if(!MemorySaveRecord(rec, path)) {
+		r.error = Format("cannot write %s", path);
+		return r;
+	}
+	r.ok = true;
+	return r;
+}
+
 static String g_root_override;
 
 String SweMemoryStore::PlansRoot() {
@@ -432,7 +497,9 @@ Value MemorySaveTool::Execute(const ValueMap& args, const String& workspace_dir)
 		topics_ptr = &topics_store;
 	}
 
-	MemoryWriteResult r = MemorySet(dir, title, content, "SweAgent", answers, MemoryNowEpoch(), topics_ptr);
+	MemoryWriteResult r = SweMemoryStore::GuardsBypass()
+		? MemorySetGuardless(dir, title, content, "SweAgent", MemoryNowEpoch(), topics_ptr)
+		: MemorySet(dir, title, content, "SweAgent", answers, MemoryNowEpoch(), topics_ptr);
 	if(!r.ok) {
 		StringBuffer sb;
 		sb << "Error: refused to write '" << title << "': " << r.error << "\n";

@@ -1941,6 +1941,54 @@ static bool RunTest25()
 		return false;
 	}
 
+	// Guard-bypass affordance (observer dual-run mode): a write the interval guard
+	// refuses lands once the bypass is on and refuses again once it is off.
+	ValueMap bargs;
+	bargs.Add("title", Value("bypass probe"));
+	bargs.Add("content", Value("first\n"));
+	bargs.Add("scope", Value("personal"));
+	rs = save_tool.Execute(bargs, ws);
+	if(rs.Find("created") < 0) {
+		Cerr() << "FAILED: bypass setup create mismatch: " << rs << "\n";
+		return false;
+	}
+	MemoryPolicy bpol;
+	bpol.interval_secs = 3600;
+	if(!MemorySetPolicy(pdir, "bypass probe", bpol, "test", Vector<String>(), MemoryNowEpoch()).ok) {
+		Cerr() << "FAILED: bypass policy apply\n";
+		return false;
+	}
+	ValueMap bedit;
+	bedit.Add("title", Value("bypass probe"));
+	bedit.Add("content", Value("second\n"));
+	bedit.Add("scope", Value("personal"));
+	rs = save_tool.Execute(bedit, ws);
+	if(rs.Find("refused") < 0) {
+		Cerr() << "FAILED: interval guard did not refuse before bypass\n";
+		return false;
+	}
+	SweMemoryStore::SetGuardsBypass(true);
+	rs = save_tool.Execute(bedit, ws);
+	if(rs.Find("updated") < 0) {
+		Cerr() << "FAILED: bypassed write was refused: " << rs << "\n";
+		return false;
+	}
+	SweMemoryStore::SetGuardsBypass(false);
+	MemoryRecord brec;
+	if(!MemoryGet(pdir, "bypass probe", brec) || brec.text.Find("second") < 0) {
+		Cerr() << "FAILED: bypassed write did not land\n";
+		return false;
+	}
+	rs = save_tool.Execute(bedit, ws);   // content unchanged -> still within interval
+	if(rs.Find("refused") < 0) {
+		Cerr() << "FAILED: guard did not re-arm after bypass off\n";
+		return false;
+	}
+	if(!MemoryDelete(pdir, "bypass probe")) {
+		Cerr() << "FAILED: bypass probe cleanup failed\n";
+		return false;
+	}
+
 	// Per-tool personal exclusion.
 	MemorySaveTool offline_tool;
 	offline_tool.include_personal = false;

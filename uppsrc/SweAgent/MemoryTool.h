@@ -35,6 +35,14 @@ public:
 
 	static String SanitizeTitle(const String& title);
 
+	// Test-only guard bypass for the sandbox observer's dual-run mode. When on,
+	// memory_save writes through a raw load/mutate/save path that skips
+	// EvaluateMemoryEdit, so guards never refuse. Honored from SWEAGENT_MEMORY_BYPASS
+	// (1/true/yes/on) and overridable in-process with SetGuardsBypass; never set
+	// from normal builds -- there is no UI or config surface for it.
+	static void SetGuardsBypass(bool on);
+	static bool GuardsBypass();
+
 	struct NoteHit : Moveable<NoteHit> {
 		String title;
 		String scope;   // "personal" or the project slug
