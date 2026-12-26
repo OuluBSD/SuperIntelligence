@@ -472,6 +472,15 @@ bool AgentSessionRuntime::Send(const String& id, const String& text, String& err
 	return true;
 }
 
+// Disposition policy (Seppo, 2026-12-26): messages from these external feed
+// senders are ALWAYS held for human review instead of being auto-queued into
+// the recipient agent. Feed digests are observations for a human to inspect;
+// silent auto-delivery would let them shape agent behaviour unreviewed.
+static bool SenderRequiresReview(const String& sender)
+{
+	return sender == "squawk";
+}
+
 bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const String& sender,
 	                                         const String& text, bool rate_limited, String& error,
 	                                         String* message_id)
@@ -488,7 +497,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 	pending.text = text;
 	pending.created = Now();
 	pending.rate_limited = rate_limited;
-	pending.needs_review = recipient.recovered;
+	pending.needs_review = recipient.recovered || SenderRequiresReview(sender);
 	recipient.info.pending_messages.Add(pending);
 	recipient.info.needs_review |= pending.needs_review;
 	recipient.info.status = recipient.info.needs_review ? "needs review" :
