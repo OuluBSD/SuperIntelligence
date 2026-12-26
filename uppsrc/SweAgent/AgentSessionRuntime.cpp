@@ -1144,7 +1144,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				terminal.error = turn_error.IsEmpty() ? String("Task cancelled") : turn_error;
 			}
 			else {
-				terminal.kind = AgentSessionStreamKind::ERROR;
+				terminal.kind = AgentSessionStreamKind::STREAM_ERROR;
 				terminal.error = turn_error.IsEmpty() ? String("agent turn failed") : turn_error;
 			}
 			if(WhenStream)

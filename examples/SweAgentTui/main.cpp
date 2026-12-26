@@ -564,7 +564,7 @@ static bool RunFakeSessionTests()
 			if(event.kind == AgentSessionStreamKind::TEXT_DELTA) streamed_alpha << event.text;
 			else {
 				if(event.kind == AgentSessionStreamKind::COMPLETE) alpha_complete++;
-				else if(event.kind == AgentSessionStreamKind::ERROR) alpha_error++;
+				else if(event.kind == AgentSessionStreamKind::STREAM_ERROR) alpha_error++;
 				else if(event.kind == AgentSessionStreamKind::CANCELLED) alpha_cancelled++;
 				alpha_sequence = 0;
 			}
@@ -3445,7 +3445,7 @@ private:
 					int next = stream_next_sequence_.Find(session_id);
 					if(next >= 0) stream_next_sequence_.Remove(next);
 				}
-				if(kind == AgentSessionStreamKind::ERROR && !error.IsEmpty())
+				if(kind == AgentSessionStreamKind::STREAM_ERROR && !error.IsEmpty())
 					status_.SetText("Stream error: " + error);
 			}
 			if(details_ && selected_id_ == session_id) {

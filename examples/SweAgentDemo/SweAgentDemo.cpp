@@ -4525,7 +4525,7 @@ static bool RunTest45()
 		auto events = log.Snapshot();
 		check(events.size() == 2 && events[0].kind == AgentSessionStreamKind::TEXT_DELTA &&
 		      events[0].sequence == 0 && events[0].text == "partial-before-error" &&
-		      events[1].kind == AgentSessionStreamKind::ERROR && events[1].sequence == 1 &&
+		      events[1].kind == AgentSessionStreamKind::STREAM_ERROR && events[1].sequence == 1 &&
 		      !events[1].error.IsEmpty(), "partial delta is followed by one sequenced error");
 		Conversation conversation;
 		check(runtime.GetConversation(id, conversation) && conversation.GetPath().GetCount() == 1 &&
