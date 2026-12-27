@@ -31,6 +31,7 @@ void PrintUsage() {
 	          "  --goals      worker roster file (name + brief per line)\n"
 	          "  --secs       wall budget for the whole run (default 600)\n"
 	          "  --nudge-secs push a supervisor nudge to every worker this often (0 = off)\n"
+	          "  --mailbox    consume the swarm mailbox under the Plans root during the run\n"
 	          "  --adopt      process mode only: attach to daemons booted elsewhere at\n"
 	          "               <process-root>/workers/<name>/sessions.json (tmux setup)\n"
 	          "  --task       inline work item title (repeatable; wins over --project)\n";
@@ -136,6 +137,7 @@ CONSOLE_APP_MAIN {
 	config.budget.max_workers = max_workers;
 	config.budget.steps_per_worker = steps;
 	config.nudge_every_secs = nudge_secs;
+	config.swarm_mailbox = HasFlag(cmd, "--mailbox");
 
 	Vector<String> tasks = FindAll(cmd, "--task");
 	for(int i = 0; i < tasks.GetCount(); i++) {

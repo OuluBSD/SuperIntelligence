@@ -148,6 +148,12 @@ bool ThreadWorkerTransport::Spawn(const SwarmWorkerSpec& spec, String& error)
 
 bool ThreadWorkerTransport::Push(const SwarmPush& content, String& error)
 {
+	return PushAs(identity_, content, error);
+}
+
+bool ThreadWorkerTransport::PushAs(const String& stamped_from, const SwarmPush& content,
+                                   String& error)
+{
 	error.Clear();
 	if(content.to.IsEmpty()) {
 		error = "push needs a target worker (or \"*\" for broadcast)";
@@ -179,7 +185,7 @@ bool ThreadWorkerTransport::Push(const SwarmPush& content, String& error)
 		return false;
 	}
 	SwarmMessage msg;
-	msg.from = identity_; // stamped below the content layer -- SwarmPush has no such field
+	msg.from = stamped_from.IsEmpty() ? identity_ : stamped_from; // stamped below the content layer
 	msg.to = content.to;
 	msg.tags = clone(content.tags);
 	msg.projects = clone(content.projects);
@@ -394,13 +400,19 @@ bool ProcessWorkerTransport::Spawn(const SwarmWorkerSpec& spec, String& error)
 
 bool ProcessWorkerTransport::Push(const SwarmPush& content, String& error)
 {
+	return PushAs(identity_, content, error);
+}
+
+bool ProcessWorkerTransport::PushAs(const String& stamped_from, const SwarmPush& content,
+                                    String& error)
+{
 	error.Clear();
 	if(content.to.IsEmpty()) {
 		error = "push needs a target worker (or \"*\" for broadcast)";
 		return false;
 	}
 	SwarmMessage msg;
-	msg.from = identity_; // stamped below the content layer -- SwarmPush has no such field
+	msg.from = stamped_from.IsEmpty() ? identity_ : stamped_from; // stamped below the content layer
 	msg.to = content.to;
 	msg.tags = clone(content.tags);
 	msg.projects = clone(content.projects);
@@ -463,6 +475,185 @@ void ProcessWorkerTransport::StopAll()
 		delete d; // raw ownership (staged Vector rejects unique_ptr elements)
 	}
 	daemons_.Clear();
+}
+
+// ---- O2e swarm mailbox ------------------------------------------------------------------
+
+SwarmMailbox::SwarmMailbox(const String& plans_root)
+	: dir_(AppendFileName(plans_root, ".sweagent-swarm"))
+{
+}
+
+bool SwarmMailbox::Append(SwarmMail& mail, String& error)
+{
+	error.Clear();
+	if(mail.to.IsEmpty() || mail.body.IsEmpty()) {
+		error = "swarm mail needs a target ('*' allowed) and a body";
+		return false;
+	}
+	if(mail.sender.IsEmpty()) {
+		error = "swarm mail needs a sender recorded from the dispatch context";
+		return false;
+	}
+	if(mail.appended <= 0)
+		mail.appended = sSwarmEpoch();
+	if(!DirectoryExists(dir_))
+		RealizeDirectory(dir_);
+	FILE* f = fopen(~(dir_ + "/mail.jsonl"), "ab"); // same append discipline as the board
+	if(!f) {
+		error = "cannot open the swarm mailbox " + dir_ + "/mail.jsonl";
+		return false;
+	}
+	String payload = AsJSON(StoreAsJsonValue(mail));
+	payload.Cat("\n");
+	const char* data = ~payload;
+	size_t want = payload.GetCount();
+	size_t done = fwrite(data, 1, want, f);
+	fclose(f);
+	if(done != want) {
+		error = "the swarm mailbox write was short";
+		return false;
+	}
+	return true;
+}
+
+Vector<SwarmMail> SwarmMailbox::ReadAll(String& error) const
+{
+	error.Clear();
+	Vector<SwarmMail> out;
+	String text = LoadFile(dir_ + "/mail.jsonl");
+	if(text.IsVoid())
+		return out; // no journal yet = empty bus, not an error
+	int pos = 0;
+	while(pos <= text.GetCount()) {
+		int nl = text.Find("\n", pos);
+		String line = nl >= 0 ? text.Mid(pos, nl - pos) : text.Mid(pos);
+		pos = nl >= 0 ? nl + 1 : text.GetCount() + 1;
+		if(TrimBoth(line).IsEmpty())
+			continue;
+		Value parsed = ParseJSON(line);
+		if(!IsValueMap(parsed))
+			continue; // junk lines skip, like the board's replay
+		SwarmMail mail;
+		try {
+			LoadFromJsonValue(mail, parsed);
+		}
+		catch(...) {
+			continue;
+		}
+		out.Add(pick(mail));
+	}
+	return out;
+}
+
+int64 SwarmMailbox::ReadCursor(const String& consumer, String& error) const
+{
+	error.Clear();
+	String text = TrimBoth(LoadFile(dir_ + "/cursor-" + consumer));
+	if(text.IsVoid() || text.IsEmpty())
+		return 0;
+	int64 v = ScanInt(text);
+	return v < 0 ? 0 : v;
+}
+
+bool SwarmMailbox::WriteCursor(const String& consumer, int64 lines, String& error)
+{
+	error.Clear();
+	if(!DirectoryExists(dir_))
+		RealizeDirectory(dir_);
+	return SaveFile(dir_ + "/cursor-" + consumer, Format("%lld", (long long)lines));
+}
+
+Vector<String> SwarmMessageTool::GetAliases() const {
+	Vector<String> a;
+	a.Add("swarm_mail");
+	return a;
+}
+
+String SwarmMessageTool::GetDescription() const {
+	return "Send an attributed message to another swarm worker (or \"*\" for all) through the shared "
+	       "swarm mailbox; the delivering transport stamps its identity below your content, so you cannot "
+	       "forge who sent what -- your session's own id is recorded automatically. Parameters: to (string, "
+	       "required: the worker's name or '*'), body (string, required), tags (string, optional comma- separated "
+	       "routing tags like 'question' or 'fyi'), projects (string, optional comma-separated <org>/<repo> slugs "
+	       "the message relates to).";
+}
+
+ValueMap SwarmMessageTool::GetParametersSchema() const {
+	ValueMap properties;
+	ValueMap to_p;
+	to_p.Add("type", "string");
+	to_p.Add("description", "Target worker name, or '*' for every worker.");
+	properties.Add("to", to_p);
+	ValueMap body_p;
+	body_p.Add("type", "string");
+	body_p.Add("description", "The message payload.");
+	properties.Add("body", body_p);
+	ValueMap tags_p;
+	tags_p.Add("type", "string");
+	tags_p.Add("description", "Comma-separated routing tags.");
+	properties.Add("tags", tags_p);
+	ValueMap projects_p;
+	projects_p.Add("type", "string");
+	projects_p.Add("description", "Comma-separated <org>/<repo> slugs the message relates to.");
+	properties.Add("projects", projects_p);
+	ValueArray required;
+	required.Add("to");
+	required.Add("body");
+	ValueMap schema;
+	schema.Add("type", "object");
+	schema.Add("properties", properties);
+	schema.Add("required", required);
+	return schema;
+}
+
+Value SwarmMessageTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+	// The sender is ALWAYS the dispatching session's id: no parameter can speak for
+	// another identity -- that pinning is what keeps the mailbox honest across processes.
+	String sender = TrimBoth(session_ctx.session_id);
+	if(sender.IsEmpty())
+		return "Error: this session has no id; swarm messages need a dispatched session as sender.";
+	String to = TrimBoth(AsString(args["to"]));
+	if(to.IsEmpty())
+		return "Error: missing required parameter 'to'.";
+	String body = AsString(args["body"]);
+	if(TrimBoth(body).IsEmpty())
+		return "Error: missing required parameter 'body'.";
+	String root = SweMemoryStore::PlansRoot();
+	if(root.IsEmpty())
+		return "Error: no Plans root is configured; the swarm mailbox lives under it.";
+	SwarmMailbox mailbox(root);
+	SwarmMail mail;
+	mail.to = to;
+	mail.body = body;
+	mail.sender = sender;
+	{
+		String list = AsString(args["tags"]);
+		int pos = 0;
+		while(pos <= list.GetCount()) {
+			int comma = list.Find(",", pos);
+			String piece = comma >= 0 ? list.Mid(pos, comma - pos) : list.Mid(pos);
+			pos = comma >= 0 ? comma + 1 : list.GetCount() + 1;
+			piece = TrimBoth(piece);
+			if(!piece.IsEmpty())
+				mail.tags.Add(piece);
+		}
+		list = AsString(args["projects"]);
+		pos = 0;
+		while(pos <= list.GetCount()) {
+			int comma = list.Find(",", pos);
+			String piece = comma >= 0 ? list.Mid(pos, comma - pos) : list.Mid(pos);
+			pos = comma >= 0 ? comma + 1 : list.GetCount() + 1;
+			piece = TrimBoth(piece);
+			if(!piece.IsEmpty())
+				mail.projects.Add(piece);
+		}
+	}
+	String error;
+	if(!mailbox.Append(mail, error))
+		return "Error: " + error + ".";
+	return Format("Queued for '%s' (sent as %s); the delivering transport stamps identity at injection.",
+	              to, sender);
 }
 
 // ---- orchestrator ----------------------------------------------------------------------
@@ -864,6 +1055,17 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 	String board_root = SweMemoryStore::PlansRoot();
 	if(!board_root.IsEmpty())
 		owned_board.reset(new ContextBoard(board_root)); // RAII: every return path frees it
+	// O2e mailbox consumption: entries appended by any session's swarm_message tool
+	// are injected into their targets here, with the transport stamping the RECORDED
+	// sender below the content layer (PushAs). The per-owner cursor makes restarts
+	// non-redelivering; undeliverable targets surface exactly like mailbox_pushes'.
+	std::unique_ptr<SwarmMailbox> owned_mailbox;
+	int64 mail_cursor = 0;
+	if(config.swarm_mailbox && !board_root.IsEmpty()) {
+		owned_mailbox.reset(new SwarmMailbox(board_root));
+		String cerr;
+		mail_cursor = owned_mailbox->ReadCursor("orchestrator", cerr);
+	}
 	bool cancelled = false;
 	bool budget_hit = false;
 	int assigned = 0;
@@ -880,6 +1082,45 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 			break;
 		}
 		flush_mail(); // mailbox rides along every tick, assignments included
+		// O2e: relay fresh swarm-mail entries into their targets (sender identity
+		// rides in the stamped slot; created is this delivery's clock).
+		if(owned_mailbox) {
+			String merr;
+			Vector<SwarmMail> mails = owned_mailbox->ReadAll(merr);
+			for(int i = (int)mail_cursor; i < mails.GetCount(); i++) {
+				const SwarmMail& src = mails[i];
+				SwarmPush relay;
+				relay.to = src.to;
+				relay.tags = clone(src.tags);
+				relay.projects = clone(src.projects);
+				relay.body = src.body;
+				String perr;
+				bool ok = transport->PushAs(src.sender, relay, perr);
+				if(ok) {
+					result.mails_delivered++;
+					mail_cursor = i + 1;
+				}
+				else if(perr.Find("unknown worker") >= 0) {
+					SwarmUndeliverable bad;
+					bad.to = src.to;
+					bad.tags = clone(src.tags);
+					bad.body = src.body;
+					bad.reason = perr;
+					bad.attempts = 1;
+					bad.queued_at = src.appended;
+					result.undeliverable.Add(pick(bad));
+					if(WhenUndeliverable)
+						WhenUndeliverable(result.undeliverable[result.undeliverable.GetCount() - 1]);
+					mail_cursor = i + 1; // dead target: recorded, never retried forever
+				}
+				else
+					break; // transient failure: this entry retries next tick
+			}
+			if(mail_cursor > 0) {
+				String werr;
+				owned_mailbox->WriteCursor("orchestrator", mail_cursor, werr);
+			}
+		}
 		// O2d: the supervisor pushes too -- periodic nudges ride the same mailboxes,
 		// so a nudge that cannot land surfaces as undeliverable like any other message.
 		if(config.nudge_every_secs > 0 &&
@@ -1014,6 +1255,8 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		result.note.Cat(" [board: gating off -- no Plans root configured]");
 	if(nudges_sent > 0)
 		result.note.Cat(Format(" [nudges: %d]", nudges_sent));
+	if(result.mails_delivered > 0 || owned_mailbox)
+		result.note.Cat(Format(" [swarm-mail: %d delivered]", result.mails_delivered));
 	result.wall_ms = msecs() - t0;
 	result.note.Cat(" [scratch: ");
 	result.note.Cat(scratch);

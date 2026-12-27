@@ -282,6 +282,9 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		agent.AddTool(new BoardConsultTool);
 		agent.AddTool(new BoardClaimTool);
 		agent.AddTool(new BoardReleaseTool);
+		// Task 10 O2e: the swarm mailbox sender -- workers push attributed messages
+		// to each other; identity is pinned to this session's id at append time.
+		agent.AddTool(new SwarmMessageTool);
 		// The shared Plans memory scopes join the standard set so sessions can
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);

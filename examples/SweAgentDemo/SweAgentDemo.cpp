@@ -8143,12 +8143,158 @@ static bool RunTest64()
 	return success;
 }
 
+// Capturing view over the tool-policy mock: records every request's message list so
+// tests can inspect what each worker's session actually received.
+class SwarmCaptureProvider : public ToolPolicyMockProvider {
+public:
+	VectorMap<String, Vector<ChatMessage>> seen_by_session;
+	String my_name;
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String& model, ChatMessage& response) override {
+		if(!my_name.IsEmpty()) {
+			Vector<ChatMessage>& log = seen_by_session.GetAdd(my_name);
+			for(const ChatMessage& m : messages)
+				log.Add(m);
+		}
+		return ToolPolicyMockProvider::ChatCompletion(messages, tools, model, response);
+	}
+};
+
+static bool RunTest65()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 65: swarm mailbox (task 10 O2e)                 ===\n";
+	Cout() << "========================================================\n";
+	String saved_root = GetEnv("SWEAGENT_PLANS_ROOT");
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_mailbox_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	RealizeDirectory(workspace);
+	SetEnv("SWEAGENT_PLANS_ROOT", root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	ArrayMap<String, SwarmCaptureProvider> providers;
+	for(const char *name : { "w-alpha", "w-beta" }) {
+		providers.Add(name);
+		providers.Get(name).my_name = name;
+		for(int i = 0; i < 16; i++)
+			providers.Get(name).script.Add(MakeContentResponse(Format("ack %d", i)));
+	}
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return &providers.Get(info.name);
+	};
+	SwarmOrchestrator orch;
+	orch.provider_factory = factory;
+
+	// The sender side: alpha's session appends through the TOOL -- identity pinned by
+	// the dispatch context, never by parameters. A ghost-targeted entry rides along.
+	{
+		SwarmMessageTool sender;
+		sender.session_ctx.session_id = "w-alpha";
+		ValueMap args;
+		args.Add("to", Value(String("w-beta")));
+		args.Add("body", Value(String("alpha says hi over the bus")));
+		args.Add("tags", Value(String("peer,fyi")));
+		Value ack = sender.Execute(args, workspace);
+		check(AsString(ack).Find("Queued for 'w-beta'") >= 0 &&
+		      AsString(ack).Find("w-alpha") >= 0,
+		      "the tool queues under the SESSION's pinned identity");
+		ValueMap ghost;
+		ghost.Add("to", Value(String("ghost-worker")));
+		ghost.Add("body", Value(String("nobody listens here")));
+		Value gack = sender.Execute(ghost, workspace);
+		check(AsString(gack).Find("Queued") >= 0, "the ghost-targeted entry appends too");
+	}
+
+	SwarmConfig cfg;
+	cfg.workspace_dir = workspace;
+	cfg.transport = "thread";
+	cfg.swarm_mailbox = true;
+	cfg.budget.max_run_seconds = 30;
+	for(const char *name : { "w-alpha", "w-beta" }) {
+		SwarmWorkerSpec w;
+		w.name = name;
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+	}
+	SwarmWorkItem item;
+	item.seq = 1;
+	item.title = "keep the run open a moment";
+	cfg.inline_items.Add(item);
+	SwarmResult res = orch.Run(cfg, Function<bool()>());
+
+	// Verdicts on what beta actually SAW in its request stream.
+	{
+		bool saw_envelope = false;
+		bool saw_sender = false;
+		const Vector<ChatMessage>& beta_log = providers.Get("w-beta").seen_by_session.Get("w-beta");
+		for(int i = 0; i < beta_log.GetCount(); i++)
+			if(beta_log[i].content.Find("[swarm-message]") >= 0) {
+				saw_envelope = true;
+				if(beta_log[i].content.Find("from: w-alpha") >= 0 &&
+				   beta_log[i].content.Find("alpha says hi over the bus") >= 0)
+					saw_sender = true;
+			}
+		check(res.status == "completed", "the mailbox run completes");
+		check(saw_envelope && saw_sender,
+		      "beta received the stamped envelope carrying alpha's recorded identity");
+		check(res.mails_delivered >= 1, "the delivery is accounted");
+		bool ghost_dropped = false;
+		for(int i = 0; i < res.undeliverable.GetCount(); i++)
+			if(res.undeliverable[i].to == "ghost-worker")
+				ghost_dropped = true;
+		check(ghost_dropped, "the ghost-targeted mail surfaces as undeliverable");
+	}
+
+	// Cursor discipline: a second run with no new entries redelivers nothing.
+	{
+		SwarmConfig cfg2;
+		cfg2.workspace_dir = workspace;
+		cfg2.transport = "thread";
+		cfg2.swarm_mailbox = true;
+		cfg2.budget.max_run_seconds = 20;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg2.workers.Add(w);
+		SwarmWorkItem item2;
+		item2.seq = 2;
+		item2.title = "second run item";
+		cfg2.inline_items.Add(item2);
+		SwarmResult res2 = orch.Run(cfg2, Function<bool()>());
+		check(res2.mails_delivered == 0, "the cursor stops history from being re-injected");
+	}
+
+	if(saved_root.IsEmpty())
+		SetEnv("SWEAGENT_PLANS_ROOT", "");
+	else
+		SetEnv("SWEAGENT_PLANS_ROOT", saved_root);
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 65 PASSED (swarm mailbox O2e)\n" : "Task 65 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 65) {
+			bool success = RunTest65();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 64) {
 			bool success = RunTest64();
 			SetExitCode(success ? 0 : 1);
@@ -8449,6 +8595,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest62()) all_ok = false;
 		if(!RunTest63()) all_ok = false;
 		if(!RunTest64()) all_ok = false;
+		if(!RunTest65()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

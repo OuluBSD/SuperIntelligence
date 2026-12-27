@@ -50,6 +50,58 @@ struct SwarmPush : Moveable<SwarmPush> {
 	}
 };
 
+// O2e swarm mailbox: an append-only JSONL bus under the Plans root
+// (<root>/.sweagent-swarm/mail.jsonl), same shape as the board journal. The
+// `sender` field is recorded by the APPEND side from the dispatch context (the
+// session's own id -- never model-chosen text), and the delivering transport still
+// stamps `from`/`created` below the content layer at injection time, so worker
+// output can never manufacture identity lines. Consumers keep their own cursor;
+// the orchestrator persists one per run owner so entries are never re-delivered.
+struct SwarmMail : Moveable<SwarmMail> {
+	String to;              // worker name or "*"
+	Vector<String> tags;
+	Vector<String> projects;
+	String body;
+	String sender;          // pinned at append time from the dispatch context
+	int64 appended = 0;     // clock seconds stamped by Append when unset
+
+	void Jsonize(JsonIO& json) {
+		json("to", to)("tags", tags)("projects", projects)("body", body)
+		   ("sender", sender)("appended", appended);
+	}
+};
+
+class SwarmMailbox {
+public:
+	explicit SwarmMailbox(const String& plans_root);
+	// Appends one entry (stamps `appended` when unset). False + error on failure.
+	bool Append(SwarmMail& mail, String& error);
+	// Full replay in arrival order; junk lines are skipped like the board's.
+	Vector<SwarmMail> ReadAll(String& error) const;
+	// Per-consumer delivery cursors (plain integer files beside the journal): the
+	// count of lines already injected, so restarts never redeliver history.
+	int64 ReadCursor(const String& consumer, String& error) const;
+	bool WriteCursor(const String& consumer, int64 lines, String& error);
+
+private:
+	String dir_;   // <root>/.sweagent-swarm; mail.jsonl + cursor-<consumer> live here
+};
+
+// The worker-side sender (Seppo Q2 "messages push worker-to-worker"): appends to
+// the swarm mailbox. The sender identity is ALWAYS the dispatching session's id --
+// a 'from'/'sender' parameter does not exist here on purpose, which is what keeps
+// the attributed-message invariant intact across processes.
+class SwarmMessageTool : public Tool {
+public:
+	virtual String GetName() const override { return "swarm_message"; }
+	virtual Vector<String> GetAliases() const override;
+	virtual String GetDescription() const override;
+	virtual ValueMap GetParametersSchema() const override;
+	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+	void SetSessionContext(const ToolSessionContext& ctx) override { session_ctx = ctx; }
+	ToolSessionContext session_ctx;
+};
+
 struct SwarmWorkItem : Moveable<SwarmWorkItem> { // Moveable: the staged Vector gates on Upp guests
 	int seq = 0;
 	String title;
@@ -128,13 +180,15 @@ struct SwarmResult : Moveable<SwarmResult> {
 	// must demonstrably work before one checkout stays the default).
 	int board_consults = 0;
 	int board_deferrals = 0;
+	int mails_delivered = 0;   // swarm-mailbox entries injected during the run (O2e)
 	int64 wall_ms = 0;
 	String note;              // accounting summary / error detail
 
 	void Jsonize(JsonIO& json) {
 		json("success", success)("status", status)("pushes_sent", pushes_sent)
 		   ("pushes_queued", pushes_queued)("board_consults", board_consults)
-		   ("board_deferrals", board_deferrals)("wall_ms", wall_ms)("note", note);
+		   ("board_deferrals", board_deferrals)("mails_delivered", mails_delivered)
+		   ("wall_ms", wall_ms)("note", note);
 	}
 };
 
@@ -150,6 +204,13 @@ public:
 	// Deliver content to one worker (`to`) or all ("*"). Stamps from/created below
 	// the content layer; fires WhenDelivered with the stamped envelope on success.
 	virtual bool Push(const SwarmPush& content, String& error) = 0;
+	// Mailbox relay delivery (O2e): the RECORDED sender identity (pinned by the
+	// dispatch context when the message was appended -- never model-chosen text)
+	// rides in the same stamped slot as the transport's own identity. Empty falls
+	// back to Identity(); the default degrades to a plain Push.
+	virtual bool PushAs(const String& stamped_from, const SwarmPush& content, String& error) {
+		return Push(content, error);
+	}
 	// Current session status string ("ready"/"running"/... ; "" when unknown).
 	virtual String WorkerStatus(const String& worker) = 0;
 	// Blocks until the worker reports "ready" (or timeout_ms elapses). False on timeout.
@@ -177,6 +238,7 @@ public:
 	virtual String Identity() const { return identity_; }
 	virtual bool Spawn(const SwarmWorkerSpec& spec, String& error);
 	virtual bool Push(const SwarmPush& content, String& error);
+	virtual bool PushAs(const String& stamped_from, const SwarmPush& content, String& error);
 	virtual String WorkerStatus(const String& worker);
 	virtual void StopAll();
 private:
@@ -211,6 +273,7 @@ public:
 	virtual String Identity() const { return identity_; }
 	virtual bool Spawn(const SwarmWorkerSpec& spec, String& error);
 	virtual bool Push(const SwarmPush& content, String& error);
+	virtual bool PushAs(const String& stamped_from, const SwarmPush& content, String& error);
 	virtual String WorkerStatus(const String& worker);
 	virtual void StopAll();
 private:
@@ -254,6 +317,14 @@ struct SwarmConfig {
 	// jobs executed inside their own sessions) are the companion mechanism; the tools
 	// stay unregistered until a runtime-side executor exists -- supervisors nudge now.
 	int nudge_every_secs = 0;
+	// O2e file-based swarm mailbox (Seppo: "file-based swarm mailbox + broker relay
+	// 'you got mail' signal"). When true, the run consumes
+	// <PlansRoot>/.sweagent-swarm/mail.jsonl: entries appended by any session's
+	// swarm_message tool are injected into their targets as transport-stamped turns.
+	// Off by default so hermetic demos never touch a real Plans root. The broker-side
+	// push signal that accelerates the tail is the flagged follow-up; delivery here
+	// rides the assignment tick (sub-second under load).
+	bool swarm_mailbox = false;
 	SwarmBudget budget;
 	Vector<SwarmWorkerSpec> workers;
 	String transport = "thread";    // "thread" | "process"
