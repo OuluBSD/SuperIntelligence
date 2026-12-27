@@ -29,6 +29,8 @@ file
 	Skills.cpp,
 	MemoryTool.h,
 	MemoryTool.cpp,
+	ContextBoard.h,
+	ContextBoard.cpp,
 	PromptStore.h,
 	PromptStore.cpp,
 	PlansTool.h,

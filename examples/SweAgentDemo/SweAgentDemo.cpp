@@ -7163,12 +7163,161 @@ static bool RunTest57()
 #endif
 }
 
+static bool RunTest58()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 58: Context Board Core (task 11 B1)            ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_board_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	// One fake clock drives everything: expiry and staleness stay deterministic.
+	int64 now = 1000;
+	ContextBoard board(root);
+	board.SetClock([&]() { return now; });
+
+	check(ContextBoard::NormalizeArea("./src//a.txt") == "src/a.txt", "normalize collapses dots and slashes");
+	check(ContextBoard::NormalizeArea("docs\\note.md") == "docs/note.md", "normalize folds backslashes");
+
+	String error;
+	// Touch lists are passed by value; build them as prvalues so the move path runs.
+	auto notes_touch   = [] { Vector<String> t; t.Add("notes.md:1-20"); return t; };
+	auto empty_touch   = [] { return Vector<String>(); };
+
+	// First write claim proceeds -- nobody holds the area yet.
+	ContextBoard::Verdict v =
+		board.AnnounceWrite("alice", "docs/notes", notes_touch(), 0.9, 60, error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED && error.IsEmpty(),
+	      "the first writer proceeds: " + error);
+
+	Vector<BoardMessage> journal = board.Journal();
+	check(journal.GetCount() == 1 && journal[0].kind == "predict" && journal[0].agent == "alice",
+	      "the predict line landed in the journal with its publisher");
+
+	// A foreign write on the same area yields to alice (oldest-line-wins).
+	v = board.AnnounceWrite("bob", "docs/notes", empty_touch(), 0.5, 60, error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD && v.holder == "alice",
+	      "the second writer yields to the oldest holder: " + v.holder);
+	journal = board.Journal();
+	check(journal.GetCount() == 3 && journal[2].kind == "abandon" && journal[2].agent == "bob",
+	      "the yielded attempt settles itself with an abandon line");
+	v = board.Consult("alice", "docs/notes", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "alice still holds after bob yielded");
+
+	// Overlap by prefix: carol yields to an ancestor claim too.
+	v = board.AnnounceWrite("carol", "docs", empty_touch(), 0.5, 60, error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD && v.holder == "alice",
+	      "a write over an ancestor area still yields");
+
+	// Reads never fence: carol may read while alice writes.
+	bool ok_read = board.AnnounceRead("carol", "docs/notes", empty_touch(), 0.4, 30, error);
+	check(ok_read && error.IsEmpty(), "read announcements always append");
+	v = board.Consult("carol", "docs/notes", "read", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED && v.contended, "reads proceed but report contention");
+
+	// Disjoint areas do not collide.
+	v = board.AnnounceWrite("dave", "src/main.cpp", empty_touch(), 0.5, 60, error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "disjoint areas proceed side by side");
+
+	// Silence kills a claim: past the TTL without heartbeats, bob walks in.
+	now += 120; // everyone announced with ttl=60 and never renewed
+	v = board.Consult("bob", "docs/notes", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "an expired claim stops fencing");
+
+	// Renewal keeps a claim alive past its original window.
+	v = board.AnnounceWrite("erin", "lib/util", empty_touch(), 0.5, 10, error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "erin takes the untouched area");
+	now += 5;
+	check(board.Renew("erin", "lib/util", 10, error), "the heartbeat appends cleanly");
+	now += 5; // ten seconds into a 10s claim, but five past the heartbeat
+	v = board.Consult("frank", "lib/util", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD && v.holder == "erin",
+	      "a renewed claim keeps fencing");
+	now += 11; // silence past ttl from the last heartbeat
+	v = board.Consult("frank", "lib/util", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "unrenewed claims die at their ttl");
+
+	// Release reopens the area and advances its fencing epoch.
+	int epoch_before = board.AreaEpoch("docs/notes");
+	check(board.Release("alice", "docs/notes", true, error), "the commit release appends cleanly");
+	check(board.AreaEpoch("docs/notes") == epoch_before + 1, "a commit release bumps the area epoch");
+	v = board.Consult("bob", "docs/notes", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "released areas take new claims");
+	check(!board.TokenFresh("docs/notes", epoch_before), "the stale fencing token is rejected");
+	check(board.TokenFresh("docs/notes", epoch_before + 1), "the current token stays fresh");
+
+	// Pruning: settled exchanges older than the cut go; live ones stay however old.
+	BoardMessage gm;
+	gm.kind = "predict"; gm.agent = "grace"; gm.area = "legacy/thing"; gm.op = "write"; gm.ttl = 30;
+	gm.created = now - 500;
+	check(board.Append(gm, error), "grace's ancient claim appends");
+	gm.kind = "commit_ok"; gm.created = now - 490;
+	check(board.Append(gm, error), "grace's ancient release appends");
+	BoardMessage zm;
+	zm.kind = "predict"; zm.agent = "zoe"; zm.area = "fresh/area"; zm.op = "write"; zm.ttl = 600;
+	zm.created = now - 400;
+	check(board.Append(zm, error), "zoe's ancient-but-live claim appends");
+
+	now++; // the cut is strict (terminal.created < before): step past alice's release stamp
+	int n_before = board.Journal().GetCount();
+	int removed = board.Prune(now, error);
+	// Settled before the cut: alice, bob's yielded attempt, carol's yielded write
+	// attempt and grace's ancient one -- two lines per exchange, eight between them.
+	check(removed == 8 && error.IsEmpty(), "pruning dropped exactly the settled exchanges: " + Format("%d", removed));
+	Vector<BoardMessage> after = board.Journal();
+	check(after.GetCount() == n_before - 8, "the journal shrank by the removed count");
+	bool interleaved_kept = false;
+	for(const BoardMessage& m : after)
+		if(m.agent == "dave" || m.agent == "erin")
+			interleaved_kept = true;
+	check(interleaved_kept, "foreign live lines interleaved with pruned ones stayed");
+	bool zoe_still_there = false;
+	for(const BoardMessage& m : after)
+		if(m.agent == "zoe")
+			zoe_still_there = true;
+	check(zoe_still_there, "the live ancient claim survived pruning");
+	v = board.Consult("mallory", "fresh/area", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD && v.holder == "zoe",
+	      "zoe's claim replays intact after pruning");
+
+	// Junk lines are skipped, never fatal.
+	String jp = AppendFileName(AppendFileName(root, ".sweagent-board"), "board.jsonl");
+	String txt = LoadFile(jp);
+	SaveFile(jp, txt + "this is not json {{{\n");
+	check(board.Journal().GetCount() == after.GetCount(), "a junk line is skipped on replay");
+	v = board.Consult("nellie", "docs/notes", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "the board keeps working after junk input");
+
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 58 PASSED (context board core)\n" : "Task 58 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 58) {
+			bool success = RunTest58();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 57) {
 			bool success = RunTest57();
 			SetExitCode(success ? 0 : 1);
@@ -7427,6 +7576,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest55()) all_ok = false;
 		if(!RunTest56()) all_ok = false;
 		if(!RunTest57()) all_ok = false;
+		if(!RunTest58()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
