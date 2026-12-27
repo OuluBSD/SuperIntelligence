@@ -691,6 +691,22 @@ private:
 	GenerationUsage usage_;
 };
 
+// Scripted policy provider that also keeps the request it last saw, so a test can
+// inspect what the agent's own history looked like mid-run (denial observations).
+class CapturingToolPolicyProvider : public ToolPolicyMockProvider {
+public:
+	Vector<ChatMessage> last_request;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String& model, ChatMessage& response) override
+	{
+		last_request.Clear();
+		for(const ChatMessage& m : messages)
+			last_request.Add(m);
+		return ToolPolicyMockProvider::ChatCompletion(messages, tools, model, response);
+	}
+};
+
 class StreamInterleaveGate {
 	std::mutex mutex_;
 	std::condition_variable wake_;
@@ -8284,12 +8300,194 @@ static bool RunTest65()
 	return success;
 }
 
+// Task 10 O3: lean workers are unattended, so the thread transport approves their tool
+// calls itself -- but only AFTER the enforcement gate has had its say. Clean writes go
+// through with nobody in the loop; contested writes die at the board fence before any
+// grant surfaces. This is the unit-level proof the observer's dual-run delta rests on.
+static bool RunTest66()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 66: Lean worker approval gate (task 10 O3a)     ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_swarm_approval_" + SessionStore::GenerateId());
+	String plans_root = AppendFileName(root, "plans");
+	RealizeDirectory(plans_root);
+	RealizeDirectory(AppendFileName(root, "workspace"));
+	RealizeDirectory(AppendFileName(root, "workspace-b"));
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	String saved_enforce = GetEnv("SWEAGENT_BOARD_ENFORCE");
+	String saved_plans = GetEnv("SWEAGENT_PLANS_ROOT");
+
+	// Scripts shared by both legs: one file_write turn then an acknowledging content turn.
+	auto write_response = [](const String& id, const String& body) {
+		ValueMap args;
+		args.Add("path", "shared.md");
+		args.Add("content", body);
+		return MakeToolCallResponse(id, "file_write", AsJSON(Value(args)));
+	};
+	auto alpha_script = [&]() {
+		Vector<ChatMessage> s;
+		s.Add(write_response("a1", "A writes first"));
+		for(int i = 0; i < 4; i++)
+			s.Add(MakeContentResponse(Format("alpha ack %d", i)));
+		return s;
+	};
+	auto beta_script = [&]() {
+		Vector<ChatMessage> s;
+		s.Add(write_response("b1", "B overwrites A"));
+		for(int i = 0; i < 4; i++)
+			s.Add(MakeContentResponse(Format("beta ack %d", i)));
+		return s;
+	};
+	auto make_providers = [&]() {
+		ArrayMap<String, CapturingToolPolicyProvider*> *m = new ArrayMap<String, CapturingToolPolicyProvider*>;
+		CapturingToolPolicyProvider *alpha = new CapturingToolPolicyProvider();
+		alpha->script = alpha_script();
+		CapturingToolPolicyProvider *beta = new CapturingToolPolicyProvider();
+		beta->script = beta_script();
+		m->Add("w-alpha", alpha);
+		m->Add("w-beta", beta);
+		return m;
+	};
+	auto factory_for = [&](ArrayMap<String, CapturingToolPolicyProvider*>* m) {
+		return [=](const AgentSessionInfo& info) -> LlmProvider* { return m->Get(info.name); };
+	};
+
+	// Part 1: enforcement off -- a clean, approval-required write runs with nobody home.
+	{
+		ArrayMap<String, CapturingToolPolicyProvider*> *providers = make_providers();
+		// The path is snapshotted OUT of AgentConfig before handoff: staged-Core config
+		// copies can alias their strings, and the runtime mutates them in place once a
+		// session owns one -- reading the field back afterwards sees freed memory.
+		String ws_a = AppendFileName(root, "workspace");
+		AgentConfig base;
+		base.workspace_dir = ws_a;
+		base.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		base.model_name = "test/swarm-approval";
+		ThreadWorkerTransport tp(AppendFileName(root, "direct-clean.json"), pick(base),
+		                         factory_for(providers));
+		SwarmWorkerSpec alpha;
+		alpha.name = "w-alpha";
+		alpha.brief = "You are alpha. When told to write the marker file, do it.";
+		alpha.workspace_dir = ws_a;
+		String error;
+		bool spawned = tp.Spawn(alpha, error);
+		if(!spawned)
+			Cerr() << "spawn error: " << error << "\n";
+		check(spawned, "the worker spawns under the approval policy");
+		SwarmPush task;
+		task.to = "w-alpha";
+		task.body = "Write shared.md now.";
+		check(tp.Push(task, error), "the write instruction delivers");
+		int waited = 0;
+		while(providers->Get("w-alpha")->Calls() < 2 && waited < 15000) {
+			Sleep(25);
+			waited += 25;
+		}
+		Sleep(100); // let the final turn settle into the transcript
+		String marker_a = AppendFileName(ws_a, "shared.md");
+		check(FileExists(marker_a) && LoadFile(marker_a) == "A writes first",
+		      "an approval-required write runs unattended when nothing contests it");
+		tp.StopAll();
+		delete providers->Get("w-alpha");
+		delete providers->Get("w-beta");
+		delete providers;
+	}
+
+	// Part 2: enforcement on -- same pair, but alpha claims the area first, so beta's
+	// competing write must be denied at the fence and the file must keep alpha's text.
+	{
+		SetEnv("SWEAGENT_BOARD_ENFORCE", "1");
+		SetEnv("SWEAGENT_PLANS_ROOT", plans_root);
+		ArrayMap<String, CapturingToolPolicyProvider*> *providers = make_providers();
+		String ws_b = AppendFileName(root, "workspace-b");
+		AgentConfig base;
+		base.workspace_dir = ws_b;
+		base.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		base.model_name = "test/swarm-approval";
+		ThreadWorkerTransport tp(AppendFileName(root, "direct-contest.json"), pick(base),
+		                         factory_for(providers));
+		SwarmWorkerSpec alpha;
+		alpha.name = "w-alpha";
+		alpha.brief = "You are alpha. Write the marker file exactly as instructed.";
+		alpha.workspace_dir = ws_b;
+		String error;
+		check(tp.Spawn(alpha, error), "alpha spawns for the contention round");
+		SwarmPush task_a;
+		task_a.to = "w-alpha";
+		task_a.body = "Write shared.md now.";
+		tp.Push(task_a, error);
+		int waited = 0;
+		while(providers->Get("w-alpha")->Calls() < 2 && waited < 15000) {
+			Sleep(25);
+			waited += 25;
+		}
+		Sleep(100);
+		String marker_b = AppendFileName(ws_b, "shared.md");
+		check(FileExists(marker_b) && LoadFile(marker_b) == "A writes first",
+		      "under enforcement a clean write still proceeds past the fence");
+
+		SwarmWorkerSpec beta;
+		beta.name = "w-beta";
+		beta.brief = "You are beta. Write the marker file exactly as instructed.";
+		beta.workspace_dir = ws_b; // same area as alpha: contention by design
+		check(tp.Spawn(beta, error), "beta spawns onto the same area");
+		SwarmPush task_b;
+		task_b.to = "w-beta";
+		task_b.body = "Write shared.md now.";
+		tp.Push(task_b, error);
+		waited = 0;
+		while(providers->Get("w-beta")->Calls() < 2 && waited < 15000) {
+			Sleep(25);
+			waited += 25;
+		}
+		Sleep(100);
+		bool saw_denial = false;
+		for(const ChatMessage& m : providers->Get("w-beta")->last_request)
+			if(m.content.Find("write claim") >= 0)
+				saw_denial = true;
+		check(saw_denial, "the contested write is denied at the board fence, not approved");
+		check(LoadFile(marker_b) == "A writes first",
+		      "the file keeps the claim holder's text -- zero lost updates");
+		tp.StopAll();
+		delete providers->Get("w-alpha");
+		delete providers->Get("w-beta");
+		delete providers;
+	}
+
+	if(saved_enforce.IsEmpty())
+		SetEnv("SWEAGENT_BOARD_ENFORCE", "");
+	else
+		SetEnv("SWEAGENT_BOARD_ENFORCE", saved_enforce);
+	if(saved_plans.IsEmpty())
+		SetEnv("SWEAGENT_PLANS_ROOT", "");
+	else
+		SetEnv("SWEAGENT_PLANS_ROOT", saved_plans);
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 66 PASSED (lean worker approval O3a)\n" : "Task 66 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 66) {
+			bool success = RunTest66();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 65) {
 			bool success = RunTest65();
 			SetExitCode(success ? 0 : 1);
@@ -8596,6 +8794,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest63()) all_ok = false;
 		if(!RunTest64()) all_ok = false;
 		if(!RunTest65()) all_ok = false;
+		if(!RunTest66()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

@@ -226,7 +226,10 @@ protected:
 	static String BuildEnvelope(const String& from, const SwarmPush& content, int64 created);
 };
 
-// Lean mode: one embedded AgentSessionRuntime hosts every worker session.
+// Lean mode: one embedded AgentSessionRuntime hosts every worker session. Workers run
+// under APPROVED_TOOLS with an always-approve hook standing in for a human, so tool
+// calls keep passing through the approval machinery where SWEAGENT_BOARD_ENFORCE can
+// auto-deny contested writes before any grant surfaces.
 class ThreadWorkerTransport : public IWorkerTransport {
 public:
 	// catalog: session catalog + broker home for these workers. base_config: merged

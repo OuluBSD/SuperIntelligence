@@ -90,12 +90,21 @@ bool IWorkerTransport::WaitReady(const String& worker, int timeout_ms)
 
 // ---- thread transport ----------------------------------------------------------------
 
+// Workers are unattended: no human sits behind their tool approvals. APPROVED_TOOLS
+// keeps every state-changing call on the approval path (so SWEAGENT_BOARD_ENFORCE
+// can auto-deny contested writes BEFORE any grant surfaces) and the hook below acts
+// as the always-present "user": a clean call is approved once it reaches us, a
+// contested one never does because the gate denies it earlier in WaitToolApproval.
 ThreadWorkerTransport::ThreadWorkerTransport(String catalog_path, AgentConfig base_config,
                                              Function<LlmProvider*(const AgentSessionInfo&)> provider_factory)
 	: identity_("thread-swarm"),
 	  base_config_(pick(base_config)),
-	  runtime_(catalog_path, pick(provider_factory), AgentSessionToolPolicy::STANDARD_TOOLS)
+	  runtime_(catalog_path, pick(provider_factory), AgentSessionToolPolicy::APPROVED_TOOLS)
 {
+	runtime_.WhenToolApproval = [this](const AgentToolApproval& req) {
+		String err;
+		runtime_.DecideToolApproval(req.session_id, req.request_id, AgentToolDecision::APPROVE_ONCE, err);
+	};
 }
 
 bool ThreadWorkerTransport::Spawn(const SwarmWorkerSpec& spec, String& error)
