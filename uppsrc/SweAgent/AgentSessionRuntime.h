@@ -472,6 +472,8 @@ private:
 	void EmitBrokerState(const String& id);
 	void DispatchSinkLines(const String& line, const String& session_id);
 	void RelayStreamEvent(const AgentSessionStreamEvent& event);
+	// Task 9 D3: approval raise/resolution lines for subscribers (phase "raised"/"resolved").
+	void RelayApproval(const AgentToolApproval& approval, const char* phase, int decision);
 
 	// ---- Task 9 D2: attach mode internals ----
 	bool remote_ = false;

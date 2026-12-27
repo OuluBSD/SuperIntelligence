@@ -1297,6 +1297,9 @@ bool AgentSessionRuntime::GetToolApproval(const String& id, AgentToolApproval& a
 		approval.summary = sJsonStr(entry, "summary");
 		approval.directory = sJsonStr(entry, "directory");
 		approval.created = sJsonInt(entry, "created");
+		// The replies omit the redundant session id; callers key their UIs by it (the TUI's
+		// approval poll stops at the first empty session_id), so fill it from the parameter.
+		approval.session_id = id;
 		return true;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1361,25 +1364,32 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		raw->approval_decision = -1;
 	}
 	Notify(request.session_id);
+	// Task 9 D3: the raise rides the push channel too, so attached clients learn about the
+	// waiting call without polling the approvals verb first.
+	RelayApproval(request, "raised", -1);
 	if(WhenToolApproval)
 		WhenToolApproval(request);
 	bool run;
+	int final_decision = -1;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
 		raw->approval_wake.wait(lock, [&] {
 			return raw->approval_decision >= 0 || shutting_down_ || raw->shutdown.load() ||
 			       raw->agent.cancel_requested.load();
 		});
-		int decision = raw->approval_decision;
+		final_decision = raw->approval_decision;
 		if(raw->agent.cancel_requested.load() || shutting_down_ || raw->shutdown.load())
-			decision = (int)AgentToolDecision::DENY;
+			final_decision = (int)AgentToolDecision::DENY;
 		raw->approval_waiting = false;
 		raw->approval_decision = -1;
 		raw->approval = AgentToolApproval();
-		run = raw->approval_policy.Decide(call.name, decision < 0 ? AgentToolDecision::DENY
-		                                                          : (AgentToolDecision)decision);
+		run = raw->approval_policy.Decide(call.name, final_decision < 0 ? AgentToolDecision::DENY
+		                                                                : (AgentToolDecision)final_decision);
 	}
 	Notify(request.session_id);
+	// The resolution carries the decision for watchers (ManagerApp's view, replay logs); an
+	// attached client that decided it locally does not need its own echo back.
+	RelayApproval(request, "resolved", final_decision);
 	return run;
 }
 
@@ -3383,6 +3393,30 @@ void AgentSessionRuntime::RelayStreamEvent(const AgentSessionStreamEvent& event)
 	DispatchSinkLines(AsJSON(Value(payload)), event.session_id);
 }
 
+// Task 9 D3: approval raises and resolutions ride the push channel with their full payloads,
+// so subscribers (attached UIs, watching views) see waiting calls and outcomes without an RPC
+// per state change. Same no-sinks fast path as the stream relay.
+void AgentSessionRuntime::RelayApproval(const AgentToolApproval& approval, const char* phase, int decision)
+{
+	{
+		std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+		if(broker_sinks_.empty())
+			return;
+	}
+	ValueMap payload;
+	payload.Add("event", Value(String("approval")));
+	payload.Add("id", Value(approval.session_id));
+	payload.Add("phase", Value(String(phase)));
+	payload.Add("request_id", Value(approval.request_id));
+	payload.Add("tool", Value(approval.tool));
+	payload.Add("summary", Value(approval.summary));
+	payload.Add("directory", Value(approval.directory));
+	payload.Add("arguments", Value(approval.arguments));
+	payload.Add("created", Value((int64)approval.created));
+	payload.Add("decision", Value(decision));
+	DispatchSinkLines(AsJSON(Value(payload)), approval.session_id);
+}
+
 // Task 9 D2 attach mode: hold one subscribe connection to the owning process and pump every
 // event line into WhenChanged / WhenStream exactly as if the sessions were local. Reconnects
 // with a bounded backoff while the object lives (a daemon restart or takeover is survivable);
@@ -3440,6 +3474,23 @@ void AgentSessionRuntime::RunAttachSubscription()
 						String id = AsString(m["id"]);
 						if(WhenChanged)
 							WhenChanged(id);
+					}
+					else if(event == "approval" && AsString(m["phase"]) == "raised") {
+						// Task 9 D3: a waiting tool call surfaced by the owner -- fire it like a
+						// local one so approval UIs (and tests) see it without polling first. The
+						// "resolved" phase is for watchers only; the deciding side already knows.
+						AgentToolApproval approval;
+						approval.session_id = AsString(m["id"]);
+						approval.request_id = AsString(m["request_id"]);
+						approval.tool = AsString(m["tool"]);
+						approval.summary = AsString(m["summary"]);
+						approval.directory = AsString(m["directory"]);
+						approval.arguments = AsString(m["arguments"]);
+						Value created = m["created"];
+						if(created.Is<int>() || created.Is<double>())
+							approval.created = (int64)(int)created;
+						if(WhenToolApproval)
+							WhenToolApproval(approval);
 					}
 					else if(event == "stream") {
 						AgentSessionStreamEvent ev;

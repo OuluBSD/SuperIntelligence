@@ -93,7 +93,15 @@ CONSOLE_APP_MAIN
 			return;
 		}
 	}
-	AgentSessionRuntime runtime(catalog_path);
+	// Task 9 D3: in daemon mode serve the same policies an embedded TUI session runs under --
+	// tool calls that need approval WAIT here (the attached UIs decide them over the wire) and
+	// generation deltas stay streamed for attached renderers (with no subscribers the relay
+	// costs one mutex check). Plain ops-host mode keeps its historical silent tools so external
+	// producers never hang on an approval nobody can raise for them.
+	AgentSessionRuntime runtime(catalog_path, {},
+	                            daemon ? AgentSessionToolPolicy::APPROVED_TOOLS : AgentSessionToolPolicy::STANDARD_TOOLS,
+	                            daemon ? AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS
+	                                   : AgentSessionTextStreamPolicy::NON_STREAMING);
 	if(!runtime.IsBrokerReady()) {
 		Cerr() << "SweAgentBrokerHost: the session broker did not come up (another owner holds\n"
 		        "the path, or the catalog could not be loaded)\n";

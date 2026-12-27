@@ -6892,16 +6892,23 @@ static bool RunTest56()
 	check(sent, "Send crossed the wire as send_message: " + error);
 	bool ready = WaitForStreamState(attached, id, relay_provider, "ready");
 	check(ready, "the daemon-side turn finished while the client watched remotely");
-	auto events = remote_log.Snapshot();
-	bool got_ordered = false;
-	for(size_t i = 0; i + 1 < events.size(); i++)
-		if(events[i].kind == AgentSessionStreamKind::TEXT_DELTA && events[i].text == "first-delta" &&
-		   events[i + 1].kind == AgentSessionStreamKind::TEXT_DELTA && events[i + 1].text == "second-delta")
-			got_ordered = true;
-	bool got_complete = false;
-	for(const AgentSessionStreamEvent& event : events)
-		if(event.kind == AgentSessionStreamKind::COMPLETE && event.session_id == id)
-			got_complete = true;
+	// The terminal status can reach the client a hair before the last relayed event lands (it
+	// rides its own RPC reply), so let the tail of the stream settle before scanning.
+	bool got_ordered = false, got_complete = false;
+	int64 settle = msecs() + 2000;
+	while(msecs() < settle && !(got_ordered && got_complete)) {
+		Sleep(10);
+		auto events = remote_log.Snapshot();
+		got_ordered = false;
+		for(size_t i = 0; i + 1 < events.size(); i++)
+			if(events[i].kind == AgentSessionStreamKind::TEXT_DELTA && events[i].text == "first-delta" &&
+			   events[i + 1].kind == AgentSessionStreamKind::TEXT_DELTA && events[i + 1].text == "second-delta")
+				got_ordered = true;
+		got_complete = false;
+		for(const AgentSessionStreamEvent& event : events)
+			if(event.kind == AgentSessionStreamKind::COMPLETE && event.session_id == id)
+				got_complete = true;
+	}
 	check(got_ordered, "both streamed deltas arrived at the attached client in order");
 	check(got_complete, "the terminal COMPLETE event followed across the wire");
 
@@ -6931,12 +6938,242 @@ static bool RunTest56()
 #endif
 }
 
+// Task 9 D3: the approval bridge. A tool call waiting on the daemon must surface on an
+// attached client (raise pushed over the subscription AND visible by polling with the
+// session id filled), the decision must cross the wire and unblock the worker, and a
+// denial taken remotely must leave textually identical traces to the same denial taken
+// embedded -- the design's "denial text parity" promise. The embedded baseline run comes
+// first because it claims the shared socket before the host/attached pair starts.
+static bool RunTest57()
+{
+#ifndef PLATFORM_LINUX
+	Cout() << "Task 57 skipped: attach mode rides the POSIX socket transport.\n";
+	return true;
+#else
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 57: Approval Relay (D3) ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_d3_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+	String ws = AppendFileName(root, "ws");
+	RealizeDirectory(ws);
+	String key_file = AppendFileName(root, "key.txt");
+	SaveFile(key_file, "d3-test-key-not-a-secret\n");
+	String socket_path = AppendFileName(root, "b.sock");
+
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	const char* prev_sock = getenv("SWEAGENT_BROKER_SOCKET");
+	String old_sock;
+	bool had_old_sock = false;
+	if(prev_sock) {
+		old_sock = prev_sock;
+		had_old_sock = true;
+	}
+	setenv("SWEAGENT_BROKER_SOCKET", ~socket_path, 1);
+
+	AgentConfig config;
+	config.workspace_dir = ws;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/d3-model";
+	config.api_key = "${file:" + key_file + "}";
+
+	// Per-conversation trace rows for the parity comparison: everything the shown messages
+	// carry except their timestamps.
+	auto ExtractRows = [](const Conversation& c) {
+		Vector<String> rows;
+		for(int mid : c.GetPath()) {
+			const ConversationMessage& m = c.Get(mid);
+			rows.Add(m.role + "|" + m.content + "|" + m.tool_log);
+		}
+		return rows;
+	};
+	auto RowsMatchSuffix = [](const Vector<String>& full, const Vector<String>& tail) {
+		if(tail.GetCount() > full.GetCount())
+			return false;
+		int offset = full.GetCount() - tail.GetCount();
+		for(int i = 0; i < tail.GetCount(); i++)
+			if(full[offset + i] != tail[i])
+				return false;
+		return true;
+	};
+	auto WaitStatusAny = [](AgentSessionRuntime& rt, const String& id,
+	                        const Vector<String>& wanted, int timeout_ms) {
+		int64 end = msecs() + timeout_ms;
+		while(msecs() < end) {
+			AgentSessionInfo info;
+			if(rt.GetInfo(id, info))
+				for(const String& want : wanted)
+					if(info.status == want)
+						return info.status;
+			Sleep(5);
+		}
+		return String();
+	};
+
+	// ---- Phase 1: the embedded baseline -- what a local denial leaves behind. ----
+	ToolPolicyMockProvider baseline_provider;
+	baseline_provider.script.Add(MakeToolCallResponse("deny-shell", "shell",
+	                              "{\"command\":\"echo D3_DENIED > d3_denied.txt\"}"));
+	baseline_provider.script.Add(MakeContentResponse("d3 deny done"));
+	AgentSessionRuntime baseline(AppendFileName(root, "baseline.json"),
+	                             [&](const AgentSessionInfo&) -> LlmProvider* { return &baseline_provider; },
+	                             AgentSessionToolPolicy::APPROVED_TOOLS,
+	                             AgentSessionTextStreamPolicy::NON_STREAMING);
+	check(baseline.IsBrokerReady(), "baseline runtime bound the broker first");
+	String base_id, error;
+	check(baseline.Create("d3 baseline deny", config, base_id, error), "baseline created: " + error);
+	check(baseline.Send(base_id, "run the echo", error), "baseline sent: " + error);
+	AgentToolApproval base_approval;
+	bool base_asked = false;
+	int64 deadline = msecs() + 5000;
+	while(msecs() < deadline && !base_asked) {
+		base_asked = baseline.GetToolApproval(base_id, base_approval);
+		if(!base_asked)
+			Sleep(5);
+	}
+	check(base_asked && base_approval.request_id == "deny-shell" && base_approval.tool == "shell",
+	      "the embedded baseline waits on the tool call");
+	baseline.DecideToolApproval(base_id, base_approval.request_id, AgentToolDecision::DENY, error);
+	String base_final = WaitStatusAny(baseline, base_id, Vector<String>() << "ready" << "error", 5000);
+	check(!base_final.IsEmpty(), "the denied baseline turn settled: " + base_final);
+	Conversation base_conv;
+	baseline.GetConversation(base_id, base_conv);
+	Vector<String> base_rows = ExtractRows(base_conv);
+	check(!base_rows.IsEmpty(), "the baseline conversation has rows to compare");
+	check(!FileExists(AppendFileName(ws, "d3_denied.txt")), "the denied command never ran");
+	baseline.Shutdown(); // releases the socket path for the host/attached pair below
+
+	// ---- Phase 2: host + attached client -- raise arrives pushed, decision crosses back. ----
+	struct Capture {
+		std::mutex mutex;
+		String lines;
+		void Add(const String& line) {
+			std::lock_guard<std::mutex> lock(mutex);
+			lines.Cat(line);
+			lines.Cat("\n");
+		}
+		String Snapshot() {
+			std::lock_guard<std::mutex> lock(mutex);
+			return lines;
+		}
+	};
+	Capture capture;
+	ToolPolicyMockProvider host_provider;
+	host_provider.script.Add(MakeToolCallResponse("d3-shell", "shell",
+	                          "{\"command\":\"echo D3_OK > d3_marker.txt\"}"));
+	host_provider.script.Add(MakeContentResponse("d3 approved done"));
+	host_provider.script.Add(MakeToolCallResponse("deny-shell", "shell",
+	                          "{\"command\":\"echo D3_DENIED > d3_denied.txt\"}"));
+	host_provider.script.Add(MakeContentResponse("d3 deny done"));
+	AgentSessionRuntime host(AppendFileName(root, "catalog.json"),
+	                         [&](const AgentSessionInfo&) -> LlmProvider* { return &host_provider; },
+	                         AgentSessionToolPolicy::APPROVED_TOOLS,
+	                         AgentSessionTextStreamPolicy::NON_STREAMING);
+	check(host.IsBrokerReady(), "host runtime bound the broker");
+	host.SubscribeBrokerEvents([&capture](const String& line) { capture.Add(line); });
+
+	std::atomic<bool> approval_raised{false};
+	String raised_tool, raised_request;
+	AgentSessionRuntime attached(AppendFileName(root, "attached-unused.json"), {},
+	                            AgentSessionToolPolicy::APPROVED_TOOLS,
+	                            AgentSessionTextStreamPolicy::NON_STREAMING,
+	                            /*attach_remote=*/true);
+	check(attached.IsRemote(), "client attached for the approval round trip");
+	attached.WhenToolApproval = [&](const AgentToolApproval& approval) {
+		raised_tool = approval.tool;
+		raised_request = approval.request_id;
+		approval_raised.store(true);
+	};
+
+	String id, info_error;
+	check(attached.Create("d3 approvals", config, id, info_error), "Create landed on the host: " + info_error);
+	check(attached.Send(id, "run the echo", info_error), "Send crossed the wire: " + info_error);
+	deadline = msecs() + 5000;
+	while(msecs() < deadline && !approval_raised.load())
+		Sleep(5);
+	check(approval_raised.load(), "the raised approval arrived at the client as an event");
+	check(raised_tool == "shell" && raised_request == "d3-shell",
+	      "the pushed request names the waiting call (" + raised_tool + "/" + raised_request + ")");
+	AgentToolApproval polled;
+	check(attached.GetToolApproval(id, polled) && polled.session_id == id &&
+	      polled.request_id == "d3-shell" && polled.summary.Find("D3_OK") >= 0,
+	      "polling fills the whole request, session id included");
+	check(attached.DecideToolApproval(id, "d3-shell", AgentToolDecision::APPROVE_ONCE, info_error),
+	      "the decision crossed the wire: " + info_error);
+	String approved_final = WaitStatusAny(attached, id, Vector<String>() << "ready" << "error", 5000);
+	check(approved_final == "ready", "the approved turn finished on the daemon: " + approved_final);
+	check(FileExists(AppendFileName(ws, "d3_marker.txt")), "the approved command ran on the daemon");
+	Conversation approved_conv;
+	check(attached.GetConversation(id, approved_conv) &&
+	      ConversationHasMessage(approved_conv, "assistant", "d3 approved done"),
+	      "the transcript carries the completed turn");
+
+	// ---- Phase 3: a denial through the wire, textually identical to the embedded one. ----
+	approval_raised.store(false);
+	check(attached.Send(id, "run the echo", info_error), "second Send crossed the wire: " + info_error);
+	deadline = msecs() + 5000;
+	while(msecs() < deadline && !approval_raised.load())
+		Sleep(5);
+	check(approval_raised.load() && raised_request == "deny-shell",
+	      "the second tool call waited too (" + raised_request + ")");
+	check(attached.DecideToolApproval(id, "deny-shell", AgentToolDecision::DENY, info_error),
+	      "the denial crossed the wire: " + info_error);
+	String denied_final = WaitStatusAny(attached, id, Vector<String>() << "ready" << "error", 5000);
+	check(!denied_final.IsEmpty(), "the denied-through-the-wire turn settled: " + denied_final);
+	Conversation denied_conv;
+	attached.GetConversation(id, denied_conv);
+	Vector<String> denied_rows = ExtractRows(denied_conv);
+	// The attached conversation carries the earlier approved turn too; the baseline's rows must
+	// appear verbatim as its tail -- that equality IS the text parity.
+	check(RowsMatchSuffix(denied_rows, base_rows),
+	      "the denial traces are textually identical across the wire boundary");
+	check(!FileExists(AppendFileName(ws, "d3_denied.txt")), "the remote-denied command never ran");
+
+	String pushed = capture.Snapshot();
+	check(pushed.Find("\"event\":\"approval\"") >= 0 && pushed.Find("\"phase\":\"raised\"") >= 0 &&
+	      pushed.Find("\"request_id\":\"d3-shell\"") >= 0,
+	      "subscribers saw the raised approval with its payload");
+	check(pushed.Find("\"phase\":\"resolved\"") >= 0 && pushed.Find("\"decision\":1") >= 0,
+	      "subscribers saw the resolution carrying the decision");
+
+	attached.Shutdown();
+	host.Shutdown();
+	check(!FileExists(socket_path), "shutdown released the socket path");
+
+	if(had_old_sock)
+		setenv("SWEAGENT_BROKER_SOCKET", ~old_sock, 1);
+	else
+		unsetenv("SWEAGENT_BROKER_SOCKET");
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 57 PASSED (approval relay over the attach protocol)\n" : "Task 57 FAILED\n");
+	return success;
+#endif
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 57) {
+			bool success = RunTest57();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 56) {
 			bool success = RunTest56();
 			SetExitCode(success ? 0 : 1);
@@ -7189,6 +7426,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest54()) all_ok = false;
 		if(!RunTest55()) all_ok = false;
 		if(!RunTest56()) all_ok = false;
+		if(!RunTest57()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
