@@ -3,7 +3,12 @@
 Task: OuluBSD/SuperIntelligence phase 3 task 10 (roadmap stub, Seppo vision 2026-12-26). Builds
 directly on task 11 (context board, complete 2026-12-27 — see `docs/task-10-board-handoff.md`)
 and the task 9 daemon/attach layer; coordinates with BazaarCore task 87 (ManagerApp views) the
-way task 12 will. Status: PROPOSED — awaiting Seppo's answers to the open questions below.
+way task 12 will. Status: APPROVED 2026-12-27 — Seppo answered Q1-Q3 with broader direction:
+the SLOWEST stack first (tmux monitors hosting generic SweAgentTui frontends over separate
+backend processes, behind a virtual transport interface with a param switch to lean internal
+thread mode), hybrid-plus push/pull assignment over unspoofable attributed messages, and ONE
+shared checkout gated on proven pre-emptive collision avoidance ("agents learn the culture").
+Answers folded into the text; see Decisions at the end.
 
 Seppo's seed (tracker): multi-agent swarms sharing ONE memory git repo; root location
 configurable in-sandbox or outside for security; limited resources keeping the swarm working on
@@ -27,6 +32,11 @@ the most important tasks under hard-disk constraints; SAME repo, no branch/clone
   (`SweMemoryStore::PlansRoot`, isolatable via `SWEAGENT_PLANS_ROOT` / `SetRootOverride`). Task
   status fields, priorities and seq links are durable there — a swarm's work list needs no new
   storage format.
+- **The frontend half of the slow stack already exists.** SweAgentTui has daemon attach mode
+  (task 9 D2): a live launch spawns/probes a broker, attaches, and forwards every interaction —
+  so "generic frontend over a separate backend process" needs no new protocol, only N-of-them
+  orchestration. Per-worker self-nudges have a home too: `CronScheduler` + `cron_create`/
+  `cron_list` tools ship today with a `WhenTaskJob` event.
 - **The observation methodology is proven.** Phase A's dual-run (guards ON vs BYPASSED, `--mock`
   zero-cost legs, JSONL traces, behavior-ledger deltas) scored the board contention scenario
   cleanly; the same shape scores a swarm. Live proofs ride the task-9 daemon (`subscribe` stream,
@@ -37,27 +47,49 @@ the most important tasks under hard-disk constraints; SAME repo, no branch/clone
 An orchestrator that keeps N agent sessions working the MOST IMPORTANT tasks of a shared Plans
 repo concurrently, inside resource budgets, on ONE workspace and ONE memory repo, with collisions
 pre-empted by board consultation instead of isolation. Safety story: the orchestrator schedules
-with board knowledge, the gate fences what slips through, git stays the durability layer.
+with board knowledge, the gate fences what slips through, git stays the durability layer. On top
+of scheduling, the swarm communicates through unspoofable attributed messages (worker-to-worker
+pushes carrying source/tags/project metadata the sender cannot fake), while pulling from the
+Plans store and the board — push makes them pull, pull is instructed at task boundaries, crons
+nudge workers, supervisors steer both ways, and workers may pull sub-agents of their own.
 
 Non-goals: multi-host or multi-repo coordination; container or VM isolation; replacing the
 approval gate or the board semantics (task 11 owns those); new persistence formats (swarm state
-lives in the Plans repo and the board journal); frontend surfaces (ManagerApp watching views are
-task 12's lane); planning quality itself (a weak planner still gets fenced, counted and budgeted
-correctly here).
+lives in the Plans repo and the board journal); ManagerApp watching-view polish (task 12's lane —
+the TUI-side board/manager visibility this task needs is instrumentation for the swarm, not a
+dashboard product); planning quality itself (a weak planner still gets fenced, counted and
+budgeted correctly here).
 
 ## Concepts
 
-- **Swarm** — one orchestrator plus N worker sessions sharing: the workspace checkout (one tree),
+- **Swarm** — one orchestrator plus N workers sharing: the workspace checkout (one tree),
   the Plans repo (task queue + memory scopes), and the board journal (`<root>/.sweagent-board`).
+- **Worker transport (virtual interface)** — the orchestrator talks to workers only through an
+  abstract worker interface (spawn/send-message/watch-events/stop). Two implementations switch by
+  ONE parameter: **process mode** — each worker is its own backend process (the existing
+  `SweAgentBrokerHost --daemon`), fronted by a generic SweAgentTui inside a tmux monitor pane,
+  the orchestrator driving over the attach protocol; and **thread mode** — lean in-process
+  sessions on one `AgentSessionRuntime`. Process mode is what we test with NOW (Seppo: the TUI
+  and friends get bug-hunted under real swarm load); thread mode keeps CI cheap.
+- **Attributed message** — the push unit between agents: like a composer input into a session,
+  but the transport stamps source address, tags and related-project metadata at injection time.
+  The sender CANNOT forge these fields (stamping happens below the content layer, per transport
+  implementation), which is what makes "worker pushed X said Y" trustworthy scheduling fuel.
+- **Push/pull duality** — Seppo's dynamics, codified: workers PULL from the Plans store and the
+  board at instructed points (task start/end, contention checks); they PUSH attributed messages
+  worker-to-worker and orchestrator-to-worker; the board indirectly pushes (a yielded writer gets
+  told who holds and why); each worker may carry its OWN cron jobs (`CronScheduler`, already
+  shipped) that push it forward; workers may pull SUB-AGENTS of their own (bounded by the same
+  budget envelope, recursively); the supervisor pushes assignments and pulls status both ways.
 - **Work item** — a Plans task (or todo entry) with priority/status; claiming and completing are
   ordinary `plans_task_set` operations, so external viewers (mgr, ManagerApp) see live progress.
-- **Assignment round** — the orchestrator's tick: pick the highest-priority unclaimed item whose
-  area set is uncontended (board `Consult` scan, never mutating), hand it to an idle worker, mark
-  it claimed with the worker's id.
+- **Board surfaces** — the board and manager views must reach BOTH the humans (Manager surface
+  embedded in SweAgentTui, so a watching human sees claims/holds live) and the workers
+  (board consultation as a first-class agent tool, not just an orchestrator-side call).
 - **Budget envelope** — the hard-disk/resource story: wall-clock ceiling, per-worker step ceilings,
   a global token/cost accumulator (usage tracking already exists per session), and an explicit
   refusal to spawn beyond the worker cap. Nothing in the design allocates per-worker repos, so
-  disk growth is one checkout + one journal.
+  disk growth is one checkout + one journal. Sub-agent caps multiply INTO the same envelope.
 - **Contended-item deferral** — an item whose area is held gets skipped this tick and retried
   later; the board's `holder_touch` tells the orchestrator whether the holder is progressing
   (wait) or lapsed (reassign once expiry passes). No polling storms: ticks are bounded and the
@@ -68,26 +100,44 @@ correctly here).
 ```text
 SwarmOrchestrator (uppsrc/SweAgent, beside TeamRunner)
   ├─ inputs:  goal/goal-file, Plans root (already routable), workspace dir,
-  │           worker cap, budgets (secs/steps/tokens), model name(s)
+  │           worker cap, budgets (secs/steps/tokens), model name(s), TRANSPORT param
+  ├─ IWorkerTransport (virtual interface: spawn / pushMessage / watchEvents / stop)
+  │    ├─ ProcessTransport  -- N x SweAgentBrokerHost --daemon backends, each fronted by a
+  │    │                       generic SweAgentTui in its tmux monitor pane (attach protocol)
+  │    └─ ThreadTransport   -- N lean in-process AgentSessionRuntime sessions
   ├─ loop:    assignment rounds over the Plans task queue, bounded ticks
   │     ├─ scans queue: priority desc, skips claimed/done/held items
   │     ├─ Consult(agent="orchestrator", area) per candidate item  [read-only]
-  │     ├─ hands item + area hints to an idle worker session (Send)
+  │     ├─ pushes attributed assignment message to an idle worker
   │     └─ watches completion events -> Release/mark-done -> next round
-  ├─ workers: AgentSessionRuntime sessions (APPROVED_TOOLS policy),
-  │           SWEAGENT_BOARD_ENFORCE=1 gate fences their writes
-  └─ outputs: result struct (done/deferred/failed items, token totals, wall time),
-              events mirroring AgentTeamRunner's shape (WhenPlan/WhenTodo/WhenStatus)
+  ├─ messaging: AgentMessage {from (transport-stamped), to, tags[], projects[], body}
+  │     delivered as a synthesized input turn; queued while the target is busy;
+  │     undeliverable-after-budget surfaces in the result, never silently dropped
+  ├─ workers: APPROVED_TOOLS policy; SWEAGENT_BOARD_ENFORCE=1 gate fences their writes;
+  │           board tools + plans tools in hand; optional own-cron nudges; sub-agent pulls
+  │           allowed up to the recursive budget envelope
+  └─ outputs: result struct (done/deferred/failed items, message counts, token totals,
+              yield/collision telemetry, wall time), events mirroring AgentTeamRunner
 ```
 
-Deliberate reuse, not reinvention: sessions come from `AgentSessionRuntime` (cancellation,
-approvals, relay-ready); the queue comes from the Plans store; fencing comes from the board and
-its gate hook; cancellation propagates through the runtime's existing flags. The orchestrator adds
-only the scheduling loop, budgets, and the item<->area mapping.
+Deliberate reuse, not reinvention: process-mode backends are the shipped task-9 daemon (attach
+protocol, subscribe stream, approve verb all live already); thread-mode sessions are
+`AgentSessionRuntime`; the queue is the Plans store; fencing is the board and its gate hook; cron
+nudges ride `CronScheduler`. The orchestrator adds the transport interface, the attributed-message
+layer, the scheduling loop, budgets, and the item<->area mapping. The stamped-envelope invariant
+is enforced INSIDE each transport implementation (the content layer never sees or sets `from`),
+so both modes give the same non-spoofability guarantee.
 
 Item-to-area mapping: v1 derives areas mechanically from the task text/attachments (explicit
 `areas:` field on the task if present, else the workspace paths named in the description, else
 none — an item without areas is always assignable). Symbol-level inference is out of scope.
+
+Shared-checkout condition (Seppo Q3): ONE checkout stays the default ONLY WHILE the telemetry
+says pre-emptive avoidance is working — yield counts, deferral completions and the dual-run
+collision ledger are the objective "learning the culture" signal. A config-flagged escape hatch
+(path-disjoint scratch subdirectories inside the same checkout) ships alongside so a tripwire
+(event: sustained yield storms or any lost update in the ledger) has somewhere to land without a
+code change.
 
 ## Enforcement story (what stops bad concurrency)
 
@@ -118,26 +168,45 @@ Same ladder as tasks 9/11 — hermetic first, live second:
 
 ## Phases
 
-- **O1 — core loop**: SwarmOrchestrator with the assignment round over the Plans queue, worker
-  cap, budgets, result struct + events; Demo tests with mocked providers. No board reads yet.
-- **O2 — board-aware scheduling**: Consult scans gate assignments, deferral/expiry handling,
-  token re-checks at item completion; dual-run observer scenario lands.
-- **O3 — live proof + numbers**: scripted daemon proof with the real model; measured budget
-  report (wall/token/disk deltas enforcement ON vs OFF) folded into the bench corpus for the
-  research writeup.
+- **O1 — transport + first swarm in the SLOW stack**: `IWorkerTransport` with both
+  implementations; the tmux-monitor deployment harness (N panes × TUI frontend × daemon backend);
+  attributed-message injection end-to-end in process mode; minimal supervisor loop assigning
+  Plans-queue items; worker cap + budgets; Demo tests with mocked providers AND one scripted
+  two-worker tmux run proving the frontends survive swarm load.
+- **O2 — messaging + board surfaces**: full message semantics (tags/projects envelope, mailbox
+  retry, undeliverable surfacing); board consultation as agent tools; Manager/board visibility
+  embedded in SweAgentTui; board-aware scheduling (Consult-gated assignments, deferral/expiry,
+  token re-checks at item completion); cron nudges wired; sub-agent pulls bounded.
+- **O3 — proofs + numbers**: dual-run observer scenario (enforcement ON vs OFF, ledger deltas);
+  live slow-stack proof with the real model through tmux/TUI/daemons; telemetry + budget report
+  (wall/token/yield/collision) feeding the research writeup's cost-of-safety section; shared-
+  checkout tripwire evaluation against the O1/O2 runs.
 
 Each phase lands on main separately; no container dependency anywhere; git remains the durability
 layer throughout.
 
-## Open questions (for Seppo)
+## Decisions (Seppo, 2026-12-27)
 
-- **Q1 — Worker transport.** In-process sessions on one `AgentSessionRuntime` (cheapest, one
-  process, the Test59 scale-up) vs sessions served by the existing `--daemon` broker (survives
-  client death, attachable mid-run, slightly heavier) vs an orchestrator that works on either via
-  the runtime facade?
-- **Q2 — Assignment model.** Pull (workers self-select items from the queue; orchestrator only
-  spawns/monitors/budgets) vs push (orchestrator assigns every item to a chosen idle worker —
-  deterministic, centrally schedulable) vs hybrid (planner sets priorities, orchestrator assigns)?
-- **Q3 — Workspace sharing.** One shared checkout for all workers with the board fencing file
-  collisions (literal "same repo", maximum yield traffic) vs path-disjoint scratch subdirectories
-  inside one checkout (fewer yields, weaker "same repo" literalness)?
+- **Q1 transport: the slowest stack, behind a virtual interface.** tmux monitors always (for
+  now), each running a generic SweAgentTui frontend connected to a SEPARATE backend process —
+  and that is what we test with NOW, because the TUI and friends are under active development
+  and need bug-hunting under real load. Implemented as virtual interface classes with a single
+  param switching separate-process mode vs lean internal-thread mode.
+- **Q2 assignment: hybrid, and more.** The existing tmux-wired agents exchange key commands and
+  input prompts; the swarm does NOT communicate that way — workers send DIRECT CALLBACKS: like a
+  composer input into sweagent-tui, except prompt texts carry source address, tags and related
+  project info stamped automatically, so the sender cannot fake them. Messages PUSH worker-to-
+  worker; workers still PULL from memory and the message board — which must be implemented into
+  the manager surface included in sweagent-tui AND as worker tools. Full dynamics: pushed-to-pull
+  (instructed at task start/end), pull-for-the-board, indirectly-pushed-by-the-board, pushed-by-
+  own-cron, pulling-sub-agents, and pulled-and-pushed-by-the-supervisor.
+- **Q3 workspace: one shared checkout, conditionally.** Only while pre-emptive collision
+  avoidance demonstrably works and the agents progress ("learn the culture") — telemetry-gated,
+  with the path-disjoint scratch layout as the flagged fallback (see Architecture).
+
+Interpretation notes for correction if misread: (a) "messageboard/forum" reads as the SAME
+ContextBoard of task 11 (public, pull-readable journal) — the private push channel is the
+attributed-message layer on top, not a second forum store; (b) "separate backend processes" maps
+onto the shipped per-worker `SweAgentBrokerHost --daemon` instances, since the TUI's attach mode
+already speaks exactly that protocol; (c) sub-agent nesting ships capped by the same budget
+envelope recursively rather than as an open-ended hierarchy.
