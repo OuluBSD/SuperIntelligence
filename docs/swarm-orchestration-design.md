@@ -239,3 +239,20 @@ O2e swarm mailbox (`78556f3`): above. Demo Test61–Test65 cover all five (49 ch
 remain green. REMAINING flags carried into O3 discussion: broker-relay delivery signal, cron executor
 (worker-owned nudges), sub-agent spawn trigger (tagged-mail → orchestrator-spawned child inheriting a
 shrunken budget slice), and the dual-run/proof work itself.
+
+## O3 status (in progress, started 2026-12-27)
+
+O3a approval-gate proof (`e99955d`, observer leg `095bec1`): thread workers now run under
+APPROVED_TOOLS with an always-approve hook standing in for the absent human — clean writes execute
+unattended, contested writes die at the SWEAGENT_BOARD_ENFORCE fence BEFORE any grant surfaces
+(the gate lives earlier in WaitToolApproval than the approval event). Demo Test66 proves both halves
+(8 checks): unattended write lands; under enforcement a contested second writer is denied with the
+verdict text in its transcript and the file keeps the claim holder's bytes. The observer gains a
+`swarm-contention` dual-run scenario through this REAL path (new OBS_FILE_CONTAINS check kind):
+guarded leg = zero lost updates + denial seen; bypassed leg = blind overwrite stomps the marker.
+Full suite green; ledger delta confirmed in artifacts (ALPHA-WINS vs BETA-OVERWRITE).
+
+Also fixed en route: staged-Core AgentConfig field aliasing (snapshot fields out before runtime
+handoff — memory-saved pitfall), harness BoardReleaseTool renamed Obs* to clear the O2b library
+clash. ProcessWorkerTransport approvals still ride the daemon's own plumbing — lean-mode auto-approve
+for daemon-hosted workers is an open flag, not yet ported.
