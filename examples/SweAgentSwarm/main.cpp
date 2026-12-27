@@ -208,6 +208,9 @@ CONSOLE_APP_MAIN {
 	   << ",\n  \"status\": \"" << result.status << "\""
 	   << ",\n  \"pushes_sent\": " << result.pushes_sent
 	   << ",\n  \"pushes_queued\": " << result.pushes_queued
+	   << ",\n  \"mails_delivered\": " << result.mails_delivered
+	   << ",\n  \"board_consults\": " << result.board_consults
+	   << ",\n  \"board_deferrals\": " << result.board_deferrals
 	   << ",\n  \"wall_ms\": " << result.wall_ms
 	   << ",\n  \"note\": \"" << result.note << "\""
 	   << ",\n  \"undeliverable\": [";

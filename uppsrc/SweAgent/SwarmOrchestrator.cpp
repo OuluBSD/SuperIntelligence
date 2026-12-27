@@ -338,6 +338,15 @@ bool ProcessWorkerTransport::AttachAndCreate(Daemon& d, String& error)
 		d.client.reset();
 		return false;
 	}
+	// Same unattended contract as the lean transport: the daemon relays each waiting
+	// call up as an approval event and this hook stands in for the absent human. A
+	// contested write never reaches us -- the daemon's enforcement fence denies it
+	// before any raise -- so auto-approving here can never override the board.
+	AgentSessionRuntime *client = d.client.get();
+	client->WhenToolApproval = [client](const AgentToolApproval& req) {
+		String err;
+		client->DecideToolApproval(req.session_id, req.request_id, AgentToolDecision::APPROVE_ONCE, err);
+	};
 	AgentConfig config;
 	config.workspace_dir = d.workspace;
 	config.model_name = d.model;

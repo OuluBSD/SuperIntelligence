@@ -264,6 +264,9 @@ private:
 // likes, tmux-wrapped or not -- at the conventional catalog locations under
 // scratch_root/workers/<name>/sessions.json, and the transport only attaches.
 // Adoption is what makes external monitors and hand-rolled stacks first-class.
+// Daemon-hosted workers keep the same unattended contract: each attach facade
+// auto-approves relayed approval events (clean calls), while contested writes die
+// at the daemon's enforcement fence before any raise ever surfaces.
 class ProcessWorkerTransport : public IWorkerTransport {
 public:
 	// scratch_root: per-worker catalogs/dirs live under it. host_override: explicit
