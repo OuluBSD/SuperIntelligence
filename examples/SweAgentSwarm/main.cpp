@@ -202,9 +202,16 @@ CONSOLE_APP_MAIN {
 	js << "{\n  \"success\": " << (result.success ? "true" : "false")
 	   << ",\n  \"status\": \"" << result.status << "\""
 	   << ",\n  \"pushes_sent\": " << result.pushes_sent
+	   << ",\n  \"pushes_queued\": " << result.pushes_queued
 	   << ",\n  \"wall_ms\": " << result.wall_ms
 	   << ",\n  \"note\": \"" << result.note << "\""
-	   << ",\n  \"assignments\": [\n";
+	   << ",\n  \"undeliverable\": [";
+	for(int i = 0; i < result.undeliverable.GetCount(); i++) {
+		js << AsJSON(StoreAsJsonValue(result.undeliverable[i]));
+		if(i + 1 < result.undeliverable.GetCount())
+			js << ",";
+	}
+	js << "],\n  \"assignments\": [\n";
 	for(int i = 0; i < result.assignments.GetCount(); i++) {
 		js << "    " << AsJSON(StoreAsJsonValue(result.assignments[i]));
 		if(i + 1 < result.assignments.GetCount())

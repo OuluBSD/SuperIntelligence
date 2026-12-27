@@ -7668,12 +7668,158 @@ static bool RunTest60()
 	return success;
 }
 
+static bool RunTest61()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 61: swarm mailbox semantics (task 10 O2a)       ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_swarm_mail_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "w-alpha", "w-beta" }) {
+		providers.Add(name);
+		for(int i = 0; i < 12; i++)
+			providers.Get(name).script.Add(MakeContentResponse(Format("ack %d", i)));
+	}
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return &providers.Get(info.name);
+	};
+
+	SwarmOrchestrator orch;
+	orch.provider_factory = factory;
+
+	// Part 1: a message to an unknown worker surfaces as undeliverable -- loudly,
+	// with the event fired and the result carrying it. Never silently dropped.
+	{
+		Vector<SwarmUndeliverable> drops;
+		orch.WhenUndeliverable = [&](const SwarmUndeliverable& u) {
+			// Field-wise: the Vector members make elementwise copy illegal.
+			SwarmUndeliverable copy;
+			copy.to = u.to;
+			copy.tags = clone(u.tags);
+			copy.body = u.body;
+			copy.reason = u.reason;
+			copy.attempts = u.attempts;
+			copy.queued_at = u.queued_at;
+			drops.Add(pick(copy));
+		};
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem item;
+		item.seq = 1;
+		item.title = "the only item";
+		cfg.inline_items.Add(item);
+		SwarmPush nudge;
+		nudge.to = "ghost";
+		nudge.tags.Add("nudge");
+		nudge.body = "reach nobody";
+		cfg.mail_pushes.Add(pick(nudge));
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "completed" && res.success, "the run itself still completes");
+		check(res.undeliverable.GetCount() == 1 &&
+		      res.undeliverable[0].to == "ghost",
+		      "the unknown-worker message lands in the undeliverable list");
+		check(!res.undeliverable.IsEmpty() &&
+		      res.undeliverable[0].reason.Find("unknown worker") >= 0,
+		      "its reason names the missing worker");
+		check(!res.undeliverable.IsEmpty() && res.undeliverable[0].body == "reach nobody",
+		      "the payload is preserved for forensics");
+		check(drops.GetCount() == 1, "WhenUndeliverable fired once");
+		check(res.pushes_sent == 2, "brief plus assignment counted; the drop adds nothing");
+		check(res.pushes_queued == 0, "nothing needed a mailbox retry when all else landed");
+		check(res.note.Find("mailbox:") >= 0, "the note accounts for the mailbox trail");
+	}
+
+	// Part 2: mailbox messages that CAN land do land during the run, on top of the
+	// assignment accounting; a broadcast reaches every worker without dropping.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem item;
+		item.seq = 3;
+		item.title = "assigned work";
+		cfg.inline_items.Add(item);
+		SwarmPush steer;
+		steer.to = "w-alpha";
+		steer.tags.Add("supervisor");
+		steer.body = "focus on tests first";
+		cfg.mail_pushes.Add(pick(steer));
+		SwarmPush shout;
+		shout.to = "*";
+		shout.tags.Add("broadcast");
+		shout.body = "status report at end of turn";
+		cfg.mail_pushes.Add(pick(shout));
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "completed", "the mixed mailbox run completes");
+		check(res.undeliverable.IsEmpty(), "every mailbox message landed");
+		check(res.pushes_sent == 4, "brief + assignment + steer + broadcast all counted");
+	}
+
+	// Part 3: a nudge-only run (no work items at all) still delivers its mailboxes.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w;
+		w.name = "w-beta";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmPush reminder;
+		reminder.to = "w-beta";
+		reminder.tags.Add("cron-nudge");
+		reminder.body = "check your areas";
+		cfg.mail_pushes.Add(pick(reminder));
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "completed" && res.note.Find("no work items") >= 0,
+		      "the itemless run reports itself as such");
+		check(res.pushes_sent == 2, "brief plus the nudge both delivered");
+		check(res.undeliverable.IsEmpty(), "the nudge reached its worker");
+	}
+
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 61 PASSED (swarm mailbox O2a)\n" : "Task 61 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 61) {
+			bool success = RunTest61();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 60) {
 			bool success = RunTest60();
 			SetExitCode(success ? 0 : 1);
@@ -7950,6 +8096,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest58()) all_ok = false;
 		if(!RunTest59()) all_ok = false;
 		if(!RunTest60()) all_ok = false;
+		if(!RunTest61()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

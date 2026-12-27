@@ -39,11 +39,15 @@ struct SwarmMessage : Moveable<SwarmMessage> {
 
 // Push intent WITHOUT identity: the anti-spoofing invariant is structural -- there
 // is no member here that could carry a forged sender.
-struct SwarmPush {
+struct SwarmPush : Moveable<SwarmPush> {
 	String to;
 	Vector<String> tags;
 	Vector<String> projects;
 	String body;
+
+	void Jsonize(JsonIO& json) {
+		json("to", to)("tags", tags)("projects", projects)("body", body);
+	}
 };
 
 struct SwarmWorkItem : Moveable<SwarmWorkItem> { // Moveable: the staged Vector gates on Upp guests
@@ -94,17 +98,36 @@ struct SwarmAssignment : Moveable<SwarmAssignment> {
 	}
 };
 
+// O2a: a queued message that never reached its worker. Surfaced in the result and
+// via WhenUndeliverable -- mailbox messages are NEVER silently dropped (design:
+// "undeliverable-after-budget surfaces in the result").
+struct SwarmUndeliverable : Moveable<SwarmUndeliverable> {
+	String to;                // intended recipient (worker id or "*")
+	Vector<String> tags;      // routing tags as sent
+	String body;              // payload as sent (forensics; small by construction)
+	String reason;            // why it never landed ("unknown worker ...", budget, ...)
+	int attempts = 0;         // delivery attempts made before giving up
+	int64 queued_at = 0;      // clock seconds when it entered the mailbox
+
+	void Jsonize(JsonIO& json) {
+		json("to", to)("tags", tags)("body", body)("reason", reason)
+		   ("attempts", attempts)("queued_at", queued_at);
+	}
+};
+
 struct SwarmResult : Moveable<SwarmResult> {
 	bool success = false;
 	String status;            // "completed" | "budget-exhausted" | "cancelled" | "error"
 	Vector<SwarmAssignment> assignments;
 	int pushes_sent = 0;      // deliveries confirmed by a transport (incl. briefs)
+	int pushes_queued = 0;    // mailbox messages that needed at least one retry (O2a)
+	Vector<SwarmUndeliverable> undeliverable; // messages that never landed (O2a)
 	int64 wall_ms = 0;
 	String note;              // accounting summary / error detail
 
 	void Jsonize(JsonIO& json) {
 		json("success", success)("status", status)("pushes_sent", pushes_sent)
-		   ("wall_ms", wall_ms)("note", note);
+		   ("pushes_queued", pushes_queued)("wall_ms", wall_ms)("note", note);
 	}
 };
 
@@ -214,6 +237,10 @@ struct SwarmConfig {
 	String plans_project;           // <org>/<repo> whose task queue feeds assignment;
 	                                // empty falls back to inline_items below
 	Vector<SwarmWorkItem> inline_items; // hermetic feed for demos/tests
+	// O2a mailbox feed: messages delivered DURING the run through retrying mailboxes
+	// (nudges from cron wiring, relays, supervisor steer). A message that cannot land
+	// surfaces in SwarmResult::undeliverable instead of vanishing.
+	Vector<SwarmPush> mail_pushes;
 	SwarmBudget budget;
 	Vector<SwarmWorkerSpec> workers;
 	String transport = "thread";    // "thread" | "process"
@@ -230,6 +257,9 @@ class SwarmOrchestrator {
 public:
 	Event<const String&> WhenStatus;
 	Event<const SwarmAssignment&> WhenAssigned;
+	// O2a: fires on the orchestrator thread for every mailbox message that never
+	// landed (before Run returns), so telemetry and proofs can watch drops live.
+	Event<const SwarmUndeliverable&> WhenUndeliverable;
 	// Deterministic provider injection for thread-mode demos/tests (owned by the
 	// caller); ignored in process mode, where daemons load their own settings.
 	Function<LlmProvider*(const AgentSessionInfo&)> provider_factory;

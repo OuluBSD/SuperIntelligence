@@ -556,6 +556,20 @@ String AssignmentBody(const String& goal, const SwarmWorkItem& item)
 	return sb;
 }
 
+// O2a mailbox record: one supervisor/nudge message in flight. Transient delivery
+// failures keep it queued (retried every tick within the wall budget); "unknown
+// worker" is permanent -- the roster cannot change under a running orchestrator.
+struct QueuedMail : Moveable<QueuedMail> {
+	String to;
+	SwarmPush content;
+	int attempts = 0;
+	int64 queued_at = 0;
+	bool delivered = false;
+	bool permanent = false; // fatal reason recorded; stop retrying
+	bool queued = false;    // spent time in the mailbox (drives pushes_queued)
+	String reason;          // last failure text
+};
+
 }
 
 SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> cancel_requested)
@@ -632,6 +646,84 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		spawned++;
 	}
 
+	// O2a mailbox: supervisor/nudge messages ride retrying mailboxes from here on.
+	// Seeded AFTER spawning so target validation sees the real roster; every message
+	// gets one direct attempt, queues on transient failure, and is swept into
+	// result.undeliverable at the end -- a mailbox message is never silently dropped.
+	Vector<QueuedMail> mail;
+	int pushes_queued = 0;
+	for(int i = 0; i < config.mail_pushes.GetCount(); i++) {
+		QueuedMail qm;
+		qm.to = config.mail_pushes[i].to;
+		// Field-wise copy: SwarmPush's Vector members make elementwise copy illegal.
+		qm.content.to = config.mail_pushes[i].to;
+		qm.content.tags = clone(config.mail_pushes[i].tags);
+		qm.content.projects = clone(config.mail_pushes[i].projects);
+		qm.content.body = config.mail_pushes[i].body;
+		qm.queued_at = sSwarmEpoch();
+		String perr;
+		if(transport->Push(qm.content, perr))
+			qm.delivered = true; // straight through; no mailbox residue to sweep
+		else {
+			qm.attempts = 1;
+			qm.queued = true;
+			qm.reason = perr;
+			if(perr.Find("unknown worker") >= 0)
+				qm.permanent = true; // the roster cannot grow under a running orchestrator
+		}
+		mail.Add(pick(qm));
+	}
+	auto flush_mail = [&]() {
+		for(int i = 0; i < mail.GetCount(); i++) {
+			QueuedMail& qm = mail[i];
+			if(qm.delivered || qm.permanent)
+				continue;
+			String perr;
+			if(transport->Push(qm.content, perr)) {
+				qm.delivered = true;
+				if(qm.queued)
+					pushes_queued++; // needed the mailbox before it landed
+			}
+			else {
+				qm.attempts++;
+				qm.reason = perr;
+			}
+		}
+	};
+	auto sweep_mail = [&](const String& leftover_reason) {
+		for(int i = 0; i < mail.GetCount(); i++) {
+			const QueuedMail& qm = mail[i];
+			if(qm.delivered)
+				continue;
+			SwarmUndeliverable bad;
+			bad.to = qm.to;
+			bad.tags = clone(qm.content.tags);
+			bad.body = qm.content.body;
+			bad.reason = qm.permanent ? qm.reason : leftover_reason;
+			bad.attempts = qm.attempts;
+			bad.queued_at = qm.queued_at;
+			result.undeliverable.Add(pick(bad));
+			if(WhenUndeliverable)
+				WhenUndeliverable(result.undeliverable[result.undeliverable.GetCount() - 1]);
+		}
+		mail.Clear();
+	};
+	// Bounded retry: keeps flushing while ANY message is still queued and the wall
+	// budget lasts. Permanent failures do not hold the drain open.
+	auto drain_mail = [&]() {
+		int64 ceil_ms = (int64)config.budget.max_run_seconds * 1000;
+		while(msecs() - t0 <= ceil_ms) {
+			bool pending = false;
+			for(int i = 0; i < mail.GetCount(); i++)
+				if(!mail[i].delivered && !mail[i].permanent)
+					pending = true;
+			if(!pending)
+				return;
+			flush_mail();
+			Sleep(50);
+		}
+	};
+
 	// Work list: inline feed wins (hermetic demos/tests), else the Plans queue.
 	// Field-wise copy: the Moveable guest gate deletes Vector's elementwise copy.
 	Vector<SwarmWorkItem> items;
@@ -651,6 +743,9 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		if(!error.IsEmpty()) {
 			result.status = "error";
 			result.note = error;
+			sweep_mail("run aborted before delivery (queue error)");
+			result.pushes_sent = delivered_count;
+			result.pushes_queued = pushes_queued;
 			result.wall_ms = msecs() - t0;
 			transport->StopAll();
 			if(config.transport != "process")
@@ -663,7 +758,10 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		result.success = true;
 		result.status = "completed";
 		result.note = "no work items to assign";
+		drain_mail(); // a nudge-only run still delivers its mailbox messages, retried
+		sweep_mail("still queued when the run ended with no work items");
 		result.pushes_sent = delivered_count;
+		result.pushes_queued = pushes_queued;
 		result.wall_ms = msecs() - t0;
 		transport->StopAll();
 		if(config.transport != "process")
@@ -686,6 +784,7 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 			budget_hit = true;
 			break;
 		}
+		flush_mail(); // mailbox rides along every tick, assignments included
 		// Next undelivered item + any ready worker.
 		int item_idx = -1;
 		for(int i = 0; i < items.GetCount(); i++)
@@ -727,6 +826,14 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 			WhenAssigned(result.assignments[result.assignments.GetCount() - 1]);
 	}
 
+	// O2a: retry queued mailbox messages within the remaining budget (a cancelled run
+	// does NOT wait -- its leftovers are swept with the cancellation reason), then
+	// surface every message that never landed. Never silently dropped.
+	if(!cancelled && !budget_hit)
+		drain_mail();
+	sweep_mail(cancelled ? String("run cancelled before delivery")
+	                     : String("wall ceiling reached before delivery"));
+
 	transport->StopAll();
 	if(cancelled) {
 		result.status = "cancelled";
@@ -754,6 +861,10 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		                     delivered_assignments, items.GetCount(), spawned, refused);
 	}
 	result.pushes_sent = delivered_count;
+	result.pushes_queued = pushes_queued;
+	if(pushes_queued > 0 || !result.undeliverable.IsEmpty())
+		result.note.Cat(Format(" [mailbox: %d retried, %d undeliverable]", pushes_queued,
+		                       result.undeliverable.GetCount()));
 	result.wall_ms = msecs() - t0;
 	result.note.Cat(" [scratch: ");
 	result.note.Cat(scratch);
