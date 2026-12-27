@@ -248,6 +248,12 @@ struct SwarmConfig {
 	// (nudges from cron wiring, relays, supervisor steer). A message that cannot land
 	// surfaces in SwarmResult::undeliverable instead of vanishing.
 	Vector<SwarmPush> mail_pushes;
+	// O2d supervisor nudges: when > 0, every nudge_every_secs the orchestrator pushes
+	// a tagged "nudge" message to each spawned worker through the mailbox (continue,
+	// consult the board, report progress). 0 = off. Worker-owned crons (CronScheduler
+	// jobs executed inside their own sessions) are the companion mechanism; the tools
+	// stay unregistered until a runtime-side executor exists -- supervisors nudge now.
+	int nudge_every_secs = 0;
 	SwarmBudget budget;
 	Vector<SwarmWorkerSpec> workers;
 	String transport = "thread";    // "thread" | "process"

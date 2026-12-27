@@ -867,6 +867,8 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 	bool cancelled = false;
 	bool budget_hit = false;
 	int assigned = 0;
+	int nudges_sent = 0;
+	int64 last_nudge_ms = t0;
 	Vector<int> taken; // item indexes already assigned this run
 	while(assigned < items.GetCount()) {
 		if(cancel_requested && cancel_requested()) {
@@ -878,6 +880,25 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 			break;
 		}
 		flush_mail(); // mailbox rides along every tick, assignments included
+		// O2d: the supervisor pushes too -- periodic nudges ride the same mailboxes,
+		// so a nudge that cannot land surfaces as undeliverable like any other message.
+		if(config.nudge_every_secs > 0 &&
+		   msecs() - last_nudge_ms >= (int64)config.nudge_every_secs * 1000) {
+			last_nudge_ms = msecs();
+			for(int wi = 0; wi < spawned && wi < config.workers.GetCount(); wi++) {
+				QueuedMail qm;
+				qm.to = config.workers[wi].name;
+				qm.content.to = qm.to;
+				qm.content.tags.Add("nudge");
+				qm.content.body = "Supervisor nudge: continue your assigned work; consult the "
+				                  "context board before writes; record progress with plans_task_set.";
+				qm.queued_at = sSwarmEpoch();
+				qm.queued = true;
+				nudges_sent++;
+				mail.Add(pick(qm));
+			}
+			flush_mail(); // deliver now rather than a tick later
+		}
 		// Pick the highest-priority undelivered item the board does not contest.
 		int item_idx = -1;
 		for(int i = 0; i < items.GetCount(); i++) {
@@ -991,6 +1012,8 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		                       result.board_deferrals));
 	else
 		result.note.Cat(" [board: gating off -- no Plans root configured]");
+	if(nudges_sent > 0)
+		result.note.Cat(Format(" [nudges: %d]", nudges_sent));
 	result.wall_ms = msecs() - t0;
 	result.note.Cat(" [scratch: ");
 	result.note.Cat(scratch);

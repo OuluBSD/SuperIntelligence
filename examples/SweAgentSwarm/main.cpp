@@ -30,6 +30,7 @@ void PrintUsage() {
 	          "  --project    Plans slug whose task queue feeds assignment\n"
 	          "  --goals      worker roster file (name + brief per line)\n"
 	          "  --secs       wall budget for the whole run (default 600)\n"
+	          "  --nudge-secs push a supervisor nudge to every worker this often (0 = off)\n"
 	          "  --adopt      process mode only: attach to daemons booted elsewhere at\n"
 	          "               <process-root>/workers/<name>/sessions.json (tmux setup)\n"
 	          "  --task       inline work item title (repeatable; wins over --project)\n";
@@ -109,6 +110,7 @@ CONSOLE_APP_MAIN {
 	int secs = FindInt(cmd, "--secs", 600);
 	int max_workers = FindInt(cmd, "--max-workers", 4);
 	int steps = FindInt(cmd, "--steps", 10);
+	int nudge_secs = FindInt(cmd, "--nudge-secs", 0);
 	bool adopt = HasFlag(cmd, "--adopt");
 	String process_root = FindFlag(cmd, "--process-root");
 
@@ -133,6 +135,7 @@ CONSOLE_APP_MAIN {
 	config.budget.max_run_seconds = secs;
 	config.budget.max_workers = max_workers;
 	config.budget.steps_per_worker = steps;
+	config.nudge_every_secs = nudge_secs;
 
 	Vector<String> tasks = FindAll(cmd, "--task");
 	for(int i = 0; i < tasks.GetCount(); i++) {

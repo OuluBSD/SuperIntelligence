@@ -8056,12 +8056,104 @@ static bool RunTest63()
 	return success;
 }
 
+static bool RunTest64()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 64: supervisor nudges (task 10 O2d)             ===\n";
+	Cout() << "========================================================\n";
+	String saved_root = GetEnv("SWEAGENT_PLANS_ROOT");
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_nudge_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	RealizeDirectory(workspace);
+	SetEnv("SWEAGENT_PLANS_ROOT", root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	providers.Add("w-alpha");
+	for(int i = 0; i < 16; i++)
+		providers.Get("w-alpha").script.Add(MakeContentResponse(Format("ack %d", i)));
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return &providers.Get(info.name);
+	};
+	SwarmOrchestrator orch;
+	orch.provider_factory = factory;
+
+	// A rival holds the only item's area so the run stays open and nudges can fire.
+	{
+		ContextBoard rival(root);
+		String berr;
+		rival.AnnounceWrite("rival-worker", "src/hot.cpp", Vector<String>(), 0.9, 3600, berr);
+	}
+	auto base_config = [&]() {
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem hot;
+		hot.seq = 1;
+		hot.title = "contended work";
+		hot.urgency = 1;
+		hot.instructions = "areas: src/hot.cpp";
+		cfg.inline_items.Add(hot);
+		return cfg;
+	};
+
+	// Part 1: nudges on -- periodic pushes account in the note and never drop.
+	{
+		SwarmConfig cfg = base_config();
+		cfg.nudge_every_secs = 1;
+		cfg.budget.max_run_seconds = 4;
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "budget-exhausted", "the contended item keeps the run open");
+		check(res.note.Find("[nudges:") >= 0, "the nudge accounting shows up in the note");
+		int nudges = ScanInt(res.note.Mid(res.note.ReverseFind("[nudges:") + 9));
+		check(nudges >= 2, "at least two nudge rounds fired inside the window");
+		check(res.pushes_sent >= 1 + nudges, "brief plus every nudge counted as a delivery");
+		check(res.undeliverable.IsEmpty(), "no nudge was silently dropped");
+	}
+
+	// Part 2: nudges off (default) -- nothing changes for existing runs.
+	{
+		SwarmConfig cfg = base_config();
+		cfg.budget.max_run_seconds = 3;
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "budget-exhausted" && res.note.Find("[nudges:") < 0,
+		      "with the interval at zero no nudges happen");
+	}
+
+	if(saved_root.IsEmpty())
+		SetEnv("SWEAGENT_PLANS_ROOT", "");
+	else
+		SetEnv("SWEAGENT_PLANS_ROOT", saved_root);
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 64 PASSED (supervisor nudges O2d)\n" : "Task 64 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 64) {
+			bool success = RunTest64();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 63) {
 			bool success = RunTest63();
 			SetExitCode(success ? 0 : 1);
@@ -8356,6 +8448,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest61()) all_ok = false;
 		if(!RunTest62()) all_ok = false;
 		if(!RunTest63()) all_ok = false;
+		if(!RunTest64()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
