@@ -8477,12 +8477,319 @@ static bool RunTest66()
 	return success;
 }
 
+// Task 67: per-message approval over the wire (task 13) -- the approve_message verb.
+// Mirrors the production feed shape exactly: a BrokerHost-style seeded "squawk" sender
+// holding digest parts on "digest-receiver", inspected through info and released
+// selectively by message id. Wire cells follow the peer-rate fixture's idiom one-for-one.
+static bool RunTest67() {
+	String root = AppendFileName(GetTempPath(), "sweagent_wire_approve_test");
+	String catalog = AppendFileName(root, "sessions.json");
+	DeleteFolderDeep(root);
+	RealizeDirectory(AppendFileName(root, "broker-host-workspaces"));
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	{
+		// The same seed-catalog shape SweAgentBrokerHost --seed writes: fixed-id sessions so
+		// SendFrom's endpoint checks accept the literal "squawk" sender the producer uses.
+		AgentSessionCatalog seed_catalog;
+		for(int which = 0; which < 2; which++) {
+			AgentSessionInfo info;
+			info.id = which == 0 ? "squawk" : "digest-receiver";
+			info.name = which == 0 ? "Squawk digest relay" : "Digest receiver";
+			info.workspace_dir = AppendFileName(AppendFileName(root, "broker-host-workspaces"), info.id);
+			info.created = info.updated = info.modified = time(nullptr);
+			seed_catalog.sessions.Add(info);
+			RealizeDirectory(info.workspace_dir);
+		}
+		check(SaveFile(catalog, StoreAsJson(seed_catalog)), "the seed catalog was written");
+	}
+	ScriptedMockProvider unused_provider;
+	String error;
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused_provider; });
+		check(runtime.IsBrokerReady(), "the wire-approval runtime bound its broker");
+		String workspace = AppendFileName(root, "workspace");
+		RealizeDirectory(workspace);
+		AgentConfig config;
+		config.workspace_dir = workspace;
+		config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		config.model_name = "test/mock";
+		String rate_sender_id;
+		check(runtime.Create("Rate Sender", config, rate_sender_id, error),
+		      "the rate-cell sender session was created");
+		check(runtime.Pause("digest-receiver", error), "the digest receiver was paused");
+		auto send_request = [&](ValueMap& request, ValueMap& response) -> bool {
+			response.Clear();
+			error.Clear();
+			return AgentSessionRuntime::RequestBroker(runtime.GetBrokerPath(), request, response, error);
+		};
+		AgentSessionInfo info;
+
+		// Hold cell -- production-identical: literal "squawk" sender, durable review hold.
+		ValueMap request, response;
+		request.Add("command", "send");
+		request.Add("sender", "squawk");
+		request.Add("recipient", "digest-receiver");
+		request.Add("text", "## 2026-12-27 digest part one\nheld for human review");
+		request.Add("request_id", "t67-hold-one");
+		check(send_request(request, response), "the digest send reached the broker");
+		check(runtime.GetInfo("digest-receiver", info) && info.needs_review &&
+		      info.pending_messages.GetCount() == 1 && info.pending_messages.Top().sender == "squawk" &&
+		      info.pending_messages.Top().needs_review,
+		      "the squawk-sender digest part is durably held for review");
+		String pending_id = info.pending_messages.GetCount() == 1 ? info.pending_messages.Top().id : String();
+
+		// Negative cells -- business refusals ride the broker's ok=false channel: RequestBroker
+		// reports them as call failures carrying the server's own message on `error`.
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "no-such-session");
+		request.Add("message_id", pending_id);
+		check(!send_request(request, response) && error == "unknown recipient session",
+		      "approve_message rejects an unknown recipient session");
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "digest-receiver");
+		request.Add("message_id", "no-such-message");
+		check(!send_request(request, response) && error == "pending message not found",
+		      "approve_message rejects an unknown message id");
+
+		// Happy cell -- selective release lifts the review mark. Drain stays consumption-driven:
+		// a paused receiver keeps the delivered part queued until its worker accepts the input.
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "digest-receiver");
+		request.Add("message_id", pending_id);
+		check(send_request(request, response), "approve_message releases the held digest part");
+		check(runtime.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 1 &&
+		      !info.pending_messages.Top().needs_review && !info.pending_messages.Top().rate_limited &&
+		      !info.needs_review,
+		      "the released part loses both marks while the receiver stays paused");
+
+		// End-to-end drain: resume lets the worker accept the released part out of the durable
+		// queue -- the WhenInputAccepted consumption path every pending entry rides on.
+		request.Clear();
+		request.Add("command", "resume");
+		request.Add("id", "digest-receiver");
+		check(send_request(request, response), "the receiver resumes after its single release");
+		int64 deadline = msecs() + 8000;
+		bool drained = false;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo("digest-receiver", info) && info.pending_messages.IsEmpty()) {
+				drained = true;
+				break;
+			}
+			Sleep(10);
+		}
+		check(drained, "the released part leaves the durable queue once consumed");
+		check(runtime.Pause("digest-receiver", error), "the receiver pauses again for the rate cell");
+
+		// Rate-limit override cell: six permitted peer sends, the seventh held rate-limited;
+		// bare approval refuses with the override hint, --override delivers (one-shot semantics).
+		for(int i = 0; i < 7; i++) {
+			request.Clear();
+			request.Add("command", "send");
+			request.Add("sender", rate_sender_id);
+			request.Add("recipient", "digest-receiver");
+			request.Add("text", "rate-cell peer message " + AsString(i + 1));
+			request.Add("request_id", "t67-rate-" + AsString(i + 1));
+			check(send_request(request, response), "the rate-cell send reached the broker");
+			if(i < 6)
+				check(AsString(response["status"]) == "queued", "the permitted peer send stayed queued");
+			else
+				check(AsString(response["status"]) == "waiting_for_approval",
+				      "the over-limit peer message was saved for approval");
+		}
+		// Paused receiver + fresh sender pair: six permitted peer sends accumulate plus the
+		// over-limit part on top -- exactly task 42's fixture shape, now observed over the wire.
+		check(runtime.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 7 &&
+		      info.pending_messages.Top().rate_limited,
+		      "the rate-limited message sits at the top of the durable pending queue");
+		String rate_pending_id = info.pending_messages.Top().id;
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "digest-receiver");
+		request.Add("message_id", rate_pending_id);
+		check(!send_request(request, response) && error.Find("rate limit is still active") >= 0,
+		      "bare approval of a rate-limited message refuses with the override hint");
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "digest-receiver");
+		request.Add("message_id", rate_pending_id);
+		request.Add("override_limit", true);
+		check(send_request(request, response),
+		      "the one-shot override delivers the rate-limited message");
+		check(runtime.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 7 &&
+		      !info.pending_messages.Top().rate_limited && !info.needs_review,
+		      "the delivered part keeps its queue place with both marks lifted");
+
+		// Cap cell: fill the durable queue to its 20-item cap over the wire and prove the
+		// overflow refusal carries the server's capacity message. Some filler sends trip the
+		// squawk pair rate limit en route; rate-held parts still occupy the queue, so the
+		// room computed from the live count stays exact.
+		int room = 20 - info.pending_messages.GetCount();
+		for(int i = 0; i < room; i++) {
+			request.Clear();
+			request.Add("command", "send");
+			request.Add("sender", "squawk");
+			request.Add("recipient", "digest-receiver");
+			request.Add("text", "cap-cell digest part " + AsString(i + 1));
+			request.Add("request_id", "t67-cap-" + AsString(i + 1));
+			check(send_request(request, response), "the cap-cell send reached the broker");
+		}
+		check(runtime.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 20,
+		      "the cap-cell fills bring the durable queue to its cap");
+		request.Clear();
+		request.Add("command", "send");
+		request.Add("sender", "squawk");
+		request.Add("recipient", "digest-receiver");
+		request.Add("text", "cap-cell overflow part");
+		request.Add("request_id", "t67-cap-overflow");
+		check(!send_request(request, response) && error.Find("queue is full") >= 0,
+		      "the message past the durable queue cap is refused");
+		runtime.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 67 PASSED (wire per-message approval)\n" : "Task 67 FAILED\n");
+	return success;
+}
+
+// Task 68: restart persistence + bulk-resume ruling regression (task 13). A held feed
+// digest survives the broker restart as needs_review; the per-message verb still releases
+// it across the restart cycle; and per Seppo's 2026-12-27 ruling bulk resume KEEPS its
+// power to drain recovered-state holds including feed-class messages -- pinned here so a
+// later refactor cannot silently change either half.
+static bool RunTest68() {
+	String root = AppendFileName(GetTempPath(), "sweagent_wire_restart_test");
+	String catalog = AppendFileName(root, "sessions.json");
+	DeleteFolderDeep(root);
+	RealizeDirectory(AppendFileName(root, "broker-host-workspaces"));
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+	};
+	ScriptedMockProvider unused_provider;
+	String error;
+	String first_pending_id;
+	{
+		AgentSessionCatalog seed_catalog;
+		for(int which = 0; which < 2; which++) {
+			AgentSessionInfo info;
+			info.id = which == 0 ? "squawk" : "digest-receiver";
+			info.name = which == 0 ? "Squawk digest relay" : "Digest receiver";
+			info.workspace_dir = AppendFileName(AppendFileName(root, "broker-host-workspaces"), info.id);
+			info.created = info.updated = info.modified = time(nullptr);
+			seed_catalog.sessions.Add(info);
+			RealizeDirectory(info.workspace_dir);
+		}
+		check(SaveFile(catalog, StoreAsJson(seed_catalog)), "the seed catalog was written");
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &unused_provider; });
+		check(runtime.IsBrokerReady(), "the pre-restart runtime bound its broker");
+		check(runtime.Pause("digest-receiver", error), "the digest receiver was paused");
+		ValueMap request, response;
+		request.Add("command", "send");
+		request.Add("sender", "squawk");
+		request.Add("recipient", "digest-receiver");
+		request.Add("text", "## 2026-12-27 digest\nrestart-survivor");
+		request.Add("request_id", "t68-hold-one");
+		error.Clear();
+		check(AgentSessionRuntime::RequestBroker(runtime.GetBrokerPath(), request, response, error),
+		      "the hold was posted before the restart");
+		AgentSessionInfo info;
+		check(runtime.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 1,
+		      "one digest part is held before the restart");
+		first_pending_id = info.pending_messages.GetCount() == 1 ? info.pending_messages.Top().id : String();
+		runtime.Shutdown();
+	}
+	{
+		AgentSessionRuntime recovered(catalog, [&](const AgentSessionInfo&) { return &unused_provider; });
+		check(recovered.IsBrokerReady(), "the restarted runtime rebound its broker");
+		AgentSessionInfo info;
+		check(recovered.GetInfo("digest-receiver", info) && info.needs_review &&
+		      info.pending_messages.GetCount() == 1 && info.pending_messages.Top().id == first_pending_id &&
+		      info.pending_messages.Top().sender == "squawk",
+		      "the held digest part survived the restart with its review mark and identity");
+		ValueMap request, response;
+		request.Add("command", "resume");
+		request.Add("id", "digest-receiver");
+		error.Clear();
+		check(!AgentSessionRuntime::RequestBroker(recovered.GetBrokerPath(), request, response, error) &&
+		      error.Find("explicit approval") >= 0,
+		      "a bare resume is refused while a digest hold stands");
+		request.Clear();
+		request.Add("command", "approve_message");
+		request.Add("id", "digest-receiver");
+		request.Add("message_id", first_pending_id);
+		error.Clear();
+		check(AgentSessionRuntime::RequestBroker(recovered.GetBrokerPath(), request, response, error) &&
+		      AsString(response["ok"]) == "true",
+		      "the per-message verb releases the surviving hold across the restart cycle");
+		check(recovered.GetInfo("digest-receiver", info) && info.pending_messages.GetCount() == 1 &&
+		      !info.pending_messages.Top().needs_review && !info.needs_review,
+		      "the per-message release clears the surviving hold's review mark");
+
+		// Ruling regression: bulk resume still drains recovered-state holds incl. feed class.
+		request.Clear();
+		request.Add("command", "send");
+		request.Add("sender", "squawk");
+		request.Add("recipient", "digest-receiver");
+		request.Add("text", "## 2026-12-27 digest\nbulk-drain candidate");
+		request.Add("request_id", "t68-hold-two");
+		error.Clear();
+		check(AgentSessionRuntime::RequestBroker(recovered.GetBrokerPath(), request, response, error),
+		      "the second hold was posted");
+		request.Clear();
+		request.Add("command", "resume");
+		request.Add("id", "digest-receiver");
+		request.Add("approve_pending", true);
+		error.Clear();
+		check(AgentSessionRuntime::RequestBroker(recovered.GetBrokerPath(), request, response, error) &&
+		      AsString(response["ok"]) == "true",
+		      "bulk resume with approve_pending succeeds on a feed-class hold (Seppo ruling 2026-12-27)");
+		// Bulk resume unpauses the session, so its worker now consumes both queued parts
+		// (the per-message release and this second hold): drain through consumption proves
+		// the ruling's behavior end-to-end rather than through flag inspection alone.
+		int64 deadline = msecs() + 8000;
+		bool drained = false;
+		while(msecs() < deadline) {
+			if(recovered.GetInfo("digest-receiver", info) && info.pending_messages.IsEmpty()) {
+				drained = true;
+				break;
+			}
+			Sleep(10);
+		}
+		check(drained, "bulk resume drains the feed-class hold through consumption -- ruling pinned");
+		recovered.Shutdown();
+	}
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 68 PASSED (hold persistence + bulk-resume ruling)\n" : "Task 68 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 68) {
+			bool success = RunTest68();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
+		if(test_id == 67) {
+			bool success = RunTest67();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 66) {
 			bool success = RunTest66();
 			SetExitCode(success ? 0 : 1);
@@ -8795,6 +9102,8 @@ CONSOLE_APP_MAIN
 		if(!RunTest64()) all_ok = false;
 		if(!RunTest65()) all_ok = false;
 		if(!RunTest66()) all_ok = false;
+		if(!RunTest67()) all_ok = false;
+		if(!RunTest68()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
