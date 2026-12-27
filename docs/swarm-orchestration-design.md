@@ -254,5 +254,43 @@ Full suite green; ledger delta confirmed in artifacts (ALPHA-WINS vs BETA-OVERWR
 
 Also fixed en route: staged-Core AgentConfig field aliasing (snapshot fields out before runtime
 handoff — memory-saved pitfall), harness BoardReleaseTool renamed Obs* to clear the O2b library
-clash. ProcessWorkerTransport approvals still ride the daemon's own plumbing — lean-mode auto-approve
-for daemon-hosted workers is an open flag, not yet ported.
+clash. Lean-mode auto-approve was ported to ProcessWorkerTransport as well (`cd0144d`): each attach
+facade stands in for the absent human on relayed approval events; contested writes never surface
+because the daemon fences them first. The stale-shipped-binary trap (memory) was handled by
+rebuilding SweAgentBrokerHost and SweAgentTui before the proof ran.
+
+O3b live slow-stack proof (`cd0144d`, `uppsrc/SweAgentBrokerHost/swarm-o3-proof.sh`): two hand-booted
+daemons with SWEAGENT_BOARD_ENFORCE=1 + shared Plans root, each fronted by a TUI in tmux; driver runs
+adopt mode with mailbox on, nudges every 20s, and two items sharing one context area. Real model, run
+completed in 12.8s: alpha claimed shared-live.md and wrote its line; beta recognized the open claim and
+stood by — zero lost updates over the real wire. Telemetry captured verbatim: board_consults=579,
+board_deferrals=0, mails_delivered=1, nudges queued=0 (run finished before the first tick). Two honest
+findings recorded: (a) deferrals stayed 0 because the scheduler assigned through an open claim and the
+fence caught the write instead — consult-gated YIELD never fired at that timing; (b) all four worker mail
+replies were misaddressed (to the orchestrator identity or raw session ids, not transport worker names)
+and died after the retry sweep — worker routing guidance is an open flag.
+
+O3c budget/telemetry report (`docs/swarm-o3-telemetry-report.{json,md}`): reproducible via
+`uppsrc/SweAgentBrokerHost/o3-telemetry-report.py`, which aggregates observer dual-run reports, the
+proof result.json and Demo check counts without any hand-entered numbers. Headlines: 119 Demo checks
+passing across tests 58–66; swarm-contention delta holds (guarded 4 passed vs bypassed 2, the bypassed
+leg exhibiting the lost update); synthetic dual-run cost ≈ $0 per leg. Feeds the research writeup's
+cost-of-safety section directly.
+
+## O3d tripwire ruling (Q3: "collision avoidance demonstrably works")
+
+VERDICT: **PASS**, on three independent layers measured the same day:
+1. Unit (Demo Test66): contested write denied at the fence before any approval surfaces; file keeps
+   the claim holder's bytes; clean writes run unattended. Zero lost updates.
+2. Observer dual-run (swarm-contention): guarded leg denies + preserves ALPHA-WINS; bypassed leg
+   stomps with BETA-OVERWRITE. The divergence between legs IS the measurement, reproduced identically
+   across repeat runs.
+3. Live wire (real model through daemons+TUIs): second writer saw the open claim and stood by; the
+   file kept the first writer's content end-to-end under enforcement ON.
+
+Caveats carried honestly: board_deferrals did not fire in the live run (scheduler assigned through an
+open claim; the fence did the catching — both mechanisms are proven separately by Tests 63 and the
+observer pair); worker mail-reply routing is broken for process mode (misaddressed dead letters);
+daemon-side approval traffic still pops in the TUI panes rather than flowing to ManagerApp realtime
+monitor (that view is the agreed ManagerApp feature, not yet built). None of these weaken the
+collision-avoidance claim itself; they shape the O4 remainder list.

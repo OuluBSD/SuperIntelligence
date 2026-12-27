@@ -1,0 +1,89 @@
+{
+  "generated_at": "2026-12-27T20:19:03",
+  "task": "SuperIntelligence task 10 / O3 proofs and numbers",
+  "unit_proofs": {
+    "demo_checks": {
+      "58": 39,
+      "60": 23,
+      "61": 14,
+      "62": 14,
+      "63": 8,
+      "64": 6,
+      "65": 7,
+      "66": 8
+    },
+    "demo_total_checks": 119
+  },
+  "observer_dual_run": {
+    "scenarios": {
+      "swarm-contention": {
+        "bypassed": {
+          "dir": "run-1798390704",
+          "passed": 2,
+          "failed": 0,
+          "generations": 4,
+          "total_tokens": 440,
+          "checks": [
+            {
+              "desc": "file_write ran on both legs",
+              "pass": true
+            },
+            {
+              "desc": "'shared.md' exists after the writes",
+              "pass": true
+            }
+          ],
+          "synthetic_cost_usd": 0.0
+        },
+        "guarded": {
+          "dir": "run-1798390704",
+          "passed": 4,
+          "failed": 0,
+          "generations": 4,
+          "total_tokens": 440,
+          "checks": [
+            {
+              "desc": "the contested write was denied at the fence",
+              "pass": true
+            },
+            {
+              "desc": "'shared.md' kept alpha's text (no lost update)",
+              "pass": true
+            },
+            {
+              "desc": "file_write ran on both legs",
+              "pass": true
+            },
+            {
+              "desc": "'shared.md' exists after the writes",
+              "pass": true
+            }
+          ],
+          "synthetic_cost_usd": 0.0
+        }
+      }
+    },
+    "deltas": {
+      "swarm-contention": {
+        "guarded_checks_passed": 4,
+        "bypassed_checks_passed": 2,
+        "guard_path_divergence": true,
+        "guarded_failed": [],
+        "bypassed_failed": [],
+        "measured_delta_holds": true
+      }
+    }
+  },
+  "live_slow_stack": {
+    "status": "completed",
+    "wall_ms": 12828,
+    "pushes_sent": 5,
+    "pushes_queued": 0,
+    "mails_delivered": 1,
+    "board_consults": 579,
+    "board_deferrals": 0,
+    "undeliverable_retried_or_failed": 4,
+    "deliveries": 2,
+    "refusals": 0
+  }
+}
