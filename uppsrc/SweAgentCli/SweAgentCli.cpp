@@ -166,6 +166,63 @@ static int RunSquawkChain(const Vector<String>& args) {
 	return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Task 13 -- headless per-message approval for held feed digests over the wire.
+// One RequestBroker call against the live broker; a mirror of the /squawk special
+// case (no agent involved). Server refusals pass through verbatim: unknown
+// recipient session / pending message not found / active rate limit without
+// --override. Returns process status (0 approved, 1 broker refusal, 2 usage).
+// ---------------------------------------------------------------------------
+static int RunApproveMessage(const Vector<String>& args) {
+	bool override_limit = false;
+	String session_id, message_id;
+	for(int i = 0; i < args.GetCount(); i++) {
+		const String& a = args[i];
+		if(a == "--override")
+			override_limit = true;
+		else if(session_id.IsEmpty())
+			session_id = a;
+		else if(message_id.IsEmpty())
+			message_id = a;
+		else {
+			Cerr() << "/approve-message: unexpected argument " << a << "\n";
+			return 2;
+		}
+	}
+	if(session_id.IsEmpty() || message_id.IsEmpty()) {
+		Cerr() << "Usage: /approve-message <session-id> <message-id> [--override]\n";
+		return 2;
+	}
+	String socket = GetEnv("SWEAGENT_SOCKET");
+	if(socket.IsEmpty()) {
+		Cerr() << "/approve-message: SWEAGENT_SOCKET must name the broker endpoint descriptor\n";
+		return 2;
+	}
+	ValueMap request;
+	request.Add("command", Value(String("approve_message")));
+	request.Add("id", Value(session_id));
+	request.Add("message_id", Value(message_id));
+	if(override_limit)
+		request.Add("override_limit", Value(true));
+	ValueMap response;
+	String error;
+	if(!AgentSessionRuntime::RequestBroker(socket, request, response, error)) {
+		Cerr() << "/approve-message: " << (error.IsEmpty() ? String("broker request failed") : error)
+		       << "\n";
+		return 1;
+	}
+	if(AsString(response["ok"]) != "true") {
+		Value message = response["message"];
+		Cerr() << "/approve-message: refused: "
+		       << (message.Is<void>() ? String("the broker sent no reason") : AsString(message))
+		       << "\n";
+		return 1;
+	}
+	Cout() << "approved " << message_id << " for " << session_id
+	       << (override_limit ? " (rate-limit override)\n" : "\n");
+	return 0;
+}
+
 static void AddStandardTools(Agent& agent) {
 	agent.AddTool(new ShellTool);
 	agent.AddTool(new FileReadTool);
@@ -281,6 +338,14 @@ CONSOLE_APP_MAIN {
 				SetExitCode(RunSquawkChain(sub));
 				return;
 			}
+			if(argv[i + 1].StartsWith("/approve-message")) {
+				Vector<String> aa = Split(argv[i + 1], ' ', true);
+				Vector<String> sub;               // drop the command token itself
+				for(int k = 1; k < aa.GetCount(); k++)
+					sub.Add(aa[k]);
+				SetExitCode(RunApproveMessage(sub));
+				return;
+			}
 			Cout() << cli.HandleLine(argv[i + 1]) << "\n";
 			SetExitCode(0);
 			return;
@@ -310,6 +375,11 @@ CONSOLE_APP_MAIN {
 		Vector<String> sub = Split(a, ' ', true);
 		if(RunSquawkChain(sub) != 0)
 			Cout() << "[squawk: stage failed -- see errors above]\n";
+	});
+	repl.AddSlashCommand("/approve-message", "Release one held pending message by id [--override]",
+	[&](const String& a) {
+		Vector<String> sub = Split(a, ' ', true);
+		RunApproveMessage(sub);
 	});
 	for(int i = 0; i < (int)(sizeof(s_commands) / sizeof(s_commands[0])); i++) {
 		if(String(s_commands[i].name) == "/help")
