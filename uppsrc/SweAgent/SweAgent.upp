@@ -55,6 +55,8 @@ file
 	AgentSessionRuntime.cpp,
 	TeamRunner.h,
 	TeamRunner.cpp,
+	SwarmOrchestrator.h,
+	SwarmOrchestrator.cpp,
 	AgentCli.h,
 	AgentCli.cpp,
 	AuthStore.h,

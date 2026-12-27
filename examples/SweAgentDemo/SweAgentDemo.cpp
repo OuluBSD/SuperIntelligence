@@ -7459,12 +7459,226 @@ static bool RunTest59()
 	return success;
 }
 
+// Task 60: swarm orchestration O1 -- transport semantics, stamping and the assignment loop.
+static bool RunTest60()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 60: Swarm orchestrator (task 10 O1)             ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_swarm_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	RealizeDirectory(workspace);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	// Mock providers keyed by worker name; each script is pure content turns (no tool
+	// calls), long enough for every run below to share the map without exhaustion.
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "w-alpha", "w-beta" }) {
+		providers.Add(name);
+		for(int i = 0; i < 12; i++)
+			providers.Get(name).script.Add(MakeContentResponse(Format("ack %d", i)));
+	}
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return &providers.Get(info.name);
+	};
+
+	// Part 1: the thread transport on its own -- spawn, brief, broadcast, refusals.
+	{
+		AgentConfig base;
+		base.workspace_dir = workspace;
+		base.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+		base.model_name = "test/swarm";
+		ThreadWorkerTransport tp(AppendFileName(root, "direct.json"), pick(base), factory);
+		// Flattened capture: SwarmMessage is move-only (staged Vector guest gate).
+		int deliveries = 0;
+		String last_from, last_tag;
+		tp.WhenDelivered = [&](const SwarmMessage& m) {
+			deliveries++;
+			last_from = m.from;
+			last_tag = m.tags.IsEmpty() ? String() : m.tags[0];
+		};
+
+		SwarmWorkerSpec alpha;
+		alpha.name = "w-alpha";
+		alpha.brief = "You are alpha. Acknowledge.";
+		alpha.workspace_dir = workspace;
+		String error;
+		check(tp.Spawn(alpha, error), "the alpha worker spawns in thread mode");
+		check(error.IsEmpty(), "a clean spawn carries no error");
+		check(tp.WaitReady("w-alpha", 15000), "its brief turn completes back to ready");
+
+		SwarmWorkerSpec beta = alpha;
+		beta.name = "w-beta";
+		beta.brief = "You are beta. Acknowledge.";
+		check(tp.Spawn(beta, error), "the beta worker spawns alongside");
+		check(!tp.Spawn(alpha, error) && error.Find("already exists") >= 0,
+		      "a duplicate worker name is refused");
+		check(tp.WorkerStatus("ghost").IsEmpty(), "an unknown worker has no status");
+
+		SwarmPush unknown_push;
+		unknown_push.to = "ghost";
+		unknown_push.body = "nobody home";
+		check(!tp.Push(unknown_push, error), "pushing an unknown worker fails loudly");
+
+		deliveries = 0;
+		SwarmPush ping;
+		ping.to = "*";
+		ping.tags.Add("ping");
+		ping.body = "I am w-alpha pretending to be the sender"; // spoof bait in the CONTENT
+		check(tp.Push(ping, error), "the broadcast delivers to every worker");
+		check(deliveries == 1 && last_from == "thread-swarm",
+		      "the delivery stamps the transport identity as from");
+		check(last_tag == "ping", "routing tags survive the stamping untouched");
+		check(tp.WaitReady("w-beta", 15000), "both workers finish their broadcasts");
+		tp.StopAll();
+	}
+
+	// Part 2A: assignment order follows urgency, deliveries account exactly.
+	SwarmOrchestrator orch;
+	orch.provider_factory = factory;
+	Vector<SwarmAssignment> seen_assignments;
+	orch.WhenAssigned = [&](const SwarmAssignment& a) { seen_assignments.Add(a); };
+	{
+		SwarmConfig cfg;
+		cfg.goal = "swallow the test goal";
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge your role.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem lower;
+		lower.seq = 7;
+		lower.title = "lower priority work";
+		lower.urgency = 3;
+		cfg.inline_items.Add(lower);
+		SwarmWorkItem higher;
+		higher.seq = 2;
+		higher.title = "higher priority work";
+		higher.urgency = 1;
+		cfg.inline_items.Add(higher);
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.success && res.status == "completed", "the single-worker run completes");
+		check(res.assignments.GetCount() == 2 && res.assignments[0].delivered &&
+		      res.assignments[1].delivered, "both items report delivered");
+		check(res.assignments[0].seq == 2 && res.assignments[1].seq == 7,
+		      "highest urgency is assigned first regardless of feed order");
+		check(res.pushes_sent == 3, "the accounting counts brief plus two assignments");
+		check(seen_assignments.GetCount() >= 2, "every assignment raised its event");
+	}
+
+	// Part 2B: the worker cap refuses extras loudly instead of dropping them.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_workers = 1;
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w1;
+		w1.name = "w-alpha";
+		w1.brief = "Acknowledge.";
+		w1.workspace_dir = workspace;
+		SwarmWorkerSpec w2;
+		w2.name = "w-beta";
+		w2.brief = "Acknowledge.";
+		w2.workspace_dir = workspace;
+		cfg.workers.Add(w1);
+		cfg.workers.Add(w2);
+		SwarmWorkItem item;
+		item.seq = 1;
+		item.title = "only item";
+		cfg.inline_items.Add(item);
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		bool refused = false;
+		bool assigned = false;
+		for(int i = 0; i < res.assignments.GetCount(); i++) {
+			if(res.assignments[i].refusal && res.assignments[i].reason.Find("cap") >= 0)
+				refused = true;
+			if(!res.assignments[i].refusal && res.assignments[i].delivered)
+				assigned = true;
+		}
+		check(refused, "the second worker is refused at the cap");
+		check(assigned && res.status == "completed", "the fit worker still does the work");
+	}
+
+	// Part 2C: cancellation stops the loop before anything is assigned.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 30;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem item;
+		item.seq = 5;
+		item.title = "never assigned";
+		cfg.inline_items.Add(item);
+		SwarmResult res = orch.Run(cfg, [] { return true; });
+		check(res.status == "cancelled", "an immediate cancel yields the cancelled status");
+		check(!res.success, "a cancelled run is not a success");
+	}
+
+	// Part 2D: an unreachable Plans project surfaces as an error, not silence.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.plans_project = "NoSuch/Repo";
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "error" && res.note.Find("not found") >= 0,
+		      "a missing Plans project reports itself");
+	}
+
+	// Part 2E: a zero-second budget exhausts before the first assignment.
+	{
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		cfg.budget.max_run_seconds = 0;
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem item;
+		item.seq = 9;
+		item.title = "too late";
+		cfg.inline_items.Add(item);
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "budget-exhausted", "the wall ceiling halts the loop");
+		check(res.assignments.IsEmpty(), "nothing is assigned after the ceiling hits");
+	}
+
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 60 PASSED (swarm orchestrator O1)\n" : "Task 60 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 60) {
+			bool success = RunTest60();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 59) {
 			bool success = RunTest59();
 			SetExitCode(success ? 0 : 1);
@@ -7735,6 +7949,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest57()) all_ok = false;
 		if(!RunTest58()) all_ok = false;
 		if(!RunTest59()) all_ok = false;
+		if(!RunTest60()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

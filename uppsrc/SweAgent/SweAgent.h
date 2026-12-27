@@ -36,6 +36,7 @@ NAMESPACE_UPP
 #include "ApprovalPolicy.h"
 #include "AgentSessionRuntime.h"
 #include "TeamRunner.h"
+#include "SwarmOrchestrator.h"
 #include "AgentCli.h"
 #include "AgentWebServer.h"
 

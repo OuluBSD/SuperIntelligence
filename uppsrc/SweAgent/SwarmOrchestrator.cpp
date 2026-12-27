@@ -1,0 +1,766 @@
+#include "SweAgent.h"
+#include "SwarmOrchestrator.h"
+
+// The Plans queue adapter needs the Manager store (PlansTool.cpp pattern: the
+// umbrella first, Manager after it -- never inside a package header).
+#include <Manager/Manager.h>
+#ifdef PLATFORM_LINUX
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <cstring>
+#endif
+
+NAMESPACE_UPP
+
+// Staged-Core note: no library Now()/Map/Pair here by design -- manual equivalents
+// below (same discipline as ContextBoard.cpp).
+static int64 sSwarmEpoch()
+{
+	return (int64)time(nullptr);
+}
+
+#ifdef PLATFORM_LINUX
+// Readiness gate for hand-booted backends: a bare AF_UNIX connect answers "a live
+// owner holds this socket" without constructing anything. The daemon's stdout is
+// block-buffered off a pipe, so its READY line is useless mid-run; and building an
+// attach runtime BEFORE the owner answers would fall through to embedded mode and
+// bind (or even take over) our own socket. Probe raw first, construct second.
+static bool sSocketAnswers(const String& path)
+{
+	if(path.GetCount() >= sizeof(sockaddr_un::sun_path))
+		return false; // would not fit the address struct anyway
+	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+	if(fd < 0)
+		return false;
+	struct sockaddr_un addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	strcpy(addr.sun_path, ~path);
+	bool ok = ::connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0;
+	::close(fd);
+	return ok;
+}
+#endif
+
+// ---- shared envelope mechanics ----------------------------------------------------
+
+String IWorkerTransport::BuildEnvelope(const String& from, const SwarmPush& content,
+                                       int64 created)
+{
+	String sb;
+	sb.Cat("[swarm-message]\n");
+	// Identity lines are stamped HERE and nowhere else: a worker's own output can
+	// never produce them, only a transport delivery can. Always present, even when
+	// empty, so the shape is canonical and proofs can rely on it.
+	sb.Cat("from: ");
+	sb.Cat(from);
+	sb.Cat("\n");
+	sb.Cat("to: ");
+	sb.Cat(content.to);
+	sb.Cat("\n");
+	sb.Cat("tags: ");
+	for(int i = 0; i < content.tags.GetCount(); i++) {
+		if(i)
+			sb.Cat(", ");
+		sb.Cat(content.tags[i]);
+	}
+	sb.Cat("\nprojects: ");
+	for(int i = 0; i < content.projects.GetCount(); i++) {
+		if(i)
+			sb.Cat(", ");
+		sb.Cat(content.projects[i]);
+	}
+	sb.Cat("\ncreated: ");
+	sb.Cat(Format("%lld", (long long)created));
+	sb.Cat("\n---\n");
+	sb.Cat(content.body);
+	return sb;
+}
+
+bool IWorkerTransport::WaitReady(const String& worker, int timeout_ms)
+{
+	int64 deadline = sSwarmEpoch() + timeout_ms / 1000 + 1;
+	while(sSwarmEpoch() <= deadline) {
+		if(WorkerStatus(worker) == "ready")
+			return true;
+		Sleep(25);
+	}
+	return WorkerStatus(worker) == "ready";
+}
+
+// ---- thread transport ----------------------------------------------------------------
+
+ThreadWorkerTransport::ThreadWorkerTransport(String catalog_path, AgentConfig base_config,
+                                             Function<LlmProvider*(const AgentSessionInfo&)> provider_factory)
+	: identity_("thread-swarm"),
+	  base_config_(pick(base_config)),
+	  runtime_(catalog_path, pick(provider_factory), AgentSessionToolPolicy::STANDARD_TOOLS)
+{
+}
+
+bool ThreadWorkerTransport::Spawn(const SwarmWorkerSpec& spec, String& error)
+{
+	if(spec.name.IsEmpty()) {
+		error = "worker name is required";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for(int i = 0; i < worker_names_.GetCount(); i++)
+			if(worker_names_[i] == spec.name) {
+				error = Format("worker '%s' already exists", ~spec.name);
+				return false;
+			}
+	}
+	AgentConfig config = base_config_;
+	config.workspace_dir = spec.workspace_dir.IsEmpty() ? config.workspace_dir : spec.workspace_dir;
+	if(!spec.model_name.IsEmpty())
+		config.model_name = spec.model_name;
+	config.project_tag = spec.project_tag;
+	String id;
+	if(!runtime_.Create(spec.name, config, id, error)) {
+		if(error.IsEmpty())
+			error = "session create failed";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		worker_names_.Add(spec.name);
+		session_ids_.Add(id);
+	}
+	// The brief rides as the first stamped push so every worker's history starts
+	// with an attributed instruction, identically in both transport modes.
+	if(!spec.brief.IsEmpty()) {
+		SwarmPush brief;
+		brief.to = spec.name;
+		brief.tags.Add("brief");
+		if(!spec.project_tag.IsEmpty())
+			brief.projects.Add(spec.project_tag);
+		brief.body = spec.brief;
+		String berr;
+		if(!Push(brief, berr)) {
+			error = "worker started but its brief was not delivered: " + berr;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ThreadWorkerTransport::Push(const SwarmPush& content, String& error)
+{
+	error.Clear();
+	if(content.to.IsEmpty()) {
+		error = "push needs a target worker (or \"*\" for broadcast)";
+		return false;
+	}
+	Vector<String> targets;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(content.to == "*") {
+			for(int i = 0; i < session_ids_.GetCount(); i++)
+				targets.Add(session_ids_[i]);
+		}
+		else {
+			bool found = false;
+			for(int i = 0; i < worker_names_.GetCount(); i++)
+				if(worker_names_[i] == content.to) {
+					targets.Add(session_ids_[i]);
+					found = true;
+					break;
+				}
+			if(!found) {
+				error = Format("unknown worker '%s'", ~content.to);
+				return false;
+			}
+		}
+	}
+	if(targets.IsEmpty()) {
+		error = "no workers to deliver to";
+		return false;
+	}
+	SwarmMessage msg;
+	msg.from = identity_; // stamped below the content layer -- SwarmPush has no such field
+	msg.to = content.to;
+	msg.tags = clone(content.tags);
+	msg.projects = clone(content.projects);
+	msg.body = content.body;
+	msg.created = sSwarmEpoch();
+	String envelope = BuildEnvelope(msg.from, content, msg.created);
+	for(int i = 0; i < targets.GetCount(); i++) {
+		String serr;
+		if(!runtime_.Send(targets[i], envelope, serr))
+			error.Cat(serr + "; ");
+	}
+	if(!error.IsEmpty()) {
+		error.Left(error.GetCount() - 2); // drop the trailing "; "
+		return false;
+	}
+	WhenDelivered(msg); // fires on the pushing thread (our caller), never a worker's
+	return true;
+}
+
+String ThreadWorkerTransport::WorkerStatus(const String& worker)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	for(int i = 0; i < worker_names_.GetCount(); i++)
+		if(worker_names_[i] == worker) {
+			AgentSessionInfo info;
+			if(!runtime_.GetInfo(session_ids_[i], info))
+				return String();
+			return info.status;
+		}
+	return String();
+}
+
+void ThreadWorkerTransport::StopAll()
+{
+	runtime_.Shutdown();
+}
+
+// ---- process transport ---------------------------------------------------------------
+
+String ProcessWorkerTransport::FindBrokerHost()
+{
+	// SweAgentBrokerHost ships beside the launcher symlinks in bin/ while this code
+	// may resolve into the per-config build folder: try the exe's folder, then its
+	// parent (the two layouts uppbuilder produces), then walk PATH.
+	String dir = GetFileFolder(GetExeFilePath());
+	if(!dir.IsEmpty()) {
+		String candidate = AppendFileName(dir, "SweAgentBrokerHost");
+		if(FileExists(candidate))
+			return candidate;
+		candidate = AppendFileName(AppendFileName(dir, ".."), "SweAgentBrokerHost");
+		if(FileExists(candidate))
+			return candidate;
+	}
+	String path = GetEnv("PATH");
+	int start = 0;
+	while(start <= path.GetCount()) {
+		int colon = path.Find(":", start);
+		String entry = colon >= 0 ? path.Mid(start, colon - start) : path.Mid(start);
+		start = colon >= 0 ? colon + 1 : path.GetCount() + 1;
+		if(entry.IsEmpty())
+			continue;
+		String candidate = AppendFileName(entry, "SweAgentBrokerHost");
+		if(FileExists(candidate))
+			return candidate;
+	}
+	return String();
+}
+
+ProcessWorkerTransport::ProcessWorkerTransport(String scratch_root, String host_override,
+                                               int ready_timeout_secs, bool adopt_existing)
+	: identity_("process-swarm"),
+	  scratch_root_(scratch_root),
+	  host_override_(host_override),
+	  ready_timeout_secs_(ready_timeout_secs),
+	  adopt_existing_(adopt_existing)
+{
+}
+
+ProcessWorkerTransport::~ProcessWorkerTransport()
+{
+	StopAll();
+}
+
+bool ProcessWorkerTransport::BootDaemon(Daemon& d, String& error)
+{
+	error.Clear();
+	String root = scratch_root_ + "/workers/" + d.worker;
+	d.catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(root);
+	String host = host_override_;
+	if(host.IsEmpty())
+		host = FindBrokerHost();
+	if(host.IsEmpty()) {
+		error = "SweAgentBrokerHost binary not found (build it or pass an override)";
+		return false;
+	}
+	d.process = std::make_unique<LocalProcess>();
+	String cmdline = "\"" + host + "\" \"" + d.catalog + "\" --daemon";
+	if(!d.process->Start(cmdline)) {
+		error = "cannot start the backend process for '" + d.worker + "'";
+		return false;
+	}
+#ifndef PLATFORM_LINUX
+	d.process->Kill();
+	error = "process transport needs the POSIX socket transport (Linux)";
+	return false;
+#else
+	// Readiness = the derived socket answers a raw connect (the daemon's buffered
+	// stdout proves nothing mid-run). Only once it answers do we construct the
+	// attach facade -- an earlier construction would fall through to embedded mode
+	// and bind/take over our own socket path.
+	String socket_path = AppendFileName(AppendFileName(root, "agent-runtime"), "sessions.sock");
+	int64 deadline = msecs() + ready_timeout_secs_ * 1000;
+	while(msecs() <= deadline) {
+		if(!d.process->IsRunning()) {
+			error = Format("daemon for '%s' died during boot", ~d.worker);
+			return false;
+		}
+		if(sSocketAnswers(socket_path) && AttachAndCreate(d, error))
+			return true;
+		Sleep(300);
+	}
+	error = Format("daemon for '%s' did not answer on %s within %d s", ~d.worker,
+	               ~socket_path, ready_timeout_secs_);
+	return false;
+#endif
+}
+
+bool ProcessWorkerTransport::AttachAndCreate(Daemon& d, String& error)
+{
+	error.Clear();
+	// One attach facade per daemon: same catalog => same derived socket => the probe
+	// answers a live owner. If it does not, say so instead of silently embedding.
+	d.client = std::make_unique<AgentSessionRuntime>(d.catalog,
+		Function<LlmProvider*(const AgentSessionInfo&)>(),
+		AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::NON_STREAMING,
+		true);
+	if(!d.client->IsRemote()) {
+		error = Format("no daemon answering for '%s' at %s (%s)", ~d.worker, ~d.catalog,
+		               ~d.client->AttachNote());
+		d.client.reset();
+		return false;
+	}
+	AgentConfig config;
+	config.workspace_dir = d.workspace;
+	config.model_name = d.model;
+	String sid;
+	if(!d.client->Create(d.worker, config, sid, error)) {
+		if(error.IsEmpty())
+			error = "spawn on the daemon failed";
+		return false;
+	}
+	d.session_id = sid;
+	d.alive = true;
+	return true;
+}
+
+bool ProcessWorkerTransport::Spawn(const SwarmWorkerSpec& spec, String& error)
+{
+	if(spec.name.IsEmpty()) {
+		error = "worker name is required";
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		for(int i = 0; i < daemons_.GetCount(); i++)
+			if(daemons_[i]->worker == spec.name) {
+				error = Format("worker '%s' already exists", ~spec.name);
+				return false;
+			}
+	}
+	Daemon *d = new Daemon(); // owned by daemons_ once linked; deleted here on any failure
+	d->worker = spec.name;
+	d->workspace = spec.workspace_dir;
+	d->model = spec.model_name;
+	String root = scratch_root_ + "/workers/" + spec.name;
+	String berr;
+	if(adopt_existing_) {
+		// Harness-booted backend: conventional catalog location, attach only.
+		RealizeDirectory(root);
+		d->catalog = AppendFileName(root, "sessions.json");
+		if(!AttachAndCreate(*d, berr)) {
+			error = berr;
+			delete d;
+			return false;
+		}
+	}
+	else if(!BootDaemon(*d, berr)) {
+		error = berr;
+		delete d;
+		return false;
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		daemons_.Add(d);
+	}
+	if(!spec.brief.IsEmpty()) {
+		SwarmPush brief;
+		brief.to = spec.name;
+		brief.tags.Add("brief");
+		if(!spec.project_tag.IsEmpty())
+			brief.projects.Add(spec.project_tag);
+		brief.body = spec.brief;
+		String perr;
+		if(!Push(brief, perr)) {
+			error = "daemon started but its brief was not delivered: " + perr;
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ProcessWorkerTransport::Push(const SwarmPush& content, String& error)
+{
+	error.Clear();
+	if(content.to.IsEmpty()) {
+		error = "push needs a target worker (or \"*\" for broadcast)";
+		return false;
+	}
+	SwarmMessage msg;
+	msg.from = identity_; // stamped below the content layer -- SwarmPush has no such field
+	msg.to = content.to;
+	msg.tags = clone(content.tags);
+	msg.projects = clone(content.projects);
+	msg.body = content.body;
+	msg.created = sSwarmEpoch();
+	String envelope = BuildEnvelope(msg.from, content, msg.created);
+	std::lock_guard<std::mutex> lock(mutex_);
+	int sent = 0;
+	for(int i = 0; i < daemons_.GetCount(); i++) {
+		Daemon& d = *daemons_[i];
+		if(!d.alive || (content.to != "*" && d.worker != content.to))
+			continue;
+		String serr;
+		if(!d.client->Send(d.session_id, envelope, serr))
+			error.Cat(Format("%s: %s; ", ~d.worker, ~serr));
+		else
+			sent++;
+	}
+	if(sent == 0) {
+		if(error.IsEmpty())
+			error = Format("unknown worker '%s'", ~content.to);
+		return false;
+	}
+	if(!error.IsEmpty())
+		return false;
+	WhenDelivered(msg);
+	return true;
+}
+
+String ProcessWorkerTransport::WorkerStatus(const String& worker)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	for(int i = 0; i < daemons_.GetCount(); i++) {
+		Daemon& d = *daemons_[i];
+		if(d.worker != worker || !d.alive || !d.client)
+			continue;
+		AgentSessionInfo info;
+		if(!d.client->GetInfo(d.session_id, info))
+			return String();
+		return info.status;
+	}
+	return String();
+}
+
+void ProcessWorkerTransport::StopAll()
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	for(int i = 0; i < daemons_.GetCount(); i++) {
+		Daemon *d = daemons_[i];
+		if(!d)
+			continue;
+		if(d->client)
+			d->client->Shutdown(); // detach client side; the daemon drains on its signal
+		if(d->process) {
+			d->process->Kill();
+			d->process->GetExitCode(); // reap; scratch catalogs need no drain-persist
+			d->process.reset();
+		}
+		d->alive = false;
+		delete d; // raw ownership (staged Vector rejects unique_ptr elements)
+	}
+	daemons_.Clear();
+}
+
+// ---- orchestrator ----------------------------------------------------------------------
+
+namespace {
+
+// Insertion selection by (urgency, seq): queues are small, and the staged Core
+// keeps generic sort helpers away. Applied to EVERY work list -- plans-fed or
+// inline -- so assignment order never depends on the feed's arrival order.
+void SortItemsByPriority(Vector<SwarmWorkItem>& items)
+{
+	for(int i = 1; i < items.GetCount(); i++) {
+		SwarmWorkItem key = pick(items[i]);
+		int j = i - 1;
+		while(j >= 0 && (items[j].urgency > key.urgency ||
+		                (items[j].urgency == key.urgency && items[j].seq > key.seq))) {
+			items[j + 1] = pick(items[j]);
+			j--;
+		}
+		items[j + 1] = pick(key);
+	}
+}
+
+// Reads one project's task queue straight from the Manager store (same resolution
+// as the plans tools: SweMemoryStore::PlansRoot + org bindings). Tasks already
+// done/cancelled stay out; everything else is a candidate, highest urgency first.
+Vector<SwarmWorkItem> PlansQueueItems(const String& slug, String& error)
+{
+	error.Clear();
+	static ManagerStore store;
+	static String loaded_for;
+	String root = SweMemoryStore::PlansRoot();
+	if(root.IsEmpty()) {
+		error = "no Plans root is configured (mgr config set root ...)";
+		return Vector<SwarmWorkItem>();
+	}
+	if(loaded_for != root) {
+		store.SetRootDir(root);
+		store.ApplyConfigBindings();
+		loaded_for = root;
+	}
+	if(slug.IsEmpty() || !store.FindProject(slug)) {
+		error = Format("project '%s' not found under %s", ~slug, ~root);
+		return Vector<SwarmWorkItem>();
+	}
+	Vector<SwarmWorkItem> items;
+	Vector<const Phase*> phases = store.PhasesFor(slug);
+	for(int pi = 0; pi < phases.GetCount(); pi++) {
+		Vector<const Task*> tasks = store.TasksForPhase(slug, phases[pi]->seq);
+		for(int ti = 0; ti < tasks.GetCount(); ti++) {
+			const Task& t = *tasks[ti];
+			if(t.status == "done" || t.status == "cancelled")
+				continue;
+			SwarmWorkItem item;
+			item.seq = t.seq;
+			item.title = t.title;
+			item.status = t.status.IsEmpty() ? "open" : t.status;
+			item.urgency = t.urgency == 0 ? 3 : t.urgency;
+			item.description = t.description;
+			item.instructions = t.instructions;
+			items.Add(item);
+		}
+	}
+	SortItemsByPriority(items);
+	return items;
+}
+
+String AssignmentBody(const String& goal, const SwarmWorkItem& item)
+{
+	String sb;
+	sb.Cat(Format("ASSIGNMENT task #%d (urgency u%d): %s\n\n", item.seq, item.urgency,
+	              ~item.title));
+	if(!goal.IsEmpty()) {
+		sb.Cat("Swarm goal: ");
+		sb.Cat(goal);
+		sb.Cat("\n\n");
+	}
+	if(!item.description.IsEmpty()) {
+		sb.Cat("Description:\n");
+		sb.Cat(item.description);
+		sb.Cat("\n\n");
+	}
+	if(!item.instructions.IsEmpty()) {
+		sb.Cat("Instructions:\n");
+		sb.Cat(item.instructions);
+		sb.Cat("\n\n");
+	}
+	sb.Cat("When done, record the result. If this item came from the project queue, claim it\n"
+	       "with plans_task_set (status \"in-progress\") first. Before writing anywhere, check\n"
+	       "the context board for open claims on your areas (board handoff notes apply).");
+	return sb;
+}
+
+}
+
+SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> cancel_requested)
+{
+	SwarmResult result;
+	int64 t0 = msecs();
+	String error;
+
+	// Transport choice: ONE parameter (Seppo Q1). Scratch roots keep runs hermetic;
+	// process-mode trees are left on disk for forensics, thread scratch is cleaned.
+	String scratch = AppendFileName(GetTempPath(),
+		Format("sweagent_swarm_%lld", (long long)sSwarmEpoch()));
+	IWorkerTransport *transport = nullptr;
+	std::unique_ptr<IWorkerTransport> owned;
+	if(config.transport == "process") {
+		String root = config.process_root.IsEmpty() ? scratch : config.process_root;
+		auto t = std::make_unique<ProcessWorkerTransport>(root, String(), 30,
+		                                                  config.adopt_daemons);
+		transport = t.get();
+		owned = pick(t);
+	}
+	else {
+		if(config.transport != "thread" && !config.transport.IsEmpty()) {
+			result.status = "error";
+			result.note = "unknown transport '" + config.transport + "' (thread|process)";
+			return result;
+		}
+		RealizeDirectory(scratch);
+		AgentConfig base;
+		base.workspace_dir = config.workspace_dir;
+		base.max_steps = config.budget.steps_per_worker;
+		base.cost_limit = config.budget.cost_limit;
+		String settings_error;
+		AuthStore::LoadSettings(base, settings_error); // live defaults when available; tests inject providers anyway
+		auto t = std::make_unique<ThreadWorkerTransport>(AppendFileName(scratch, "sessions.json"),
+		                                                 pick(base), provider_factory);
+		transport = t.get();
+		owned = pick(t);
+	}
+
+	int delivered_count = 0;
+	transport->WhenDelivered = [&](const SwarmMessage&) { delivered_count++; };
+	if(WhenStatus)
+		WhenStatus(Format("transport=%s identity=%s", ~transport->ModeName(),
+		                  ~transport->Identity()));
+
+	// Spawn phase honors the hard cap: beyond budget.max_workers, extra specs are
+	// refused loudly rather than quietly dropped.
+	int spawned = 0;
+	for(int i = 0; i < config.workers.GetCount(); i++) {
+		const SwarmWorkerSpec& spec = config.workers[i];
+		if(spawned >= config.budget.max_workers) {
+			SwarmAssignment refused;
+			refused.refusal = true;
+			refused.title = "worker '" + spec.name + "' refused (cap " +
+			               Format("%d", config.budget.max_workers) + ")";
+			refused.worker = spec.name;
+			refused.reason = "worker cap reached";
+			result.assignments.Add(pick(refused));
+			if(WhenAssigned)
+				WhenAssigned(result.assignments[result.assignments.GetCount() - 1]);
+			continue;
+		}
+		String werr;
+		if(!transport->Spawn(spec, werr)) {
+			result.status = "error";
+			result.note = "spawn failed for '" + spec.name + "': " + werr;
+			result.wall_ms = msecs() - t0;
+			transport->StopAll();
+			if(config.transport != "process")
+				DeleteFolderDeep(scratch);
+			return result;
+		}
+		spawned++;
+	}
+
+	// Work list: inline feed wins (hermetic demos/tests), else the Plans queue.
+	// Field-wise copy: the Moveable guest gate deletes Vector's elementwise copy.
+	Vector<SwarmWorkItem> items;
+	for(int i = 0; i < config.inline_items.GetCount(); i++) {
+		const SwarmWorkItem& src = config.inline_items[i];
+		SwarmWorkItem item;
+		item.seq = src.seq;
+		item.title = src.title;
+		item.status = src.status;
+		item.urgency = src.urgency;
+		item.description = src.description;
+		item.instructions = src.instructions;
+		items.Add(pick(item));
+	}
+	if(items.IsEmpty() && !config.plans_project.IsEmpty()) {
+		items = PlansQueueItems(config.plans_project, error);
+		if(!error.IsEmpty()) {
+			result.status = "error";
+			result.note = error;
+			result.wall_ms = msecs() - t0;
+			transport->StopAll();
+			if(config.transport != "process")
+				DeleteFolderDeep(scratch);
+			return result;
+		}
+	}
+	SortItemsByPriority(items); // inline feeds arrive in arbitrary order too
+	if(items.IsEmpty()) {
+		result.success = true;
+		result.status = "completed";
+		result.note = "no work items to assign";
+		result.pushes_sent = delivered_count;
+		result.wall_ms = msecs() - t0;
+		transport->StopAll();
+		if(config.transport != "process")
+			DeleteFolderDeep(scratch);
+		return result;
+	}
+
+	// Assignment loop: one unassigned item per idle worker, highest urgency first.
+	// O1 counts DELIVERIES as assignments; completion tracking through the Plans
+	// tools and board-aware gating land in O2 (design doc).
+	bool cancelled = false;
+	bool budget_hit = false;
+	int assigned = 0;
+	while(assigned < items.GetCount()) {
+		if(cancel_requested && cancel_requested()) {
+			cancelled = true;
+			break;
+		}
+		if(msecs() - t0 > (int64)config.budget.max_run_seconds * 1000) {
+			budget_hit = true;
+			break;
+		}
+		// Next undelivered item + any ready worker.
+		int item_idx = -1;
+		for(int i = 0; i < items.GetCount(); i++)
+			if(i >= assigned) { // items are consumed in order; earlier ones delivered
+				item_idx = i;
+				break;
+			}
+		if(item_idx < 0)
+			break;
+		String ready_worker;
+		for(int wi = 0; wi < config.workers.GetCount(); wi++) {
+			String status = transport->WorkerStatus(config.workers[wi].name);
+			if(status == "ready") {
+				ready_worker = config.workers[wi].name;
+				break;
+			}
+		}
+		if(ready_worker.IsEmpty()) {
+			Sleep(50);
+			continue;
+		}
+		SwarmPush push;
+		push.to = ready_worker;
+		push.tags.Add("assignment");
+		if(!config.plans_project.IsEmpty())
+			push.projects.Add(config.plans_project);
+		push.body = AssignmentBody(config.goal, items[item_idx]);
+		SwarmAssignment outcome;
+		outcome.seq = items[item_idx].seq;
+		outcome.title = items[item_idx].title;
+		outcome.worker = ready_worker;
+		String perr;
+		outcome.delivered = transport->Push(push, perr);
+		if(!outcome.delivered)
+			outcome.reason = perr;
+		assigned++;
+		result.assignments.Add(pick(outcome));
+		if(WhenAssigned)
+			WhenAssigned(result.assignments[result.assignments.GetCount() - 1]);
+	}
+
+	transport->StopAll();
+	if(cancelled) {
+		result.status = "cancelled";
+		result.note = Format("%d/%d items delivered before cancellation", assigned,
+		                     items.GetCount());
+	}
+	else if(budget_hit) {
+		result.status = "budget-exhausted";
+		result.note = Format("wall ceiling %d s hit with %d/%d items delivered",
+		                     config.budget.max_run_seconds, assigned, items.GetCount());
+	}
+	else {
+		result.success = true;
+		result.status = "completed";
+		int refused = 0;
+		int delivered_assignments = 0;
+		for(int i = 0; i < result.assignments.GetCount(); i++) {
+			const SwarmAssignment& a = result.assignments[i];
+			if(a.refusal)
+				refused++;
+			else if(a.delivered)
+				delivered_assignments++;
+		}
+		result.note = Format("%d/%d items delivered to %d spawned workers (%d refusals)",
+		                     delivered_assignments, items.GetCount(), spawned, refused);
+	}
+	result.pushes_sent = delivered_count;
+	result.wall_ms = msecs() - t0;
+	result.note.Cat(" [scratch: ");
+	result.note.Cat(scratch);
+	result.note.Cat("]");
+	if(config.transport != "process")
+		DeleteFolderDeep(scratch);
+	return result;
+}
+
+END_UPP_NAMESPACE

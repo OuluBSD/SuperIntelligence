@@ -1,0 +1,239 @@
+#ifndef _SweAgent_SwarmOrchestrator_h_
+#define _SweAgent_SwarmOrchestrator_h_
+
+// Header-contract note: like its siblings, this file is included from INSIDE
+// SweAgent.h's NAMESPACE_UPP block -- it must not open its own namespace, and
+// stays free of Manager includes (the queue adapter lives in the .cpp, where
+// <Manager/Manager.h> is allowed after the umbrella, PlansTool.cpp style).
+
+// Task 10 O1 core: single-memory-repo swarm orchestration (design:
+// docs/swarm-orchestration-design.md, APPROVED 2026-12-27). One orchestrator
+// drives N workers through a virtual transport interface; ONE parameter picks
+// the backend: ThreadWorkerTransport keeps every worker as a lean in-process
+// AgentSessionRuntime session, ProcessWorkerTransport gives each worker its OWN
+// backend process (SweAgentBrokerHost --daemon, per-worker catalog => isolated
+// socket) reached over the attach protocol -- the slow stack Seppo ordered first
+// so the TUI frontends get bug-hunted under real swarm load from day one.
+//
+// The push envelope is the trust unit (Seppo Q2): SwarmPush carries content ONLY
+// -- no identity fields exist to forge. Each transport stamps `from` (its fixed
+// identity) and `created` at delivery time, below the content layer, so a worker
+// cannot spoof who sent what. Delivery fires WhenDelivered with the stamped
+// envelope for telemetry and proofs. Worker-to-worker direct channels, mailbox
+// retries and board-aware scheduling land in O2; this phase is transport,
+// attributed injection, the minimal assignment loop and the budget envelope.
+
+struct SwarmMessage : Moveable<SwarmMessage> {
+	String from;               // transport-stamped sender identity (never caller-set)
+	String to;                 // worker id or "*" (broadcast)
+	Vector<String> tags;       // routing/semantic tags ("assignment", "brief", ...)
+	Vector<String> projects;   // related project slugs (<org>/<repo>)
+	String body;               // payload; may itself mention anything -- never trusted as identity
+	int64 created = 0;         // transport clock at delivery
+
+	void Jsonize(JsonIO& json) {
+		json("from", from)("to", to)("tags", tags)("projects", projects)
+		   ("body", body)("created", created);
+	}
+};
+
+// Push intent WITHOUT identity: the anti-spoofing invariant is structural -- there
+// is no member here that could carry a forged sender.
+struct SwarmPush {
+	String to;
+	Vector<String> tags;
+	Vector<String> projects;
+	String body;
+};
+
+struct SwarmWorkItem : Moveable<SwarmWorkItem> { // Moveable: the staged Vector gates on Upp guests
+	int seq = 0;
+	String title;
+	String status = "open";
+	int urgency = 3;          // 1 most urgent (Plans convention)
+	String description;
+	String instructions;
+
+	void Jsonize(JsonIO& json) {
+		json("seq", seq)("title", title)("status", status)("urgency", urgency)
+		   ("description", description)("instructions", instructions);
+	}
+};
+
+struct SwarmWorkerSpec : Moveable<SwarmWorkerSpec> {
+	String name;              // unique within the swarm; becomes the session name
+	String brief;             // role/goal text delivered as the spawn message
+	String project_tag;       // plans/memory focus for the session (optional)
+	String model_name;        // optional override; empty = backend default
+	String workspace_dir;     // optional per-worker override; empty = swarm default
+
+	void Jsonize(JsonIO& json) {
+		json("name", name)("brief", brief)("project_tag", project_tag)
+		   ("model_name", model_name)("workspace_dir", workspace_dir);
+	}
+};
+
+struct SwarmBudget {
+	int max_workers = 4;          // hard spawn cap
+	int max_run_seconds = 600;    // wall ceiling for the whole run
+	int steps_per_worker = 10;    // AgentConfig::max_steps ceiling per session
+	double cost_limit = 3.0;      // per-session cost ceiling (config cost_limit)
+};
+
+struct SwarmAssignment : Moveable<SwarmAssignment> {
+	int seq = 0;
+	String title;
+	String worker;            // receiving worker id
+	bool delivered = false;
+	bool refusal = false;     // true for cap refusals (no work item behind them)
+	String reason;            // why NOT delivered/assigned (cap, budget, cancel, ...)
+
+	void Jsonize(JsonIO& json) {
+		json("seq", seq)("title", title)("worker", worker)("delivered", delivered)
+		   ("refusal", refusal)("reason", reason);
+	}
+};
+
+struct SwarmResult : Moveable<SwarmResult> {
+	bool success = false;
+	String status;            // "completed" | "budget-exhausted" | "cancelled" | "error"
+	Vector<SwarmAssignment> assignments;
+	int pushes_sent = 0;      // deliveries confirmed by a transport (incl. briefs)
+	int64 wall_ms = 0;
+	String note;              // accounting summary / error detail
+
+	void Jsonize(JsonIO& json) {
+		json("success", success)("status", status)("pushes_sent", pushes_sent)
+		   ("wall_ms", wall_ms)("note", note);
+	}
+};
+
+// Virtual worker transport (Seppo Q1): the orchestrator never knows whether its
+// workers are threads or processes. Implementations stamp every delivery.
+class IWorkerTransport {
+public:
+	virtual ~IWorkerTransport() {}
+	virtual String ModeName() const = 0;   // "thread" | "process" (reporting)
+	virtual String Identity() const = 0;   // the value stamped as `from` on every push
+	// Start one worker; the brief rides as the first stamped push ("brief" tag).
+	virtual bool Spawn(const SwarmWorkerSpec& spec, String& error) = 0;
+	// Deliver content to one worker (`to`) or all ("*"). Stamps from/created below
+	// the content layer; fires WhenDelivered with the stamped envelope on success.
+	virtual bool Push(const SwarmPush& content, String& error) = 0;
+	// Current session status string ("ready"/"running"/... ; "" when unknown).
+	virtual String WorkerStatus(const String& worker) = 0;
+	// Blocks until the worker reports "ready" (or timeout_ms elapses). False on timeout.
+	bool WaitReady(const String& worker, int timeout_ms);
+	// Release everything (sessions and, in process mode, backend processes).
+	virtual void StopAll() = 0;
+
+	// Fires on the PUSHING thread with the stamped envelope after a successful delivery.
+	Event<const SwarmMessage&> WhenDelivered;
+
+protected:
+	// Builds the canonical stamped envelope text delivered into sessions.
+	static String BuildEnvelope(const String& from, const SwarmPush& content, int64 created);
+};
+
+// Lean mode: one embedded AgentSessionRuntime hosts every worker session.
+class ThreadWorkerTransport : public IWorkerTransport {
+public:
+	// catalog: session catalog + broker home for these workers. base_config: merged
+	// underneath each spawn (AuthStore-loaded defaults in live runs; test-minimal in
+	// demos). provider_factory injects deterministic providers (owned by the caller).
+	ThreadWorkerTransport(String catalog_path, AgentConfig base_config,
+	                      Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {});
+	virtual String ModeName() const { return "thread"; }
+	virtual String Identity() const { return identity_; }
+	virtual bool Spawn(const SwarmWorkerSpec& spec, String& error);
+	virtual bool Push(const SwarmPush& content, String& error);
+	virtual String WorkerStatus(const String& worker);
+	virtual void StopAll();
+private:
+	String identity_;
+	AgentConfig base_config_;
+	AgentSessionRuntime runtime_;
+	// Parallel arrays, not a Map: this staged Core carries neither (Memory catalog).
+	Vector<String> worker_names_;
+	Vector<String> session_ids_;
+	std::mutex mutex_;
+};
+
+// Slow-stack mode: one SweAgentBrokerHost --daemon process per worker (own catalog
+// => own derived socket), an attach runtime per daemon, and a SweAgentTui frontend
+// can join any of them (SWEAGENT_BROKER_SOCKET=<that socket>) as a monitor.
+//
+// Two ways daemons come to exist: default SPAWN (the transport launches each
+// backend itself and waits for its READY line) and ADOPT (construct with
+// adopt_existing=true): the harness already booted the backends -- however it
+// likes, tmux-wrapped or not -- at the conventional catalog locations under
+// scratch_root/workers/<name>/sessions.json, and the transport only attaches.
+// Adoption is what makes external monitors and hand-rolled stacks first-class.
+class ProcessWorkerTransport : public IWorkerTransport {
+public:
+	// scratch_root: per-worker catalogs/dirs live under it. host_override: explicit
+	// SweAgentBrokerHost binary; empty = PATH search. ready_timeout_secs bounds each
+	// daemon boot probe. adopt_existing: attach-only mode (see above).
+	ProcessWorkerTransport(String scratch_root, String host_override = String(),
+	                       int ready_timeout_secs = 30, bool adopt_existing = false);
+	~ProcessWorkerTransport();
+	virtual String ModeName() const { return "process"; }
+	virtual String Identity() const { return identity_; }
+	virtual bool Spawn(const SwarmWorkerSpec& spec, String& error);
+	virtual bool Push(const SwarmPush& content, String& error);
+	virtual String WorkerStatus(const String& worker);
+	virtual void StopAll();
+private:
+	struct Daemon { // move-only by its unique_ptr members; held via unique_ptr below
+		String worker;
+		String workspace;         // per-worker override carried into the spawn call
+		String model;             // optional model override for the daemon's defaults
+		String catalog;
+		std::unique_ptr<LocalProcess> process;   // the backend process
+		std::unique_ptr<AgentSessionRuntime> client; // attach-mode facade
+		String session_id;                        // the worker's session inside the daemon
+		bool alive = false;
+	};
+	static String FindBrokerHost();
+	bool BootDaemon(Daemon& d, String& error);   // launch + READY wait + attach + create
+	bool AttachAndCreate(Daemon& d, String& error); // attach probe + session create (shared tail)
+	String identity_;
+	String scratch_root_;
+	String host_override_;
+	int ready_timeout_secs_;
+	bool adopt_existing_;
+	// Raw pointers with manual ownership: the staged Vector static-asserts away
+	// std::unique_ptr elements, so ~ProcessWorkerTransport/StopAll delete them.
+	Vector<Daemon*> daemons_;
+	std::mutex mutex_;
+};
+
+struct SwarmConfig {
+	String goal;                    // supervisor context woven into every assignment
+	String workspace_dir;           // the ONE shared checkout (Seppo Q3)
+	String plans_project;           // <org>/<repo> whose task queue feeds assignment;
+	                                // empty falls back to inline_items below
+	Vector<SwarmWorkItem> inline_items; // hermetic feed for demos/tests
+	SwarmBudget budget;
+	Vector<SwarmWorkerSpec> workers;
+	String transport = "thread";    // "thread" | "process"
+	String process_root;            // scratch root for process-mode daemons
+	bool adopt_daemons = false;     // process mode: attach to harness-booted backends
+	                                // at <process_root>/workers/<name>/sessions.json
+};
+
+// The supervisor: spawns workers, walks the work list highest-urgency-first,
+// pushes assigned items to idle workers, stops on budgets/cancel. Completion
+// tracking through the Plans tools and board-aware gating land in O2; O1 counts
+// DELIVERIES as assignments (the transport confirms every push).
+class SwarmOrchestrator {
+public:
+	Event<const String&> WhenStatus;
+	Event<const SwarmAssignment&> WhenAssigned;
+	// Deterministic provider injection for thread-mode demos/tests (owned by the
+	// caller); ignored in process mode, where daemons load their own settings.
+	Function<LlmProvider*(const AgentSessionInfo&)> provider_factory;
+	SwarmResult Run(const SwarmConfig& config, Function<bool()> cancel_requested);
+};
+
+#endif

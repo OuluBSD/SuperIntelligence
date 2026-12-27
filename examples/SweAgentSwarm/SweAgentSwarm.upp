@@ -1,0 +1,11 @@
+description "Task 10 O1: bounded swarm driver over the Plans queue (thread|process transport)";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	main.cpp,
+
+mainconfig
+	"" = "";
