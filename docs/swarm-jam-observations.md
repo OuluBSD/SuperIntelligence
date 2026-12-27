@@ -46,6 +46,46 @@ them, observe how swarm agents use memory etc., read all logs, filter them, writ
 10. U++ ConfigFile()/home resolution ignores $HOME (passwd entry decides) — already known from
     task 9; matters if we ever want agents to share one catalog under different homes.
 
+## G1 culture-first day (2026-12-28)
+
+First real agent work: alpha authored HANDBOOK.md, beta CODE_OF_CONDUCT.md, gamma reviewed both
+(surgical edits to each), then wrote PREDICTIONS.md at three horizons. Origin history now five
+commits across three authors; docs embody the rulings verbatim ("rank buys perspective, not
+authority over others' work").
+
+Telemetry per agent (from `<clone>/.sweagent/sessions/*.json`):
+
+| run | gens | tokens | tools |
+|-----|------|--------|-------|
+| alpha handbook | 5 | 23.4k | file_write×1, shell×3 |
+| beta conduct (attempt 1) | 5 | 22.2k | file_write×1, shell×3 |
+| beta conduct (parallel rerun) | 4 | 17.9k | file_read×1, shell×3 — **read-only** |
+| gamma review+plan | 12 | 97.4k | file_edit×3, file_write×1, shell×7, todo_write×2, file_read×2 |
+
+Findings from this round:
+
+9. **API-key fallback resolves per passwd-home**: the CLI looks for `<home>/openrouter-apikey.txt`
+   when settings.yaml has an empty api_key. Agent accounts therefore need their own staged copy
+   (done, owner-only 600). Provisioning-script gap — fold the staging in.
+10. **Session catalogs pollute working trees**: `.sweagent/sessions/` lands in CWD-relative form
+    inside every clone. Beta noticed unprompted, left them untracked, and correctly assigned
+    `.gitignore` ownership to alpha (handbook/build side). Improvement candidate: bootstrap a
+    .gitignore at clone time OR let agents decide — leaning toward letting them decide, since the
+    decision itself is culture-building. Logged as idea, not action.
+11. **Parallel-agent idempotency worked by accident**: two beta instances raced one clone; the
+    loser read the remote state, reasoned that re-committing would be an empty-diff no-op, and
+    stood down with an explicit note. Git index locks plus the model's own end-state checking
+    prevented corruption. Worth deliberately reproducing in G2 rather than avoiding.
+12. **Memory tool usage: zero.** No agent called memory_save/search at all — clean isolation from
+    Seppo's Plans scopes (also enforced structurally: no write access), but nothing yet builds
+    team memory either. Decision needed before G2: prompt-shape agents to record durable findings,
+    or keep jam memory repo-local only? Repo-local seems right for a jam; note it and move on.
+13. **Cost accounting shows zeros**: price_input/output_per_million default 0, so cost columns are
+    empty while token counts are real. Fill prices (or a fixed estimator) when numbers feed the
+    budget report; token totals above are the usable currency for now.
+14. Gamma spontaneously used `todo_write`×2 to structure its own review — the planning role shaped
+    its tool behavior without being told. Small evidence that rank-prompting changes agent shape.
+
 ### Observation plan going forward
 
 - Read every `logs/<agent>/daemon.*.log` after each agent work phase; grep FAILED/TODO/refusals.
