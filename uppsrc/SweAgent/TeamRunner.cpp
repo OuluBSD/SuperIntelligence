@@ -648,9 +648,9 @@ AgentTeamResult AgentTeamRunner::Run(const AgentTeamConfig& config, Function<boo
 		ValueMap item = items[i];
 		AgentTeamTodo& todo = result.todos.Add();
 		todo.id = Format("task-%d", i + 1);
-		todo.title = TrimBoth(AsString(item.Get("title")));
-		todo.task = TrimBoth(AsString(item.Get("task")));
-		todo.role = TrimBoth(AsString(item.Get("role")));
+		todo.title = TrimBoth(AsString(item["title"]));
+		todo.task = TrimBoth(AsString(item["task"]));
+		todo.role = TrimBoth(AsString(item["role"]));
 		todo.status = "pending";
 		if(todo.title.IsEmpty() || todo.task.IsEmpty() || todo.role.IsEmpty()) {
 			result.todos.Clear();
