@@ -1,6 +1,8 @@
 #include "SweAgent.h"
+#include <functional>
 #ifdef PLATFORM_LINUX
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -1589,7 +1591,6 @@ int64 AgentSessionRuntime::Now() const
 
 void AgentSessionRuntime::Shutdown()
 {
-	StopBroker();
 	std::vector<RuntimeSession*> sessions;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -1604,8 +1605,12 @@ void AgentSessionRuntime::Shutdown()
 			session->agent.Cancel();
 			sessions.push_back(session.get());
 		}
+		// Persist BEFORE StopBroker: SaveCatalogLocked refuses to write once broker_ready_ is
+		// cleared (the second-instance guard), so stopping the listener first used to silently
+		// drop exactly the paused-status catalog this shutdown exists to save.
 		SaveCatalogLocked();
 	}
+	StopBroker();
 	for(RuntimeSession* session : sessions) {
 		session->approval_wake.notify_all();
 		session->wake.notify_one();
@@ -2029,6 +2034,15 @@ void AgentSessionRuntime::StopBroker()
 	}
 	if(broker_thread_.joinable())
 		broker_thread_.join();
+	// Client handlers run concurrently (a held subscribe connection can outlive many RPCs);
+	// the stop flag above unwinds their loops within ~200 ms, so joining here bounds cleanly.
+	{
+		std::lock_guard<std::mutex> lock(client_conns_mutex_);
+		for(auto& conn : client_conns_)
+			if(conn.thread.joinable())
+				conn.thread.join();
+		client_conns_.clear();
+	}
 	::unlink(~broker_path_);
 	broker_ready_ = false;
 #elif defined(PLATFORM_WIN32)
@@ -2058,6 +2072,14 @@ void AgentSessionRuntime::StopBroker()
 	}
 	if(broker_thread_.joinable())
 		broker_thread_.join();
+	// Concurrent client handlers (task 9 D1): same unwind-and-join as the POSIX branch.
+	{
+		std::lock_guard<std::mutex> lock(client_conns_mutex_);
+		for(auto& conn : client_conns_)
+			if(conn.thread.joinable())
+				conn.thread.join();
+		client_conns_.clear();
+	}
 	FileDelete(broker_path_);
 	broker_ready_ = false;
 #endif
@@ -2081,8 +2103,18 @@ void AgentSessionRuntime::RunBroker()
 		}
 		timeval timeout = { 3, 0 };
 		::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-		HandleBrokerClient(client);
-		::close(client);
+		// Serve on our own thread: a held "subscribe" connection must not stop the broker
+		// from answering other clients' RPCs while it streams. Finished handlers are reaped
+		// between accepts so their stacks do not accumulate over a long daemon life.
+		ReapBrokerClients();
+		std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+		std::thread th([this, client, done]() {
+			HandleBrokerClient(client);
+			::close(client);
+			done->store(true);
+		});
+		std::lock_guard<std::mutex> lock(client_conns_mutex_);
+		client_conns_.push_back(BrokerClientConn{std::move(th), done});
 	}
 #elif defined(PLATFORM_WIN32)
 	sEnsureWinsockStarted();
@@ -2103,10 +2135,36 @@ void AgentSessionRuntime::RunBroker()
 		}
 		DWORD timeout = 3000; // the POSIX side's timeval {3, 0} receive bound, in milliseconds
 		::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
-		HandleBrokerClient((int64_t)client);
-		::closesocket(client);
+		// Concurrent client handlers (task 9 D1): mirror of the POSIX accept loop above.
+		ReapBrokerClients();
+		std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+		int64_t c = (int64_t)client;
+		std::thread th([this, c, done]() {
+			HandleBrokerClient(c);
+			::closesocket((SOCKET)c);
+			done->store(true);
+		});
+		std::lock_guard<std::mutex> lock(client_conns_mutex_);
+		client_conns_.push_back(BrokerClientConn{std::move(th), done});
 	}
 #endif
+}
+
+// Joins every broker-client handler that has finished (its thread sets `done` just before
+// exiting) and drops it from the tracking vector, so idle RPC connections do not pile up
+// unreaped threads over a daemon's life. Called from the accept loop between accepts.
+void AgentSessionRuntime::ReapBrokerClients()
+{
+	std::lock_guard<std::mutex> lock(client_conns_mutex_);
+	for(size_t i = 0; i < client_conns_.size();) {
+		if(client_conns_[i].done && client_conns_[i].done->load()) {
+			if(client_conns_[i].thread.joinable())
+				client_conns_[i].thread.join();
+			client_conns_.erase(client_conns_.begin() + i);
+		}
+		else
+			i++;
+	}
 }
 
 // One parsed broker request map in, the reply map out: the list/send/takeover contract every
@@ -2114,7 +2172,47 @@ void AgentSessionRuntime::RunBroker()
 // so the wire behavior cannot drift between transports. TAKEOVER asks the caller to release its
 // listener; which socket/path mechanics that involves is platform-side, so the verdict comes
 // back as an action instead of mutating broker state here.
-enum AgentBrokerCommandAction { AGENT_BROKER_COMMAND_REPLIED, AGENT_BROKER_COMMAND_RELEASE_LISTENER };
+enum AgentBrokerCommandAction {
+	AGENT_BROKER_COMMAND_REPLIED,
+	AGENT_BROKER_COMMAND_RELEASE_LISTENER,
+	AGENT_BROKER_COMMAND_SUBSCRIBE   // task 9 D1: hold the connection, stream events
+};
+
+// The session snapshot shared by the "info" verb and every push event payload.
+static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
+{
+	m.Add("event", Value(String("session")));
+	m.Add("id", Value(info.id));
+	m.Add("name", Value(info.name));
+	m.Add("status", Value(info.status));
+	m.Add("project", Value(info.project));
+	m.Add("model_name", Value(info.model_name));
+	m.Add("workspace_dir", Value(info.workspace_dir));
+	m.Add("linked_workspace", Value(info.linked_workspace));
+	m.Add("updated", Value((int)info.updated));
+	m.Add("modified", Value((int)info.modified));
+	m.Add("created", Value((int)info.created));
+	m.Add("needs_review", Value(info.needs_review));
+	m.Add("pinned", Value(info.pinned));
+	m.Add("pin_order", Value(info.pin_order));
+	m.Add("archived", Value(info.archived));
+	m.Add("thinking_effort", Value(info.thinking_effort));
+	m.Add("approval_mode", Value(info.approval_mode));
+	m.Add("agent_mode", Value(info.agent_mode));
+	m.Add("pending_messages", Value(info.pending_messages.GetCount()));
+}
+
+static bool sWantBool(const ValueMap& args, const char* key, bool fallback)
+{
+	Value v = args[key];
+	if(v.Is<void>())
+		return fallback;
+	if(v.Is<bool>())
+		return (bool)v;
+	if(v.Is<int>() || v.Is<double>())
+		return v != 0;
+	return fallback;
+}
 
 static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runtime, ValueMap& args,
                                                        ValueMap& response, String& error)
@@ -2122,6 +2220,7 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 	String command = args["command"];
 	bool ok = false;
 	bool release = false;
+	bool subscribe = false;
 	if(command == "list") {
 		ValueArray list;
 		for(const AgentSessionInfo& info : runtime.List()) {
@@ -2145,12 +2244,124 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		response.Add("message", "releasing");
 		release = true;
 	}
+	// ---- Task 9 D1: attach-protocol verbs ----
+	else if(command == "spawn") {
+		// One creation path for daemon and clients: the default spawn config carries the
+		// provider settings; per-call arguments override only what they name. The catalog
+		// keeps ${file:...} indirection -- no resolved secret ever crosses this wire.
+		String name = TrimBoth(AsString(args["name"]));
+		if(name.IsEmpty()) {
+			error = "spawn requires a name";
+		}
+		else {
+			AgentConfig config = runtime.DefaultSpawnConfig();
+			String workspace = TrimBoth(AsString(args["workspace_dir"]));
+			if(!workspace.IsEmpty())
+				config.workspace_dir = workspace;
+			String endpoint = TrimBoth(AsString(args["provider_endpoint"]));
+			if(!endpoint.IsEmpty())
+				config.provider_endpoint = endpoint;
+			String model = TrimBoth(AsString(args["model_name"]));
+			if(!model.IsEmpty())
+				config.model_name = model;
+			String api_key = TrimBoth(AsString(args["api_key"]));
+			if(!api_key.IsEmpty())
+				config.api_key = api_key;
+			String id;
+			ok = runtime.Create(name, config, id, error);
+			if(ok)
+				response.Add("id", Value(id));
+		}
+	}
+	else if(command == "rename") {
+		ok = runtime.Rename(AsString(args["id"]), TrimBoth(AsString(args["name"])), error);
+	}
+	else if(command == "delete") {
+		ok = runtime.Delete(AsString(args["id"]), error);
+	}
+	else if(command == "pin") {
+		ok = runtime.SetPinned(AsString(args["id"]), sWantBool(args, "pinned", true), error);
+	}
+	else if(command == "tag") {
+		ok = runtime.SetProject(AsString(args["id"]), TrimBoth(AsString(args["tag"])), error);
+	}
+	else if(command == "link_workspace") {
+		ok = runtime.LinkWorkspace(AsString(args["id"]), TrimBoth(AsString(args["path"])), error);
+	}
+	else if(command == "move") {
+		ok = runtime.Move(AsString(args["id"]), TrimBoth(AsString(args["folder"])), error);
+	}
+	else if(command == "pause") {
+		ok = runtime.Pause(AsString(args["id"]), error);
+	}
+	else if(command == "resume") {
+		ok = runtime.Resume(AsString(args["id"]), sWantBool(args, "approve_pending", false), error);
+	}
+	else if(command == "view_state") {
+		ok = runtime.SetViewState(AsString(args["id"]), AsString(args["key"]),
+		                          AsString(args["value"]), error);
+	}
+	else if(command == "mark_accessed") {
+		ok = runtime.MarkAccessed(AsString(args["id"]), error);
+	}
+	else if(command == "set_model") {
+		ok = runtime.SetModel(AsString(args["id"]), TrimBoth(AsString(args["model"])), error);
+	}
+	else if(command == "set_agent_mode") {
+		ok = runtime.SetAgentMode(AsString(args["id"]), TrimBoth(AsString(args["mode"])), error);
+	}
+	else if(command == "set_approval_mode") {
+		ok = runtime.SetApprovalMode(AsString(args["id"]), TrimBoth(AsString(args["mode"])), error);
+	}
+	else if(command == "set_thinking_effort") {
+		Value effort = args["effort"];
+		int e = (effort.Is<void>() ? 0 : (int)effort);
+		ok = runtime.SetThinkingEffort(AsString(args["id"]), e, error);
+	}
+	else if(command == "info") {
+		AgentSessionInfo info;
+		if(runtime.GetInfo(AsString(args["id"]), info)) {
+			sAddSessionJson(info, response);
+			ok = true;
+		}
+		else
+			error = "unknown session";
+	}
+	else if(command == "transcript") {
+		Conversation conversation;
+		if(!runtime.GetConversation(AsString(args["id"]), conversation))
+			error = "unknown session";
+		else {
+			ValueArray messages;
+			for(int message_id : conversation.GetPath()) {
+				const ConversationMessage& message = conversation.Get(message_id);
+				ValueMap entry;
+				entry.Add("role", Value(String(message.role)));
+				entry.Add("content", Value(message.content));
+				if(!message.tool_call_id.IsEmpty())
+					entry.Add("tool_call_id", Value(message.tool_call_id));
+				messages.Add(entry);
+			}
+			response.Add("messages", messages);
+			response.Add("count", Value(messages.GetCount()));
+			ok = true;
+		}
+	}
+	else if(command == "subscribe") {
+		// The I/O shell turns this into a held connection streaming NDJSON events; the
+		// optional "ids" array filters to those sessions (absent or empty = all).
+		ok = true;
+		response.Add("subscribed", true);
+		subscribe = true;
+	}
 	else
 		error = "unknown command";
 	response.Add("ok", ok);
 	if(!error.IsEmpty())
 		response.Add("message", error);
-	return release ? AGENT_BROKER_COMMAND_RELEASE_LISTENER : AGENT_BROKER_COMMAND_REPLIED;
+	if(release)
+		return AGENT_BROKER_COMMAND_RELEASE_LISTENER;
+	return subscribe ? AGENT_BROKER_COMMAND_SUBSCRIBE : AGENT_BROKER_COMMAND_REPLIED;
 }
 
 void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
@@ -2175,7 +2386,8 @@ void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 	ValueMap args(parsed);
 	ValueMap response;
 	String error;
-	if(sEvaluateBrokerCommand(*this, args, response, error) == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
+	AgentBrokerCommandAction action = sEvaluateBrokerCommand(*this, args, response, error);
+	if(action == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
 		// A newcomer claims this broker (one SweAgentTui at a time): release the listener and
 		// the path at once so it can bind; our own process ends by the signal from its side.
 		broker_stop_.store(true);
@@ -2195,6 +2407,53 @@ void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 			return;
 		data += sent;
 		remaining -= sent;
+	}
+	if(action == AGENT_BROKER_COMMAND_SUBSCRIBE) {
+		// Task 9 D1 push channel: hold this connection past the bounded request/response
+		// frame and stream state events until the client hangs up or the broker stops. The
+		// caller closes the fd when we return.
+		Vector<String> only;
+		if(IsValueArray(args["ids"])) {
+			ValueArray ids = args["ids"];
+			for(int i = 0; i < ids.GetCount(); i++)
+				only.Add(AsString(ids[i]));
+		}
+		// Bound event sends too: a subscriber that stops reading must not wedge its handler
+		// thread (and with it daemon shutdown) once the socket buffer fills.
+		timeval stimeout = { 1, 0 };
+		::setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &stimeout, sizeof(stimeout));
+		int token = SubscribeBrokerEvents([fd](const String& line) {
+			String out = line + "\n";
+			const char* d = ~out;
+			int rem = out.GetCount();
+			while(rem > 0) {
+				ssize_t sent = ::send((int)fd, d, rem, MSG_NOSIGNAL);
+				if(sent <= 0)
+					return;   // peer gone; the poll below notices and unwinds
+				d += sent;
+				rem -= sent;
+			}
+		}, only);
+		if(token == 0)
+			return;
+		char drain[512];
+		while(!broker_stop_.load()) {
+			fd_set set;
+			FD_ZERO(&set);
+			FD_SET((int)fd, &set);
+			timeval tval = { 0, 200000 };
+			int rv = ::select((int)fd + 1, &set, nullptr, nullptr, &tval);
+			if(rv < 0)
+				break;
+			if(rv > 0) {
+				// Anything readable that is not EOF is protocol noise on a subscribe
+				// connection; drop it rather than desync the stream.
+				if(::recv((int)fd, drain, sizeof(drain), MSG_PEEK) == 0)
+					break;
+				::recv((int)fd, drain, sizeof(drain), 0);
+			}
+		}
+		UnsubscribeBrokerEvents(token);
 	}
 #elif defined(PLATFORM_WIN32)
 	// Same frame protocol as the Linux loop above -- one JSON request line in, one reply line
@@ -2219,7 +2478,8 @@ void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 	ValueMap args(parsed);
 	ValueMap response;
 	String error;
-	if(sEvaluateBrokerCommand(*this, args, response, error) == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
+	AgentBrokerCommandAction action = sEvaluateBrokerCommand(*this, args, response, error);
+	if(action == AGENT_BROKER_COMMAND_RELEASE_LISTENER) {
 		// A newcomer claims this broker: release the listener and the descriptor file at once
 		// so it can bind; our own process ends by the TerminateProcess from its side.
 		broker_stop_.store(true);
@@ -2239,6 +2499,53 @@ void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 			return;
 		data += sent;
 		remaining -= sent;
+	}
+	if(action == AGENT_BROKER_COMMAND_SUBSCRIBE) {
+		// Mirror of the Linux push-channel hold above on loopback TCP: one confirmation line
+		// out (already sent), then NDJSON events until hang-up or broker stop. select() with a
+		// short timeout keeps the loop responsive to broker_stop_; a readable socket that is not
+		// an EOF peer is protocol noise we drop rather than desync the stream.
+		Vector<String> only;
+		if(IsValueArray(args["ids"])) {
+			ValueArray ids = args["ids"];
+			for(int i = 0; i < ids.GetCount(); i++)
+				only.Add(AsString(ids[i]));
+		}
+		// Same send bound as the POSIX branch: an unread subscriber must not wedge shutdown.
+		DWORD stimeout = 1000;
+		::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&stimeout, sizeof(stimeout));
+		int token = SubscribeBrokerEvents([fd](const String& line) {
+			String out = line + "\n";
+			const char* d = ~out;
+			int rem = out.GetCount();
+			while(rem > 0) {
+				int sent = ::send((SOCKET)fd, d, rem, 0);
+				if(sent <= 0)
+					return;   // peer gone; the poll below notices and unwinds
+				d += sent;
+				rem -= sent;
+			}
+		}, only);
+		if(token == 0)
+			return;
+		char drain[512];
+		while(!broker_stop_.load()) {
+			fd_set set;
+			FD_ZERO(&set);
+			FD_SET((SOCKET)fd, &set);
+			timeval tval = { 0, 200000 };
+			int rv = ::select(0, nullptr, nullptr, &set, &tval);
+			if(rv == SOCKET_ERROR)
+				break;
+			if(rv > 0 && FD_ISSET((SOCKET)fd, &set)) {
+				char peeked[1] = { 0 };
+				int r = ::recv(sock, peeked, 1, MSG_PEEK);
+				if(r == 0)
+					break;    // clean disconnect
+				::recv(sock, drain, sizeof(drain), 0);
+			}
+		}
+		UnsubscribeBrokerEvents(token);
 	}
 #else
 	(void)fd;
@@ -2441,6 +2748,92 @@ void AgentSessionRuntime::Notify(const String& id)
 {
 	if(WhenChanged)
 		WhenChanged(id);
+	EmitBrokerState(id);
+}
+
+// ---- Task 9 D1: broker push subscriptions ----
+
+int AgentSessionRuntime::SubscribeBrokerEvents(std::function<void(const String&)> sink,
+                                               const Vector<String>& only)
+{
+	if(!sink)
+		return 0;
+	std::shared_ptr<BrokerSink> entry = std::make_shared<BrokerSink>();
+	entry->fn = sink;
+	entry->only = clone(only); // staged Core Vector is move-only; deep copy for the sink list
+	std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+	entry->token = ++broker_sink_seq_;
+	broker_sinks_.push_back(entry);
+	return (int)entry->token;
+}
+
+void AgentSessionRuntime::UnsubscribeBrokerEvents(int token)
+{
+	if(token <= 0)
+		return;
+	std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+	for(size_t i = 0; i < broker_sinks_.size(); i++)
+		if(broker_sinks_[i]->token == token) {
+			broker_sinks_.erase(broker_sinks_.begin() + i);
+			return;
+		}
+}
+
+// Every state change funnels through Notify on an unlocked runtime, so building the event
+// payload here may take mutex_ (GetInfo). Each sink's own write mutex serializes emissions
+// per subscription: concurrent Notifies never interleave a partial line on one socket, and
+// a slow subscriber blocks only its own stream.
+void AgentSessionRuntime::EmitBrokerState(const String& id)
+{
+	std::vector<std::shared_ptr<BrokerSink>> sinks;
+	{
+		std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+		sinks = broker_sinks_;
+	}
+	if(sinks.empty())
+		return;
+	AgentSessionInfo info;
+	bool known = GetInfo(id, info);
+	if(!known) {
+		// A deleted session still deserves a goodbye so attached clients drop it.
+		ValueMap gone;
+		gone.Add("event", Value(String("session_gone")));
+		gone.Add("id", Value(id));
+		String line = AsJSON(Value(gone));
+		for(auto& sink : sinks) {
+			std::lock_guard<std::mutex> write_lock(sink->write_mutex);
+			sink->fn(line);
+		}
+		return;
+	}
+	ValueMap payload;
+	payload.Add("event", Value(String("session")));
+	payload.Add("id", Value(info.id));
+	payload.Add("name", Value(info.name));
+	payload.Add("status", Value(info.status));
+	payload.Add("project", Value(info.project));
+	payload.Add("model_name", Value(info.model_name));
+	payload.Add("workspace_dir", Value(info.workspace_dir));
+	payload.Add("linked_workspace", Value(info.linked_workspace));
+	payload.Add("updated", Value((int)info.updated));
+	payload.Add("modified", Value((int)info.modified));
+	payload.Add("needs_review", Value(info.needs_review));
+	payload.Add("pinned", Value(info.pinned));
+	payload.Add("pin_order", Value(info.pin_order));
+	payload.Add("archived", Value(info.archived));
+	payload.Add("pending_messages", Value(info.pending_messages.GetCount()));
+	String line = AsJSON(Value(payload));
+	for(auto& sink : sinks) {
+		if(!sink->only.IsEmpty()) {
+			bool matched = false;
+			for(int i = 0; i < sink->only.GetCount(); i++)
+				if(sink->only[i] == id) { matched = true; break; }
+			if(!matched)
+				continue;
+		}
+		std::lock_guard<std::mutex> write_lock(sink->write_mutex);
+		sink->fn(line);
+	}
 }
 
 END_UPP_NAMESPACE

@@ -10,6 +10,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#ifdef PLATFORM_LINUX
+#include <sys/socket.h>
+#include <sys/un.h>
+#endif
 
 using namespace Upp;
 
@@ -6516,12 +6520,241 @@ static bool RunTest54()
 	return success;
 }
 
+// Task 9 phase D1: the daemon attach protocol's broker verb surface, served over a real
+// socket. One AgentSessionRuntime stands in for the --daemon process (the same verbs,
+// transport and ownership code run cross-process; SweAgentBrokerHost --daemon was smoke-
+// tested manually against exactly this script), and every RPC below goes through the
+// public RequestBroker client the TUI/GUI will use -- no in-process shortcuts. On Linux
+// the held-subscriber push channel is asserted end to end: one connection streams NDJSON
+// events while mutators run on other connections. The two-process spawn path differs per
+// platform enough that the committed suite keeps this in-process shape; the fake-daemon
+// fixture lands with D2.
+static bool RunTest55()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 55: Daemon Attach Protocol (D1 broker verbs) ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_d1_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+	String ws = AppendFileName(root, "ws");
+	RealizeDirectory(ws);
+	String key_file = AppendFileName(root, "key.txt");
+	SaveFile(key_file, "d1-test-key-not-a-secret\n");
+
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	// Isolate the broker path from any live instance (and from later tests): the runtime
+	// honors SWEAGENT_BROKER_SOCKET exactly like SweAgentBrokerHost does. Same save/restore
+	// idiom as the AuthStore settings tests above.
+	const char* prev_sock = getenv("SWEAGENT_BROKER_SOCKET");
+	String old_sock;
+	bool had_old_sock = false;
+	if(prev_sock) {
+		old_sock = prev_sock;
+		had_old_sock = true;
+	}
+	setenv("SWEAGENT_BROKER_SOCKET", ~AppendFileName(root, "b.sock"), 1);
+
+	ToolPolicyMockProvider provider; // no requests are queued; the factory just keeps spawn deterministic
+	AgentSessionRuntime daemon(AppendFileName(root, "catalog.json"),
+	                           [&](const AgentSessionInfo&) -> LlmProvider* { return &provider; });
+	check(daemon.IsBrokerReady(), "daemon-style runtime bound its broker: " + daemon.GetBrokerPath());
+
+	AgentConfig spawn_defaults;
+	spawn_defaults.workspace_dir = ws;
+	spawn_defaults.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	spawn_defaults.model_name = "test/d1-model";
+	spawn_defaults.api_key = "${file:" + key_file + "}";
+	daemon.SetDefaultSpawnConfig(spawn_defaults);
+
+	String socket_path = daemon.GetBrokerPath();
+	ValueMap resp;
+	String error;
+
+	// list: empty catalog at start.
+	ValueMap req;
+	req.Add("command", Value(String("list")));
+	check(AgentSessionRuntime::RequestBroker(socket_path, req, resp, error) &&
+	      ((ValueArray)resp["sessions"]).GetCount() == 0, "list answers an empty catalog: " + error);
+
+	// Unknown verbs fail the same way every client sees failures: ok=false plus a message.
+	req.Clear();
+	req.Add("command", Value(String("fly")));
+	resp.Clear();
+	check(!AgentSessionRuntime::RequestBroker(socket_path, req, resp, error) &&
+	      error.Find("unknown command") >= 0, "an unknown verb is refused: " + error);
+
+	// spawn with per-call overrides creates a session with exactly those settings.
+	String id1;
+	{
+		ValueMap r;
+		r.Add("command", Value(String("spawn")));
+		r.Add("name", Value(String("d1-overridden")));
+		r.Add("workspace_dir", Value(ws));
+		r.Add("provider_endpoint", Value(String("http://127.0.0.1:1/v1/chat/completions")));
+		r.Add("model_name", Value(String("test/override-model")));
+		r.Add("api_key", Value("${file:" + key_file + "}"));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error), "spawn with overrides: " + error);
+		id1 = AsString(resp["id"]);
+	}
+	// spawn with only a name inherits the daemon's default spawn config.
+	String id2;
+	{
+		ValueMap r;
+		r.Add("command", Value(String("spawn")));
+		r.Add("name", Value(String("d1-defaulted")));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error), "spawn from defaults: " + error);
+		id2 = AsString(resp["id"]);
+	}
+	check(!id1.IsEmpty() && !id2.IsEmpty() && id1 != id2, "both spawns returned distinct ids");
+	{
+		AgentSessionInfo info;
+		check(daemon.GetInfo(id2, info) && info.model_name == "test/d1-model" &&
+		      info.api_key_reference == "${file:" + key_file + "}",
+		      "default-spawn settings landed on the session (indirection kept, never a secret)");
+	}
+
+	// tag + info: the thread project tag round-trips through the wire.
+	{
+		ValueMap r;
+		r.Add("command", Value(String("tag")));
+		r.Add("id", Value(id1));
+		r.Add("tag", Value(String("d1-tagged")));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error), "tag set: " + error);
+		r.Clear();
+		r.Add("command", Value(String("info")));
+		r.Add("id", Value(id1));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error) &&
+		      AsString(resp["project"]) == "d1-tagged", "info echoes the tag: " + AsString(resp["project"]));
+	}
+
+	// transcript: a fresh session has an empty conversation snapshot.
+	{
+		ValueMap r;
+		r.Add("command", Value(String("transcript")));
+		r.Add("id", Value(id1));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error) &&
+		      ((ValueArray)resp["messages"]).GetCount() == 0, "transcript of a fresh session is empty");
+	}
+
+	// subscribe confirms over the wire ...
+	{
+		ValueMap r;
+		r.Add("command", Value(String("subscribe")));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error) &&
+		      AsString(resp["subscribed"]) == "true", "subscribe confirms and closes cleanly");
+	}
+
+#ifdef PLATFORM_LINUX
+	// ... and on a HELD connection it streams: mutators on other connections push NDJSON
+	// state events to the subscriber while it stays open (Seppo's Q2 push decision).
+	{
+		int sub_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+		sockaddr_un address;
+		memset(&address, 0, sizeof(address));
+		address.sun_family = AF_UNIX;
+		strncpy(address.sun_path, ~socket_path, sizeof(address.sun_path) - 1);
+		bool streamed = false;
+		bool gone_seen = false;
+		if(sub_fd >= 0 && ::connect(sub_fd, (sockaddr*)&address, sizeof(address)) == 0) {
+			timeval timeout = { 3, 0 };
+			::setsockopt(sub_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+			String handshake = "{\"command\":\"subscribe\"}\n";
+			::send(sub_fd, ~handshake, handshake.GetCount(), MSG_NOSIGNAL);
+			char buffer[4096];
+			ssize_t n = ::recv(sub_fd, buffer, sizeof(buffer) - 1, 0);
+			String confirm = n > 0 ? String(buffer, n) : String();
+			check(confirm.Find("\"subscribed\":true") >= 0 || confirm.Find("\"subscribed\"") >= 0,
+			      "held subscriber got its confirmation line");
+			// A pin from inside the runtime must surface on the held connection.
+			String pin_error;
+			daemon.SetPinned(id1, true, pin_error);
+			String events;
+			while(events.Find(id1) < 0) {
+				n = ::recv(sub_fd, buffer, sizeof(buffer) - 1, 0);
+				if(n <= 0)
+					break;
+				events.Cat(buffer, n);
+				if(events.GetCount() > 65536)
+					break;
+			}
+			streamed = events.Find("\"event\":\"session\"") >= 0 && events.Find(id1) >= 0 &&
+			           events.Find("\"pinned\":true") >= 0;
+			// Deleting the session pushes its goodbye so attached clients can drop it.
+			String del_error;
+			daemon.Delete(id1, del_error);
+			String tail;
+			while(tail.Find("session_gone") < 0) {
+				n = ::recv(sub_fd, buffer, sizeof(buffer) - 1, 0);
+				if(n <= 0)
+					break;
+				tail.Cat(buffer, n);
+				if(tail.GetCount() > 65536)
+					break;
+			}
+			gone_seen = tail.Find("session_gone") >= 0 && tail.Find(id1) >= 0;
+			::close(sub_fd);
+		}
+		check(streamed, "a held subscriber streamed the pin event (NDJSON over the open connection)");
+		check(gone_seen, "deleting a session pushed its goodbye event to the subscriber");
+	}
+#else
+	Cout() << "  note: held-subscriber streaming assertions are Linux-only; skipped here.\n";
+#endif
+
+	// Mutator verbs answer with their validation errors like any other RPC.
+	{
+		ValueMap r;
+		r.Add("command", Value(String("delete")));
+		r.Add("id", Value(id2));
+		resp.Clear();
+		check(AgentSessionRuntime::RequestBroker(socket_path, r, resp, error), "delete removed the second session: " + error);
+		AgentSessionInfo info;
+		check(!daemon.GetInfo(id2, info), "the deleted session is gone from the catalog");
+	}
+
+	daemon.Shutdown();
+	check(!FileExists(socket_path), "shutdown released the socket path");
+	check(FileExists(AppendFileName(root, "catalog.json")), "shutdown persisted the catalog");
+
+	if(had_old_sock)
+		setenv("SWEAGENT_BROKER_SOCKET", ~old_sock, 1);
+	else
+		unsetenv("SWEAGENT_BROKER_SOCKET");
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 55 PASSED (daemon attach protocol D1 verbs)\n" : "Task 55 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 55) {
+			bool success = RunTest55();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 54) {
 			bool success = RunTest54();
 			SetExitCode(success ? 0 : 1);
@@ -6762,6 +6995,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest52()) all_ok = false;
 		if(!RunTest53()) all_ok = false;
 		if(!RunTest54()) all_ok = false;
+		if(!RunTest55()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

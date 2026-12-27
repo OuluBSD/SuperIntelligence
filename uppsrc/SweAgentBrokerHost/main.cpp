@@ -1,4 +1,11 @@
 #include <SweAgent/SweAgent.h>
+#ifdef PLATFORM_LINUX
+#include <signal.h>
+#include <unistd.h>
+#endif
+#ifdef PLATFORM_WIN32
+#include <windows.h>
+#endif
 
 using namespace Upp;
 
@@ -11,25 +18,53 @@ using namespace Upp;
 // external producers such as squawk_post_broker.py have something to talk to right
 // away. SWEAGENT_BROKER_SOCKET relocates the endpoint descriptor/socket file the same
 // way the runtime itself honors it.
+//
+// --daemon turns this host into the task-9 agent daemon: AuthStore settings load once at
+// startup into the runtime's default spawn config (endpoint/api-key indirection/model),
+// so every session created through the "spawn" RPC inherits them without a client ever
+// shipping secrets, and SIGTERM/CTRL-C stops the idle loop cleanly instead of being killed
+// mid-write: Runtime::Shutdown marks in-flight sessions paused, persists the catalog and
+// joins the workers -- the same recovery state a crash leaves behind, minus the surprise.
+#ifdef PLATFORM_LINUX
+static volatile sig_atomic_t g_stop = 0;
+static void sRequestStop(int) { g_stop = 1; }
+#elif defined(PLATFORM_WIN32)
+// SetConsoleCtrlHandler takes a plain function pointer, so the flag has to outlive any lambda.
+static volatile LONG g_win_stop = 0;
+static BOOL WINAPI sWinCtrlHandler(DWORD type) {
+	if(type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+		g_win_stop = 1;
+		return TRUE;
+	}
+	return FALSE;
+}
+#endif
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 	String catalog_path;
 	bool seed = false;
+	bool daemon = false;
 	// This fork's CommandLine() excludes argv[0] -- cmd[0] is the first real
 	// argument (same convention SweAgentSend relies on).
 	for(int i = 0; i < cmd.GetCount(); i++) {
 		String arg = cmd[i];
 		if(arg == "--help" || arg == "-h") {
-			Cout() << "SweAgentBrokerHost [catalog.json] [--seed]\n"
+			Cout() << "SweAgentBrokerHost [catalog.json] [--seed] [--daemon]\n"
 			       << "  Starts the session broker for <catalog.json> (default: the user's\n"
 			       << "  neutral_agent_sessions.json) and idles until the process is stopped.\n"
-			       << "  --seed  plants the \"squawk\"/\"digest-receiver\" sessions when the\n"
-			       << "         catalog file does not exist yet.\n";
+			       << "  --seed    plants the \"squawk\"/\"digest-receiver\" sessions when the\n"
+			       << "            catalog file does not exist yet.\n"
+			       << "  --daemon  agent-daemon mode: loads AuthStore settings (~/.sweagent/\n"
+			       << "            settings.yaml or $SWEAGENT_SETTINGS) as the default spawn\n"
+			       << "            config and drains/persists on SIGTERM (Ctrl-C on Windows).\n";
 			return;
 		}
 		else if(arg == "--seed")
 			seed = true;
+		else if(arg == "--daemon")
+			daemon = true;
 		else if(catalog_path.IsEmpty())
 			catalog_path = arg;
 		else {
@@ -69,11 +104,63 @@ CONSOLE_APP_MAIN
 	       << "socket\t" << runtime.GetBrokerPath() << "\n";
 	if(!runtime.BrokerTakeover().IsEmpty())
 		Cout() << "takeover\t" << runtime.BrokerTakeover() << "\n";
+	if(daemon) {
+		// Task 9 D1: one settings load seeds every session the daemon spawns. A missing file
+		// is fine (sessions then rely on per-call overrides); an unreadable/corrupt one is
+		// fatal because silently running keyless would look like a provider outage later.
+		AgentConfig spawn_config;
+		String error;
+		if(!AuthStore::LoadSettings(spawn_config, error)) {
+			Cerr() << "SweAgentBrokerHost: cannot load settings: " << error << "\n";
+			SetExitCode(1);
+			return;
+		}
+		runtime.SetDefaultSpawnConfig(spawn_config);
+#ifdef PLATFORM_LINUX
+		int my_pid = ::getpid();
+#elif defined(PLATFORM_WIN32)
+		int my_pid = (int)::GetCurrentProcessId();
+#else
+		int my_pid = 0;
+#endif
+		Cout() << "daemon\tsettings\t" << AuthStore::GetSettingsPath() << "\n"
+		       << "daemon\tkey\t" << (AuthStore::IsKeySet(spawn_config) ? "set" : "unset") << "\n"
+		       << "daemon\tmodel\t" << spawn_config.model_name << "\n"
+		       << "daemon\tpid\t" << my_pid << "\n";
+#ifdef PLATFORM_LINUX
+		signal(SIGTERM, sRequestStop);
+		signal(SIGINT, sRequestStop);
+#endif
+	}
 	Vector<AgentSessionInfo> sessions = runtime.List();
 	for(int i = 0; i < sessions.GetCount(); i++)
 		Cout() << "session\t" << sessions[i].id << "\t" << sessions[i].name << "\t"
 		       << sessions[i].status << "\n";
 	Cout() << "READY\n";
-	for(;;)
+#ifdef PLATFORM_WIN32
+	if(daemon)
+		SetConsoleCtrlHandler(sWinCtrlHandler, TRUE); // Ctrl-C/Break/Close map to the SIGTERM path
+#endif
+	for(;;) {
 		Sleep(200);
+#ifdef PLATFORM_LINUX
+		if(g_stop)
+			break;
+#elif defined(PLATFORM_WIN32)
+		if(g_win_stop)
+			break;
+#else
+		continue; // no stop signal on this platform: plain host mode idles forever
+#endif
+	}
+	if(daemon) {
+		// Drain-and-persist: in-flight turns are cancelled, their sessions marked paused
+		// exactly as recovery does, and the catalog hit disk before we report done.
+		runtime.Shutdown();
+		Cout() << "shutdown\tcatalog persisted\n";
+	}
+	else {
+		for(;;)
+			Sleep(200);
+	}
 }

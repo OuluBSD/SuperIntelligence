@@ -385,6 +385,22 @@ public:
 	static bool RequestBroker(const String& socket_path, const ValueMap& request,
 	                          ValueMap& response, String& error);
 	void SetRateLimits(const AgentMessageRateLimits& limits);
+
+	// ---- Task 9 (agent daemons + attach protocol), phase D1 ----
+	// The config the "spawn" broker RPC creates sessions from when the caller passes no
+	// per-call overrides. A daemon installs its AuthStore-loaded settings here at startup;
+	// the catalog keeps ${file:...} indirection only -- never a resolved secret.
+	void SetDefaultSpawnConfig(const AgentConfig& config) { default_spawn_config_ = config; }
+	const AgentConfig& DefaultSpawnConfig() const { return default_spawn_config_; }
+	// Push subscription: sink is called on every state change with one NDJSON line
+	// ({"event":"session",...}; no trailing newline), filtered to `only` when non-empty.
+	// Sinks fire on worker threads and may block -- the runtime serializes them per
+	// subscription, so a slow subscriber delays only itself. Returns the unsubscribe
+	// token (0 on failure).
+	int SubscribeBrokerEvents(std::function<void(const String&)> sink,
+	                          const Vector<String>& only = Vector<String>());
+	void UnsubscribeBrokerEvents(int token);
+
 	void Shutdown();
 
 private:
@@ -405,6 +421,32 @@ private:
 	std::atomic<int> broker_fd_ = -1;
 	std::thread broker_thread_;
 	String broker_takeover_;
+	AgentConfig default_spawn_config_;
+
+	// Broker push subscriptions (task 9 D1). One entry per held "subscribe" connection;
+	// each carries its own write mutex so concurrent Notify calls never interleave a
+	// partial line on the same socket. Guarded by broker_sinks_mutex_.
+	struct BrokerSink {
+		int64 token = 0;
+		Vector<String> only;   // session-id filter; empty = every session
+		std::mutex write_mutex;
+		std::function<void(const String&)> fn;
+	};
+	std::mutex broker_sinks_mutex_;
+	std::vector<std::shared_ptr<BrokerSink>> broker_sinks_;
+	int64 broker_sink_seq_ = 0;
+	// Concurrent broker clients (task 9 D1): a held "subscribe" connection streams events for
+	// as long as the peer watches, so accepting cannot stay serial -- every accepted client is
+	// served on its own thread. Each carries a done flag so finished handlers can be reaped
+	// (and their stacks released) between accepts instead of piling up over the daemon's life.
+	struct BrokerClientConn {
+		std::thread thread;
+		std::shared_ptr<std::atomic<bool>> done;
+	};
+	std::mutex client_conns_mutex_;
+	std::vector<BrokerClientConn> client_conns_;
+	void ReapBrokerClients();
+	void EmitBrokerState(const String& id);
 
 	RuntimeSession* FindLocked(const String& id) const;
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
