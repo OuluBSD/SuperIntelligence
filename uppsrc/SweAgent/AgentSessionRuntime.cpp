@@ -1388,9 +1388,8 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		request.summary = ToolApprovalPolicy::Summary(args);
 		request.directory = Nvl(raw->info.linked_workspace, raw->info.workspace_dir);
 		request.created = Now();
-		raw->approval = request;
-		raw->approval_waiting = true;
-		raw->approval_decision = -1;
+		// Publication waits for the board announcement below: nobody may observe a
+		// pending approval whose journal footprint does not exist yet.
 	}
 	// Task 11 B2 (Seppo decision 2026-12-27: auto-deny conflicts only): opt-in via
 	// SWEAGENT_BOARD_ENFORCE=1, a contested write is denied WITHOUT a popup and the
@@ -1417,6 +1416,15 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 				}
 			}
 		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		// The session may have died while the board was consulted -- publish nothing.
+		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
+			return false;
+		raw->approval = request;
+		raw->approval_waiting = true;
+		raw->approval_decision = -1;
 	}
 	Notify(request.session_id);
 	// Task 9 D3: the raise rides the push channel too, so attached clients learn about the

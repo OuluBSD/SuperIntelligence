@@ -22,8 +22,9 @@
 // no locks beyond the atomic append, git-durable. The board is advisory here:
 // it answers "contested? by whom?", enforcement tiers land in B2+.
 //
-// Not thread-safe across instances by design -- replays are cheap on small
-// journals; long-lived processes may cache and invalidate on file size.
+// Not thread-safe across instances by design. Replays carry a content-keyed parse
+// cache (B3): an unchanged journal costs one read plus a byte-compare, so the consult
+// hot path of a busy swarm stays flat as the journal grows between appends.
 
 struct BoardMessage : Moveable<BoardMessage> {
 	String kind;                // "predict" | "heartbeat" | "commit_ok" | "abandon"
@@ -113,6 +114,11 @@ private:
 	};
 	// Replays the journal into live/unsettled claims plus the full message list.
 	void Replay(Vector<LiveClaim>& claims, Vector<BoardMessage>& out) const;
+	void RefreshCache() const; // content-keyed parse cache over Replay (B3 hardening)
+	// Folds one journal line into claim/message state (shared by Replay and the
+	// cache's grown-tail merge; `index` is the arrival position, order authority).
+	void ApplyLine(const String& line_text, int index,
+	               Vector<LiveClaim>& claims, Vector<BoardMessage>& out) const;
 	static bool Overlaps(const String& a_norm, const String& b_norm);
 	// Splits "path" or "path:L7" / "path:L12-L40" into base + inclusive line window
 	// (missing bounds unbounded); false when no range spec -- base = whole input.
@@ -120,6 +126,20 @@ private:
 
 	String journal_path_;
 	Function<int64()> clock_;
+
+	// B3 long-run hardening: replays cache their parsed state keyed on the journal's
+	// full text -- an unchanged journal costs one read plus a byte-compare instead of
+	// re-parsing every line (the consult hot path of a busy swarm). Content-keyed
+	// rather than size/mtime-keyed because this staged Core exposes neither cleanly;
+	// the read itself stays cheap on page cache. Single-threaded like the rest of the
+	// class (replays already are).
+	struct ReplayCache {
+		String text;
+		bool valid = false;
+		Vector<LiveClaim> claims;
+		Vector<BoardMessage> messages;
+	};
+	mutable ReplayCache cache_;
 };
 
 #endif

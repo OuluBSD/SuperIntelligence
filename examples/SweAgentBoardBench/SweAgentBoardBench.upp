@@ -1,0 +1,11 @@
+description "SweAgent cooperative-vs-container board cost bench (task 11 B3)";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	main.cpp,
+
+mainconfig
+	"" = "";

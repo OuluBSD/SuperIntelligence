@@ -7440,6 +7440,10 @@ static bool RunTest59()
 		int before_free = raises.load();
 		check(runtime.Send(free_id, "write yours", error) && WaitForToolApproval(runtime, free_id, approval),
 		      "an uncontested write still pops the gate");
+		// The approval becomes observable before the WhenToolApproval callback fires
+		// (publish-then-notify ordering), so give the counter a bounded moment to land.
+		for(int settle = 0; settle < 100 && raises.load() < before_free + 1; settle++)
+			Sleep(5);
 		check(raises.load() == before_free + 1 && approval.summary == "other.txt",
 		      "only the contested call skipped the popup");
 		check(runtime.DecideToolApproval(free_id, approval.request_id, AgentToolDecision::APPROVE_ONCE,

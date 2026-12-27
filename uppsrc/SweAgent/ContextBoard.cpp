@@ -160,6 +160,69 @@ bool ContextBoard::Append(BoardMessage& msg, String& error)
 	return true;
 }
 
+void ContextBoard::ApplyLine(const String& line_text, int index,
+                             Vector<LiveClaim>& claims, Vector<BoardMessage>& out) const
+{
+	if(TrimBoth(line_text).IsEmpty())
+		return;
+	Value parsed = ParseJSON(line_text);
+	if(!IsValueMap(parsed))
+		return;
+	BoardMessage msg;
+	try {
+		LoadFromJsonValue(msg, parsed); // shape errors throw; junk lines are skipped
+	}
+	catch(...) {
+		return;
+	}
+	int slot = -1;
+	for(int i = 0; i < claims.GetCount(); i++)
+		if(claims[i].agent == msg.agent && claims[i].area == msg.area) {
+			slot = i;
+			break;
+		}
+	if(msg.kind == "predict") {
+		if(slot >= 0 && claims[slot].op == "read" && msg.op == "write") {
+			// A read prediction upgrading to a write claim: restart the exchange.
+			claims.Remove(slot);
+			slot = -1;
+		}
+		if(slot < 0) {
+			LiveClaim c;
+			c.agent = msg.agent;
+			c.area = msg.area;
+			c.raw_area = msg.area;
+			c.op = msg.op;
+			c.first = index;
+			c.line = index;
+			c.since = msg.created;
+			c.ttl = msg.ttl;
+			c.touch = clone(msg.touch);
+			claims.Add(pick(c));
+		}
+		else {
+			claims[slot].line = index;
+			claims[slot].ttl = msg.ttl;
+			if(!msg.touch.IsEmpty())
+				claims[slot].touch = clone(msg.touch);
+		}
+	}
+	else if(msg.kind == "heartbeat") {
+		if(slot >= 0) {
+			claims[slot].line = index;
+			claims[slot].ttl = msg.ttl;
+			if(!msg.touch.IsEmpty()) // the ledger republishes progress, never erases it
+				claims[slot].touch = clone(msg.touch);
+		}
+		// A heartbeat without a prior claim is ignored: nothing to extend.
+	}
+	else if(msg.kind == "commit_ok" || msg.kind == "abandon") {
+		if(slot >= 0)
+			claims.Remove(slot);
+	}
+	out.Add(pick(msg)); // moved last: claim bookkeeping above reads msg fields
+}
+
 void ContextBoard::Replay(Vector<LiveClaim>& claims, Vector<BoardMessage>& out) const
 {
 	claims.Clear();
@@ -174,75 +237,58 @@ void ContextBoard::Replay(Vector<LiveClaim>& claims, Vector<BoardMessage>& out) 
 		String line_text = nl >= 0 ? text.Mid(start, nl - start) : text.Mid(start);
 		start = nl >= 0 ? nl + 1 : text.GetCount() + 1;
 		index++;
-		if(TrimBoth(line_text).IsEmpty())
-			continue;
-		Value parsed = ParseJSON(line_text);
-		if(!IsValueMap(parsed))
-			continue;
-		BoardMessage msg;
-		try {
-			LoadFromJsonValue(msg, parsed); // shape errors throw; junk lines are skipped
-		}
-		catch(...) {
-			continue;
-		}
-		String key = msg.agent + "\x1f" + msg.area;
-		int slot = -1;
-		for(int i = 0; i < claims.GetCount(); i++)
-			if(claims[i].agent == msg.agent && claims[i].area == msg.area) {
-				slot = i;
-				break;
-			}
-		if(msg.kind == "predict") {
-			if(slot >= 0 && claims[slot].op == "read" && msg.op == "write") {
-				// A read prediction upgrading to a write claim: restart the exchange.
-				claims.Remove(slot);
-				slot = -1;
-			}
-			if(slot < 0) {
-				LiveClaim c;
-				c.agent = msg.agent;
-				c.area = msg.area;
-				c.raw_area = msg.area;
-				c.op = msg.op;
-				c.first = index;
-				c.line = index;
-				c.since = msg.created;
-				c.ttl = msg.ttl;
-				c.touch = clone(msg.touch);
-				claims.Add(pick(c));
-			}
-			else {
-				claims[slot].line = index;
-				claims[slot].ttl = msg.ttl;
-				if(!msg.touch.IsEmpty())
-					claims[slot].touch = clone(msg.touch);
-			}
-		}
-		else if(msg.kind == "heartbeat") {
-			if(slot >= 0) {
-				claims[slot].line = index;
-				claims[slot].ttl = msg.ttl;
-				if(!msg.touch.IsEmpty()) // the ledger republishes progress, never erases it
-					claims[slot].touch = clone(msg.touch);
-			}
-			// A heartbeat without a prior claim is ignored: nothing to extend.
-		}
-		else if(msg.kind == "commit_ok" || msg.kind == "abandon") {
-			if(slot >= 0)
-				claims.Remove(slot);
-		}
-		out.Add(pick(msg)); // moved last: claim bookkeeping above reads msg fields
+		ApplyLine(line_text, index, claims, out);
 	}
+}
+
+// Brings cache_ in line with the journal on disk (B3 hardening). Three cases:
+// unchanged -> nothing to do; GREW (cached text is an exact prefix) -> parse only the
+// new tail and fold it into the cached state, so a busy swarm's append-then-consult
+// cycle costs one line per step instead of re-parsing everything (the announce path
+// was quadratic without this); anything else (rewrite/prune, foreign truncate) ->
+// full replay. Content comparisons rather than size/mtime because this staged Core
+// exposes neither cleanly, and byte-compare stays cheap.
+void ContextBoard::RefreshCache() const
+{
+	String text = LoadFile(journal_path_);
+	if(text.IsVoid())
+		text.Clear(); // absent journal == empty one
+	if(cache_.valid && cache_.text == text)
+		return;
+	if(cache_.valid && text.GetCount() > cache_.text.GetCount() &&
+	   text.Left(cache_.text.GetCount()) == cache_.text) {
+		int index = cache_.messages.GetCount(); // arrival numbering continues seamlessly
+		int start = cache_.text.GetCount();     // journals always end in '\n' (Append/Prune)
+		while(start <= text.GetCount()) {
+			int nl = text.Find("\n", start);
+			String line_text = nl >= 0 ? text.Mid(start, nl - start) : text.Mid(start);
+			start = nl >= 0 ? nl + 1 : text.GetCount() + 1;
+			index++;
+			ApplyLine(line_text, index, cache_.claims, cache_.messages);
+		}
+		cache_.text = text;
+		return;
+	}
+	Vector<LiveClaim> claims;
+	Vector<BoardMessage> messages;
+	Replay(claims, messages);
+	cache_.claims.Clear();
+	cache_.messages.Clear();
+	for(int i = 0; i < claims.GetCount(); i++)
+		cache_.claims.Add(pick(claims[i]));
+	for(int i = 0; i < messages.GetCount(); i++)
+		cache_.messages.Add(pick(messages[i]));
+	cache_.text = text;
+	cache_.valid = true;
 }
 
 ContextBoard::Verdict ContextBoard::Consult(const String& agent, const String& area,
                                             const String& op, String& error) const
 {
 	error.Clear();
-	Vector<LiveClaim> claims;
-	Vector<BoardMessage> all;
-	Replay(claims, all);
+	RefreshCache();
+	const Vector<LiveClaim>& claims = cache_.claims;
+	const Vector<BoardMessage>& all = cache_.messages;
 	String target = NormalizeArea(area);
 	if(target.IsEmpty()) {
 		error = "consult needs a non-empty area";
@@ -359,9 +405,8 @@ bool ContextBoard::Release(const String& agent, const String& area, bool committ
 int ContextBoard::AreaEpoch(const String& area) const
 {
 	String target = NormalizeArea(area);
-	Vector<BoardMessage> all;
-	Vector<LiveClaim> ignore;
-	Replay(ignore, all);
+	RefreshCache();
+	const Vector<BoardMessage>& all = cache_.messages;
 	int epoch = 1;
 	for(const BoardMessage& m : all)
 		if((m.kind == "commit_ok" || m.kind == "abandon") && Overlaps(m.area, target))
@@ -376,6 +421,8 @@ bool ContextBoard::TokenFresh(const String& area, int token_at_claim) const
 
 Vector<BoardMessage> ContextBoard::Journal() const
 {
+	// Deliberately not cache-served: it hands back copies and cache entries are
+	// move-only; callers here are reports/tests, never hot paths.
 	Vector<BoardMessage> all;
 	Vector<LiveClaim> ignore;
 	Replay(ignore, all);
@@ -385,9 +432,8 @@ Vector<BoardMessage> ContextBoard::Journal() const
 int ContextBoard::Prune(int64 before, String& error)
 {
 	error.Clear();
-	Vector<BoardMessage> all;
-	Vector<LiveClaim> ignore;
-	Replay(ignore, all);
+	RefreshCache();
+	const Vector<BoardMessage>& all = cache_.messages;
 	if(all.IsEmpty())
 		return 0;
 	// Mark droppable indices: every line of a settled exchange whose terminal is older
