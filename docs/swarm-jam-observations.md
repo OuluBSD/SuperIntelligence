@@ -86,6 +86,27 @@ Findings from this round:
 14. Gamma spontaneously used `todo_write`×2 to structure its own review — the planning role shaped
     its tool behavior without being told. Small evidence that rank-prompting changes agent shape.
 
+## Observability upgrade (2026-12-28, mid-G2, on Seppo's request)
+
+New unified signal paths so "what's happening" is one filtered stream instead of scattered files:
+
+1. **git post-receive hook** on origin/jam.git → `logs/pushes.jsonl` (author/ref/SHA per push).
+2. **swarm-jam-events.py** (`uppsrc/SweAgentBrokerHost/`) merges four sources into
+   `logs/events.jsonl` with a cursor (incremental, rerunnable): session catalogs from every
+   agent clone (gens/tokens/tool-histogram), shared-Plans memory record changes (claims/status —
+   the cross-agent signals), plus board journal + swarm mailbox tails once agents start writing
+   them. Read side filters: `show --tail N --kind K --agent A --since E`.
+3. **Already available, unused yet**: the broker's `subscribe <ids|all>` NDJSON channel streams
+   live transcript/approval/usage events — but only for DAEMON-hosted sessions. One-shot CLI runs
+   are embedded, so their catalogs are the source until we move agent work onto daemons+TUIs
+   (natural for G3/G4, and the ManagerApp realtime monitor lane consumes this same feed).
+
+Mid-G2 evidence the streams catch immediately: **finding #12 overturned** — with SWEAGENT_PLANS_ROOT
+shared, agents DID use memory: beta saved "beta-claim-verify-harness", alpha ran memory_search and
+found it. Cross-agent claim coordination via shared Plans root works unassisted. And both G2
+sessions show 39 gens (~630k / ~495k tokens) despite max_steps=20 settings — either the cap isn't
+enforced in one-shot flows or the agents loop productively; needs verification as finding #15.
+
 ### Observation plan going forward
 
 - Read every `logs/<agent>/daemon.*.log` after each agent work phase; grep FAILED/TODO/refusals.
