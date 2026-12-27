@@ -87,6 +87,20 @@ if [ ! -f "$JAM_ROOT/tooling/roms/Kickstart_1.3.rom" ] && [ -r "$ROM_ZIP" ]; the
 	say "Kickstart 1.2/1.3 extracted into tooling/roms (group-read, never repo-bound)"
 fi
 
+# --- 6b. G1 finding #9: the CLI resolves the API key from <passwd-home>/openrouter-apikey.txt
+# when settings.yaml carries an empty api_key -- each account needs its own owner-only copy.
+if [ -r "$HOME/openrouter-apikey.txt" ]; then
+	for a in "${AGENTS[@]}"; do
+		home=$(getent passwd "$a" | cut -d: -f6)
+		if [ ! -f "$home/openrouter-apikey.txt" ]; then
+			sudo cp "$HOME/openrouter-apikey.txt" "$home/openrouter-apikey.txt"
+			sudo chown "$a:$a" "$home/openrouter-apikey.txt"
+			sudo chmod 600 "$home/openrouter-apikey.txt"
+			say "API key staged for $a (owner-only)"
+		fi
+	done
+fi
+
 # --- 7. Ground rules file at the root (the agents read this first, humans too) ---
 cat <<'EOF' | sudo tee "$JAM_ROOT/README.md" >/dev/null
 # Swarm Jam sandbox root
