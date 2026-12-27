@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Task 14 G0/G1: boot one SweAgentBrokerHost daemon per agent account, in shared-group
+# mode so supervisor monitoring (TUI attach, log reads, socket probes) works without
+# root. Logs rotate per launch under the sandbox logs tree -- keep them all; the
+# observation mission reads every one. Run from Seppo's account (wheel sudo).
+set -eu
+JAM_ROOT="/home/sblo/swarmjam"
+BIN="$REPO_DIR/bin/SweAgentBrokerHost"
+BIN="${SWEAGENT_BROKER_HOST:-$HOME/OuluBSD/SuperIntelligence/bin/SweAgentBrokerHost}"
+
+for a in swarm-alpha swarm-beta swarm-gamma; do
+	log="$JAM_ROOT/logs/$a/daemon.$(date +%s).log"
+	# Each daemon writes its catalog + socket into that agent's own runtime dir;
+	# SWEAGENT_BROKER_GROUP_ACCESS=1 makes the wire group-readable for supervision.
+	sudo -u "$a" env SWEAGENT_BROKER_GROUP_ACCESS=1 \
+		nohup "$BIN" "$JAM_ROOT/runtime/$a/sessions.json" --daemon >"$log" 2>&1 &
+	echo "daemon for $a -> log $log"
+done
+sleep 2
+for a in swarm-alpha swarm-beta swarm-gamma; do
+	sock="$JAM_ROOT/runtime/$a/agent-runtime/sessions.sock"
+	if sg swarm-coders -c "test -S $sock"; then
+		echo "OK: $a socket present and group-visible"
+	else
+		echo "MISSING: $a did not create $sock (check $JAM_ROOT/logs/$a/)" >&2
+	fi
+done

@@ -2399,7 +2399,11 @@ void AgentSessionRuntime::StartBroker()
 	if(directory.IsEmpty() || broker_path_.GetCount() >= (int)sizeof(sockaddr_un::sun_path))
 		return;
 	RealizeDirectory(directory);
-	::chmod(~directory, 0700);
+	// Private by default; SWEAGENT_BROKER_GROUP_ACCESS=1 widens dir/socket to group rwx/rw
+	// so a supervisor account sharing the agents' group can watch sockets live (task 14 G0:
+	// agents wear real accounts, their overseer must not be locked out of the wire).
+	bool share_access = GetEnv("SWEAGENT_BROKER_GROUP_ACCESS") == "1";
+	::chmod(~directory, share_access ? 0770 : 0700);
 	struct stat st;
 	if(::lstat(~broker_path_, &st) == 0) {
 		if(!S_ISSOCK(st.st_mode) || st.st_uid != ::getuid())
@@ -2429,11 +2433,23 @@ void AgentSessionRuntime::StartBroker()
 	memset(&address, 0, sizeof(address));
 	address.sun_family = AF_UNIX;
 	strncpy(address.sun_path, ~broker_path_, sizeof(address.sun_path) - 1);
-	if(::bind(fd, (sockaddr*)&address, sizeof(address)) != 0 || ::chmod(~broker_path_, 0600) != 0 ||
-	   ::listen(fd, 16) != 0) {
+	if(::bind(fd, (sockaddr*)&address, sizeof(address)) != 0 ||
+	   ::chmod(~broker_path_, share_access ? 0660 : 0600) != 0 || ::listen(fd, 16) != 0) {
 		::close(fd);
 		::unlink(~broker_path_);
 		return;
+	}
+	// Socket inodes do NOT pick up a setgid directory's group on Linux -- in shared mode
+	// align the socket's group with the runtime directory's so supervisor accounts in the
+	// same group can actually connect (found during task 14 G0 provisioning).
+	if(share_access) {
+		struct stat dirstat;
+		if(::lstat(~directory, &dirstat) == 0) {
+			// By-path chown, NOT fchown-on-fd: measured on Linux (task 14 G0), fchown on a
+			// pre-listen AF_UNIX fd reports success yet leaves the inode's group untouched;
+			// chown through the path applies correctly.
+			::chown(~broker_path_, -1, dirstat.st_gid);
+		}
 	}
 	broker_stop_.store(false);
 	broker_fd_.store(fd);
