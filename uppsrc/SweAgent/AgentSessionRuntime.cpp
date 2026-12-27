@@ -2800,6 +2800,14 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 			                                (AgentToolDecision)decision, error);
 		}
 	}
+	else if(command == "approve_message") {
+		// Per-message release of a held pending message (task 13). Dispatched host-locally like
+		// every other verb -- ApprovePending's remote refusal guards client-side proxies only --
+		// so review clients get the same selective path the in-process GUI has. Bulk resume keeps
+		// its recovered-state drain per Seppo's 2026-12-27 ruling; this verb adds choice, not rule.
+		ok = runtime.ApprovePending(AsString(args["id"]), AsString(args["message_id"]),
+		                            sWantBool(args, "override_limit", false), error);
+	}
 	else if(command == "takeover") {
 		ok = true;
 		response.Add("message", "releasing");
