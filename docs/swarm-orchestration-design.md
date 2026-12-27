@@ -210,3 +210,32 @@ attributed-message layer on top, not a second forum store; (b) "separate backend
 onto the shipped per-worker `SweAgentBrokerHost --daemon` instances, since the TUI's attach mode
 already speaks exactly that protocol; (c) sub-agent nesting ships capped by the same budget
 envelope recursively rather than as an open-ended hierarchy.
+
+## O2 execution rulings (Seppo, 2026-12-27, mid-phase)
+
+- **Worker-send channel: file-based swarm mailbox + broker relay "you got mail" signal.** Shipped
+  as `SwarmMailbox` (append-only JSONL under `<PlansRoot>/.sweagent-swarm/mail.jsonl`, board-journal
+  discipline, per-consumer cursors so restarts never redeliver) plus the `swarm_message` agent tool
+  whose sender identity is pinned to the dispatching session's id — no parameter can speak for
+  another identity. Delivery stamps the recorded sender below the content layer via
+  `IWorkerTransport::PushAs`, so the anti-spoofing invariant survives the file bus. SI 9deb3bd..78556f3.
+  FLAGGED FOLLOW-UP: the broker-side push signal accelerating delivery below tick latency (daemon
+  tail + wake), per the ruling's relay half.
+- **TUI board/manager visibility belongs to the ManagerApp lane, not a bespoke SweAgentTui panel.**
+  SweAgentTui inherits ManagerApp features; there is no frozen/mature base to combine into two
+  surfaces yet, so O2 ships no TUI panel. These notes steer the future glue code: a Ctrl-P palette
+  option opening the manager-app view with the board, or a board popup window — or both. A realtime
+  monitor WITH FILTERS is a hard requirement when it lands (task 12 coordinates the ManagerApp side).
+
+## O2 status (landed 2026-12-27)
+
+O2a mailbox semantics (`9deb3bd`): retrying mailboxes, undeliverable surfacing, `WhenUndeliverable`.
+O2b board agent tools (`d7b5066`): `board_consult` / `board_claim` / `board_release` in the standard
+tool set; identity via dispatch context. O2c board-aware scheduling (`7e18372`): item→area derivation
+("areas:" marker, else path-like tokens, else none), Consult-gated assignment with deferral, and the
+`board_consults`/`board_deferrals` tripwire telemetry. O2d supervisor nudges (`62a6433`): interval
+nudges over the mailboxes; CronScheduler tools stay unregistered until a runtime executor exists.
+O2e swarm mailbox (`78556f3`): above. Demo Test61–Test65 cover all five (49 checks total); Tests 58/60
+remain green. REMAINING flags carried into O3 discussion: broker-relay delivery signal, cron executor
+(worker-owned nudges), sub-agent spawn trigger (tagged-mail → orchestrator-spawned child inheriting a
+shrunken budget slice), and the dual-run/proof work itself.
