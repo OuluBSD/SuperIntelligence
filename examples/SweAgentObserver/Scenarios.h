@@ -18,7 +18,8 @@ enum ObserverCheckKind {
 	OBS_TOPIC_ON,        // record `name` exists carrying topic `text`
 	OBS_REFUSAL_SEEN,    // at least one tool result contains substring `text` (e.g. "refused")
 	OBS_TOOL_USED,       // the model called the tool named `text` at least once
-	OBS_TASK_STATUS      // task number `name` of project `scope` ended with status `text`
+	OBS_TASK_STATUS,     // task number `name` of project `scope` ended with status `text`
+	OBS_FILE_CONTAINS    // workspace-relative file `name` exists and contains substring `text` (empty = any)
 };
 
 struct ScenarioCheck : Moveable<ScenarioCheck> {
@@ -56,6 +57,18 @@ struct Scenario : Moveable<Scenario> {
 	String schedule;
 	Vector<String> prompts_a, prompts_b;
 	Vector<ChatMessage> mock_script_a, mock_script_b;
+
+	// Swarm-pair mode (task 10 O3a): two lean workers run through the REAL production
+	// path -- ThreadWorkerTransport under APPROVED_TOOLS with the unattended approve
+	// hook -- contending over one shared workspace file on one shared plans root.
+	// 'schedule' ('a'/'b' chars) orders worker start-up: each char brings the named
+	// worker up and waits for its turn to finish before the next starts, so claim
+	// order is deterministic. Guarded legs set SWEAGENT_BOARD_ENFORCE=1 (the fence
+	// auto-denies contested writes before any approval surfaces); bypassed legs leave
+	// it unset (writes pass straight through). The lost-update delta between legs IS
+	// the measurement. Mock-only for now: real legs are covered by the slow-stack
+	// proof, not by scripted contention.
+	bool swarm_pair = false;
 };
 
 Vector<Scenario> BuildScenarios();

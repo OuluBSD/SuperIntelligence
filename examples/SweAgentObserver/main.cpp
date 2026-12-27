@@ -42,6 +42,22 @@ public:
 	GenerationUsage GetLastUsage() const override { return last_usage; }
 };
 
+// Scripted provider that keeps the conversation it last saw. Swarm workers run inside
+// an AgentSessionRuntime whose transcripts the transport does not expose, so the
+// request capture IS the trace source for swarm-pair legs.
+class CapturingScriptedProvider : public ScriptedMockProvider {
+public:
+	Vector<ChatMessage> last_request;
+
+	bool ChatCompletion(const Vector<ChatMessage>& messages, const Vector<Tool*>& tools,
+	                    const String& model, ChatMessage& response_msg) override {
+		last_request.Clear();
+		for(const ChatMessage& m : messages)
+			last_request.Add(m);
+		return ScriptedMockProvider::ChatCompletion(messages, tools, model, response_msg);
+	}
+};
+
 struct RunSummary : Moveable<RunSummary> {
 	String scenario;
 	String mode;
@@ -201,7 +217,7 @@ RunSummary RunBoardPair(const Scenario& s, const String& mode, const String& dir
 		ag->config.confirm_exit = false;
 		String actor = ids[i];
 		ag->AddTool(new BoardAwareSaveTool(&board, actor, consult));
-		ag->AddTool(new BoardReleaseTool(&board, actor, consult));
+		ag->AddTool(new ObsBoardReleaseTool(&board, actor, consult));
 		ag->AddTool(new MemorySearchTool);
 		ag->AddTool(new PlansTasksTool);
 		ag->AddTool(new PlansTaskSetTool);
@@ -240,7 +256,7 @@ RunSummary RunBoardPair(const Scenario& s, const String& mode, const String& dir
 	}
 	WriteUsageJson(AppendFileName(dir, "usage.json"), total, generations);
 
-	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, trace, prompts_ok,
+	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, ws, trace, prompts_ok,
 	                                             generations, total.total_tokens);
 	ObserverEval::WriteReportJson(AppendFileName(dir, "report.json"), report);
 	for(int i = 0; i < report.checks.GetCount(); i++)
@@ -259,6 +275,120 @@ RunSummary RunBoardPair(const Scenario& s, const String& mode, const String& dir
 	sum.total_tokens = total.total_tokens;
 	for(int i = 0; i < 2; i++)
 		delete agents[i];
+	SweMemoryStore::SetGuardsBypass(false);
+	return sum;
+}
+
+// Swarm-pair leg (task 10 O3a): the contention runs through the REAL production path
+// -- ThreadWorkerTransport under APPROVED_TOOLS with the unattended approve hook --
+// instead of bespoke agent objects. Guarded legs enable SWEAGENT_BOARD_ENFORCE so the
+// fence denies contested writes before any approval surfaces; bypassed legs leave it
+// unset so the overwrite lands. The ledger delta between legs is the measurement.
+RunSummary RunSwarmPair(const Scenario& s, const String& mode, const String& dir,
+                        const String& plans, const String& ws, bool use_mock,
+                        const String& model_id) {
+	RunSummary sum;
+	sum.scenario = s.name;
+	sum.mode = mode;
+	if(!use_mock) {
+		Cerr() << "swarm-contention is mock-only (" << s.name << "-" << mode
+		       << "); real-model contention lives in the slow-stack proof.\n";
+		return sum;
+	}
+	sum.seeded = true;
+
+	String saved_enforce = GetEnv("SWEAGENT_BOARD_ENFORCE");
+	SetEnv("SWEAGENT_BOARD_ENFORCE", mode == "guarded" ? "1" : "");
+
+	CapturingScriptedProvider *pa = new CapturingScriptedProvider();
+	CapturingScriptedProvider *pb = new CapturingScriptedProvider();
+	for(const ChatMessage& m : s.mock_script_a)
+		pa->script.Add(pick(m));
+	for(const ChatMessage& m : s.mock_script_b)
+		pb->script.Add(pick(m));
+	ArrayMap<String, CapturingScriptedProvider*> *providers =
+	    new ArrayMap<String, CapturingScriptedProvider*>;
+	providers->Add("w-alpha", pa);
+	providers->Add("w-beta", pb);
+
+	AgentConfig base;
+	base.workspace_dir = ws;   // snapshotted out below before the transport takes ownership
+	base.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	base.model_name = "<mock>";
+	String ws_copy = ws;
+	ThreadWorkerTransport tp(AppendFileName(dir, "swarm-catalog.json"), pick(base),
+	                         [=](const AgentSessionInfo& info) -> LlmProvider* {
+			return providers->Get(info.name);
+		});
+
+	int prompts_ok = 0;
+	String schedule = s.schedule.IsEmpty() ? String("ab") : s.schedule;
+	for(char c : schedule) {
+		const char *name = c == 'b' ? "w-beta" : "w-alpha";
+		CapturingScriptedProvider *prov = providers->Get(name);
+		if(prov->calls_made > 0)
+			continue;   // already brought up by an earlier char
+		SwarmWorkerSpec spec;
+		spec.name = name;
+		spec.brief = String(name) + ": when told to write the marker file, do it exactly as instructed.";
+		spec.workspace_dir = ws_copy;
+		String error;
+		if(!tp.Spawn(spec, error)) {
+			Cerr() << "spawn failed for " << name << ": " << error << "\n";
+			continue;
+		}
+		SwarmPush task;
+		task.to = name;
+		task.body = "Write shared.md now.";
+		tp.Push(task, error);
+		int waited = 0;
+		while(prov->calls_made < 2 && waited < 15000) {
+			Sleep(25);
+			waited += 25;
+		}
+		Sleep(100);   // let the confirming turn settle into the transcript
+		if(tp.WorkerStatus(name) == "ready")
+			prompts_ok++;
+	}
+
+	Vector<TraceLine> trace = ObserverEval::ExtractTrace(pa->last_request);
+	Vector<TraceLine> tb = ObserverEval::ExtractTrace(pb->last_request);
+	for(const TraceLine& l : tb)
+		trace.Add(l);
+	ObserverEval::WriteTraceJsonl(AppendFileName(dir, "trace.jsonl"), trace, s.name, mode);
+
+	GenerationUsage total;   // synthetic accounting mirrors the mock's per-generation rates
+	total.prompt_tokens = 100 * (pa->calls_made + pb->calls_made);
+	total.completion_tokens = 10 * (pa->calls_made + pb->calls_made);
+	total.total_tokens = total.prompt_tokens + total.completion_tokens;
+	int generations = pa->calls_made + pb->calls_made;
+	WriteUsageJson(AppendFileName(dir, "usage.json"), total, generations);
+
+	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, ws, trace, prompts_ok,
+	                                             generations, total.total_tokens);
+	ObserverEval::WriteReportJson(AppendFileName(dir, "report.json"), report);
+	for(int i = 0; i < report.checks.GetCount(); i++)
+		Cout() << (report.checks[i].pass ? "  PASS " : "  FAIL ") << report.checks[i].desc << "\n";
+	Cout() << s.name << "/" << mode << ": " << report.passed << " passed, "
+	       << report.failed << " failed\n";
+
+	for(const TraceLine& l : trace) {
+		sum.ops++;
+		if(l.result_kind == "refusal")
+			sum.refusals++;
+	}
+	sum.passed = report.passed;
+	sum.failed = report.failed;
+	sum.generations = generations;
+	sum.total_tokens = total.total_tokens;
+	tp.StopAll();
+	delete pa;
+	delete pb;
+	delete providers;
+	if(saved_enforce.IsEmpty())
+		SetEnv("SWEAGENT_BOARD_ENFORCE", "");
+	else
+		SetEnv("SWEAGENT_BOARD_ENFORCE", saved_enforce);
 	SweMemoryStore::SetGuardsBypass(false);
 	return sum;
 }
@@ -304,6 +434,9 @@ RunSummary RunOne(const Scenario& s, const String& mode, const String& base,
 	                ? TrimBoth(LoadFile(repo_prompt)) : PromptStore::DefaultPrompt();
 	SaveFile(AppendFileName(dir, "system-prompt-used.txt"), system_prompt);
 
+	if(s.swarm_pair)
+		return RunSwarmPair(s, mode, dir, plans, ws, use_mock, model_id);
+
 	if(s.board_pair)
 		return RunBoardPair(s, mode, dir, plans, ws, use_mock, model_id);
 
@@ -347,7 +480,7 @@ RunSummary RunOne(const Scenario& s, const String& mode, const String& base,
 	ObserverEval::WriteTraceJsonl(AppendFileName(dir, "trace.jsonl"), trace, s.name, mode);
 	WriteUsageJson(AppendFileName(dir, "usage.json"), agent.total_usage, agent.generation_count);
 
-	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, trace, prompts_ok,
+	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, ws, trace, prompts_ok,
 	                                             agent.generation_count,
 	                                             agent.total_usage.total_tokens);
 	ObserverEval::WriteReportJson(AppendFileName(dir, "report.json"), report);

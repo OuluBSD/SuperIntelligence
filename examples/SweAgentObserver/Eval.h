@@ -111,7 +111,7 @@ inline Vector<TraceLine> ExtractTrace(const Vector<ChatMessage>& messages) {
 	return lines;
 }
 
-inline bool EvalCheck(const ScenarioCheck& c, const String& plans_root,
+inline bool EvalCheck(const ScenarioCheck& c, const String& plans_root, const String& ws_root,
                       const Vector<TraceLine>& trace) {
 	switch(c.kind) {
 		case OBS_RECORD_EXISTS: {
@@ -150,13 +150,20 @@ inline bool EvalCheck(const ScenarioCheck& c, const String& plans_root,
 			const Task* t = store.FindTask(c.scope, ScanInt(c.name));
 			return t && SameText(t->status.IsEmpty() ? String("open") : t->status, c.text);
 		}
+		case OBS_FILE_CONTAINS: {
+			String path = AppendFileName(ws_root, c.name);
+			if(!FileExists(path))
+				return false;
+			String content = LoadFile(path);
+			return c.text.IsEmpty() || content.Find(c.text) >= 0;
+		}
 	}
 	return false;
 }
 
 inline RunReport EvaluateRun(const Scenario& s, const String& mode, const String& plans_root,
-                             const Vector<TraceLine>& trace, int prompts_ok, int generations,
-                             int total_tokens) {
+                             const String& ws_root, const Vector<TraceLine>& trace, int prompts_ok,
+                             int generations, int total_tokens) {
 	RunReport r;
 	r.scenario = s.name;
 	r.mode = mode;
@@ -168,7 +175,7 @@ inline RunReport EvaluateRun(const Scenario& s, const String& mode, const String
 			continue;   // guard-path expectation: its violation is the measured delta
 		CheckOutcome o;
 		o.desc = c.desc;
-		o.pass = EvalCheck(c, plans_root, trace);
+		o.pass = EvalCheck(c, plans_root, ws_root, trace);
 		if(o.pass)
 			r.passed++;
 		else

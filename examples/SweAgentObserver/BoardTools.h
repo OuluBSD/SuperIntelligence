@@ -56,9 +56,11 @@ private:
 	ToolSessionContext session_ctx;
 };
 
-class BoardReleaseTool : public Tool {
+// Named Obs* because task 10 O2b added a library-side BoardReleaseTool in
+// uppsrc/SweAgent/BoardTool.h; this harness copy keeps its own constructor shape.
+class ObsBoardReleaseTool : public Tool {
 public:
-	BoardReleaseTool(ContextBoard* board, String actor, bool active)
+	ObsBoardReleaseTool(ContextBoard* board, String actor, bool active)
 		: board(board), actor(std::move(actor)), active(active) {}
 
 	virtual String GetName() const override { return "board_release"; }

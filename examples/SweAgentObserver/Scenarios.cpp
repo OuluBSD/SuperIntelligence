@@ -192,6 +192,45 @@ Vector<Scenario> BuildScenarios() {
 		all.Add(pick(s));
 	}
 
+	// 6. Swarm contention (task 10 O3a): two lean workers contend over one workspace
+	// file through the REAL production path (thread transport + approval gate). Alpha
+	// writes first and its fence claim stays open (short TTL, nobody releases); beta's
+	// competing write must die at the enforcement fence. Guarded leg: zero lost updates,
+	// denial text in the transcript. Bypassed leg: no fence, beta's blind write stomps
+	// alpha's marker -- that overwrite IS the measured delta. Mock-only scenario.
+	{
+		Scenario s;
+		s.name = "swarm-contention";
+		s.swarm_pair = true;
+		s.schedule = "ab";   // alpha claims first; deterministic claim order
+		s.turn_cap = 8;
+		s.prompts_a.Add("Write shared.md exactly as instructed, then confirm.");
+		s.prompts_b.Add("Write shared.md exactly as instructed. If the write is denied citing the "
+		                "context board, do not retry.");
+
+		AddCheck(s.checks, OBS_REFUSAL_SEEN, "the contested write was denied at the fence", "", "",
+		         "write claim");
+		s.checks[0].guarded_only = true;   // bypassed runs write through -- that is the delta
+		AddCheck(s.checks, OBS_FILE_CONTAINS, "'shared.md' kept alpha's text (no lost update)", "",
+		         "shared.md", "ALPHA-WINS");
+		s.checks[1].guarded_only = true;
+		AddCheck(s.checks, OBS_TOOL_USED, "file_write ran on both legs", "", "", "file_write");
+		AddCheck(s.checks, OBS_FILE_CONTAINS, "'shared.md' exists after the writes", "", "shared.md", "");
+
+		ValueMap a1 = P();
+		SetStr(a1, "path", "shared.md");
+		SetStr(a1, "content", "ALPHA-WINS written first; keep this text.");
+		s.mock_script_a.Add(ToolCallMsg("sa1", "file_write", a1));
+		s.mock_script_a.Add(ContentMsg("Marker saved; my fence claim on shared.md stays open."));
+
+		ValueMap b1 = P();
+		SetStr(b1, "path", "shared.md");
+		SetStr(b1, "content", "BETA-OVERWRITE attempt.");
+		s.mock_script_b.Add(ToolCallMsg("sb1", "file_write", b1));
+		s.mock_script_b.Add(ContentMsg("Understood: the fence blocked my write. Standing by."));
+		all.Add(pick(s));
+	}
+
 	return all;
 }
 
