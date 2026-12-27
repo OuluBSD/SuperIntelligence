@@ -9,6 +9,7 @@ static ToolSessionContext SessionContextForConfig(const AgentConfig& config)
 	ToolSessionContext ctx;
 	ctx.project_tag = config.project_tag;
 	ctx.hide_personal = config.hide_personal_memory;
+	ctx.session_id = config.session_id;
 	return ctx;
 }
 

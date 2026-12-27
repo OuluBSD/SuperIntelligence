@@ -277,6 +277,11 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		agent.AddTool(new ListDirTool);
 		agent.AddTool(new PlansTasksTool);
 		agent.AddTool(new PlansTaskSetTool);
+		// Task 10 O2b: the context board joins the standard set so swarm workers can
+		// consult/claim/release areas themselves (pull end of the push/pull duality).
+		agent.AddTool(new BoardConsultTool);
+		agent.AddTool(new BoardClaimTool);
+		agent.AddTool(new BoardReleaseTool);
 		// The shared Plans memory scopes join the standard set so sessions can
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);

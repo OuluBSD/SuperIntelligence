@@ -31,6 +31,8 @@ file
 	MemoryTool.cpp,
 	ContextBoard.h,
 	ContextBoard.cpp,
+	BoardTool.h,
+	BoardTool.cpp,
 	PromptStore.h,
 	PromptStore.cpp,
 	PlansTool.h,

@@ -7809,12 +7809,151 @@ static bool RunTest61()
 	return success;
 }
 
+static bool RunTest62()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 62: board agent tools (task 10 O2b)             ===\n";
+	Cout() << "========================================================\n";
+	String saved_root = GetEnv("SWEAGENT_PLANS_ROOT");
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_boardtool_test_" + SessionStore::GenerateId());
+	SetEnv("SWEAGENT_PLANS_ROOT", root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+	auto args_of = [](const char *key, const char *value) {
+		ValueMap m;
+		m.Add(String(key), Value(String(value)));
+		return m;
+	};
+	auto with_extra = [](ValueMap base, const char *key, const char *value) {
+		base.Add(String(key), Value(String(value)));
+		return base;
+	};
+
+	BoardConsultTool consult;
+	BoardClaimTool claim;
+	BoardReleaseTool release;
+	consult.session_ctx.session_id = "consultant";
+	claim.session_ctx.session_id = "worker-alpha";
+	release.session_ctx.session_id = "worker-alpha";
+
+	// Fresh board: nothing held anywhere.
+	{
+		Value out = consult.Execute(args_of("area", "src/main.cpp"), "");
+		String s = AsString(out);
+		check(s.Find("PROCEED") >= 0 && s.Find("No live claims") >= 0,
+		      "a fresh area consults clean");
+	}
+
+	// Alpha claims; beta's write-view yields naming the holder; beta's own claim
+	// settles itself.
+	{
+		Value out = claim.Execute(with_extra(args_of("area", "src/main.cpp"), "ttl", "120"), "");
+		String s = AsString(out);
+		check(s.Find("PROCEED") >= 0 && s.Find("you hold 'src/main.cpp'") >= 0,
+		      "the first claim proceeds and names the held area");
+		check(s.Find("fencing epoch") >= 0, "the claim carries the fencing epoch to re-check later");
+
+		BoardConsultTool beta_view;
+		beta_view.session_ctx.session_id = "worker-beta";
+		Value vout = beta_view.Execute(
+			with_extra(args_of("area", "src/main.cpp"), "op", "write"), "");
+		String v = AsString(vout);
+		check(v.Find("YIELD") >= 0 && v.Find("worker-alpha") >= 0,
+		      "a foreign write-view yields and names the holder");
+
+		BoardClaimTool beta_claim;
+		beta_claim.session_ctx.session_id = "worker-beta";
+		Value bout = beta_claim.Execute(args_of("area", "src/main.cpp"), "");
+		check(AsString(bout).Find("YIELD") >= 0, "beta's competing claim yields too");
+	}
+
+	// The yielded attempt leaves no lingering fence: alpha still holds after it.
+	{
+		BoardConsultTool beta_view;
+		beta_view.session_ctx.session_id = "worker-beta";
+		Value vout = beta_view.Execute(args_of("area", "src/main.cpp"), "");
+		check(AsString(vout).Find("Contended") >= 0 || AsString(vout).Find("PROCEED") >= 0,
+		      "reads never fence -- beta still sees a contended-but-proceeding view");
+	}
+
+	// Alpha commits; the area frees for the next writer. Touch lines ride the ledger.
+	{
+		Value rout = release.Execute(args_of("area", "src/main.cpp"), "");
+		check(AsString(rout).Find("commit_ok") >= 0, "the release settles as commit_ok");
+
+		BoardClaimTool gamma;
+		gamma.session_ctx.session_id = "worker-gamma";
+		Value gout = gamma.Execute(
+			with_extra(with_extra(args_of("area", "docs/readme.md"), "touch", "docs/readme.md:L1-L9"),
+			           "ttl", "60"),
+			"");
+		check(AsString(gout).Find("PROCEED") >= 0, "a released area is claimable by the next writer");
+
+		BoardConsultTool beta_view;
+		beta_view.session_ctx.session_id = "worker-beta";
+		Value vout = beta_view.Execute(
+			with_extra(args_of("area", "docs/readme.md"), "op", "write"), "");
+		String v = AsString(vout);
+		check(v.Find("YIELD") >= 0 && v.Find("docs/readme.md:L1-L9") >= 0,
+		      "the consulted view shows the holder's published touch lines");
+
+		ValueMap abandon_args;
+		abandon_args.Add("area", Value(String("docs/readme.md")));
+		abandon_args.Add("outcome", Value(String("abandon")));
+		release.session_ctx.session_id = "worker-gamma";
+		Value ab = release.Execute(abandon_args, "");
+		check(AsString(ab).Find("abandon") >= 0, "an abandon settlement reads as untouched");
+	}
+
+	// Identity discipline: no session id and no explicit agent -> a loud error.
+	{
+		BoardClaimTool anon;
+		Value out = anon.Execute(args_of("area", "anywhere"), "");
+		check(AsString(out).Find("Error") >= 0 && AsString(out).Find("identity") >= 0,
+		      "an unidentifiable caller is refused loudly");
+	}
+
+	// The journal really exists under the Plans root and prunes cleanly.
+	{
+		String journal = AppendFileName(AppendFileName(root, ".sweagent-board"), "board.jsonl");
+		check(FileExists(journal), "the board journal landed under the Plans root");
+		ContextBoard board(root);
+		Vector<BoardMessage> journal_lines = board.Journal();
+		check(journal_lines.GetCount() >= 5, "every exchange appended its lines");
+		String prune_error;
+		int pruned = board.Prune(board.Now() + 10, prune_error);
+		check(prune_error.IsEmpty() && pruned == journal_lines.GetCount(),
+		      "a future prune drops the whole settled journal");
+	}
+
+	if(saved_root.IsEmpty())
+		SetEnv("SWEAGENT_PLANS_ROOT", "");
+	else
+		SetEnv("SWEAGENT_PLANS_ROOT", saved_root);
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 62 PASSED (board agent tools O2b)\n" : "Task 62 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 62) {
+			bool success = RunTest62();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 61) {
 			bool success = RunTest61();
 			SetExitCode(success ? 0 : 1);
@@ -8097,6 +8236,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest59()) all_ok = false;
 		if(!RunTest60()) all_ok = false;
 		if(!RunTest61()) all_ok = false;
+		if(!RunTest62()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

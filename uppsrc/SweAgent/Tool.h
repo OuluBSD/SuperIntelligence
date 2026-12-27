@@ -7,6 +7,7 @@
 struct ToolSessionContext : Moveable<ToolSessionContext> {
 	String project_tag;           // the thread's #project tag (raw text, may be empty)
 	bool   hide_personal = false;  // mirrors AgentConfig.hide_personal_memory
+	String session_id;            // dispatching session's id (board tools sign with it)
 };
 
 class Tool : public Moveable<Tool> {

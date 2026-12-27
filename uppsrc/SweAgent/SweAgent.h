@@ -23,6 +23,7 @@ NAMESPACE_UPP
 #include "Skills.h"
 #include "MemoryTool.h"
 #include "ContextBoard.h"
+#include "BoardTool.h"
 #include "PromptStore.h"
 #include "PlansTool.h"
 #include "WebSearch.h"
