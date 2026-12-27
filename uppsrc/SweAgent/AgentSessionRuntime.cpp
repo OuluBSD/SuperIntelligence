@@ -74,12 +74,39 @@ static String ResolveBrokerSocketPath(const String& catalog_path)
 
 AgentSessionRuntime::AgentSessionRuntime(
 	const String& catalog_path, Function<LlmProvider*(const AgentSessionInfo&)> provider_factory,
-	AgentSessionToolPolicy tool_policy, AgentSessionTextStreamPolicy stream_policy)
+	AgentSessionToolPolicy tool_policy, AgentSessionTextStreamPolicy stream_policy,
+	bool attach_remote)
 	: catalog_path_(catalog_path.IsEmpty() ? ConfigFile("neutral_agent_sessions.json") : catalog_path),
 	  broker_path_(ResolveBrokerSocketPath(catalog_path_)),
 	  tool_policy_(tool_policy), stream_policy_(stream_policy)
 {
 	WhenProvider = pick(provider_factory);
+	if(attach_remote) {
+#ifdef PLATFORM_LINUX
+		// Probe the path a hosting instance would have bound (task 9 D2 attach decision,
+		// Seppo Q1): a live owner answers server_info and this instance becomes a client --
+		// no listener binds, the catalog stays untouched here, operations ride the verbs.
+		ValueMap request;
+		request.Add("command", Value(String("server_info")));
+		ValueMap response;
+		String error;
+		if(RequestBroker(broker_path_, request, response, error)) {
+			remote_ = true;
+			Value pid = response["pid"];
+			if(pid.Is<int>() || pid.Is<double>())
+				remote_pid_ = (int)pid;
+			remote_alive_.store(true);
+			attach_thread_ = std::thread([this] { RunAttachSubscription(); });
+			return;
+		}
+		// Nobody home: fall through to the normal embedded startup (which takes the path over
+		// through the takeover ladder when a stale owner left it behind). Callers can ask the
+		// example layer to spawn a daemon first; attachment itself never spawns.
+		attach_note_ = "no session daemon answered; running embedded";
+#else
+		attach_note_ = "attach needs the POSIX socket transport; running embedded";
+#endif
+	}
 	StartBroker();
 	bool loaded = broker_ready_ && Load();
 	if(!loaded && broker_ready_) {
@@ -93,6 +120,61 @@ AgentSessionRuntime::AgentSessionRuntime(
 AgentSessionRuntime::~AgentSessionRuntime()
 {
 	Shutdown();
+}
+
+// One JSON-line RPC round trip to the broker owner. The wire helper already bounds connect,
+// send and reply reads, so a wedged daemon fails fast instead of parking the caller.
+bool AgentSessionRuntime::RemoteCall(ValueMap& request, ValueMap& response, String& error) const
+{
+	error.Clear();
+	if(shutting_down_) {
+		error = "session runtime is shutting down";
+		return false;
+	}
+	bool ok = RequestBroker(broker_path_, request, response, error);
+	if(ok && AsString(response["ok"]) != "true") {
+		Value message = response["message"];
+		error = message.Is<void>()
+		          ? String("the session broker refused the request")
+		          : AsString(message);
+		ok = false;
+	}
+	if(!ok)
+		remote_alive_.store(false);
+	else
+		remote_alive_.store(true);
+	return ok;
+}
+
+bool AgentSessionRuntime::RemoteSimple(const char* command, const String& id, String& error) const
+{
+	ValueMap request;
+	request.Add("command", Value(String(command)));
+	request.Add("id", Value(id));
+	ValueMap response;
+	return RemoteCall(request, response, error);
+}
+
+bool AgentSessionRuntime::RemoteKeyVal(const char* command, const String& id, const char* key,
+                                       const String& value, String& error) const
+{
+	ValueMap request;
+	request.Add("command", Value(String(command)));
+	request.Add("id", Value(id));
+	request.Add(key, Value(value));
+	ValueMap response;
+	return RemoteCall(request, response, error);
+}
+
+bool AgentSessionRuntime::RemoteBoolKey(const char* command, const String& id, const char* key,
+                                        bool value, String& error) const
+{
+	ValueMap request;
+	request.Add("command", Value(String(command)));
+	request.Add("id", Value(id));
+	request.Add(key, Value(value));
+	ValueMap response;
+	return RemoteCall(request, response, error);
 }
 
 void AgentMessageRateLimiter::Prune(int64 now)
@@ -231,6 +313,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 			}
 			if(WhenStream)
 				WhenStream(event);
+			RelayStreamEvent(event); // task 9 D2: same delta over the broker to attached clients
 		};
 	};
 	if(stream_policy_ != AgentSessionTextStreamPolicy::NON_STREAMING)
@@ -289,8 +372,86 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	return session;
 }
 
+// Tolerant inverse of sAddSessionJson for the remote backend: an older daemon build that
+// predates a field simply leaves it at the struct default instead of failing the reply.
+static String sJsonStr(const ValueMap& m, const char* key, const String& fallback = String())
+{
+	Value v = m[key];
+	return v.Is<void>() ? fallback : AsString(v);
+}
+
+static int sJsonInt(const ValueMap& m, const char* key, int fallback = 0)
+{
+	Value v = m[key];
+	if(v.Is<double>() || v.Is<int>())
+		return (int)v;
+	return fallback;
+}
+
+static bool sJsonBool(const ValueMap& m, const char* key, bool fallback = false)
+{
+	Value v = m[key];
+	if(v.Is<bool>())
+		return (bool)v;
+	if(v.Is<String>())
+		return AsString(v) == "true";
+	return fallback;
+}
+
+static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
+{
+	info.id = sJsonStr(m, "id");
+	info.name = sJsonStr(m, "name");
+	info.status = sJsonStr(m, "status", "paused");
+	info.project = sJsonStr(m, "project");
+	info.model_name = sJsonStr(m, "model_name");
+	info.workspace_dir = sJsonStr(m, "workspace_dir");
+	info.linked_workspace = sJsonStr(m, "linked_workspace");
+	info.updated = sJsonInt(m, "updated");
+	info.modified = sJsonInt(m, "modified");
+	info.created = sJsonInt(m, "created");
+	info.needs_review = sJsonBool(m, "needs_review");
+	info.pinned = sJsonBool(m, "pinned");
+	info.pin_order = sJsonInt(m, "pin_order");
+	info.archived = sJsonBool(m, "archived");
+	info.thinking_effort = sJsonInt(m, "thinking_effort");
+	info.approval_mode = sJsonStr(m, "approval_mode", "confirm");
+	info.agent_mode = sJsonStr(m, "agent_mode", "code");
+	info.provider_endpoint = sJsonStr(m, "provider_endpoint");
+	info.last_error = sJsonStr(m, "last_error");
+	info.usage_report = sJsonStr(m, "usage_report");
+	info.accessed = sJsonInt(m, "accessed");
+	info.max_steps = sJsonInt(m, "max_steps", 20);
+	info.shell_timeout_secs = sJsonInt(m, "shell_timeout_secs", 45);
+	info.pending_messages.Clear();
+	if(IsValueArray(m["pending"])) {
+		ValueArray pending = m["pending"];
+		for(int i = 0; i < pending.GetCount(); i++) {
+			if(!IsValueMap(pending[i]))
+				continue;
+			AgentPendingMessage message;
+			ValueMap pm(pending[i]);
+			message.id = sJsonStr(pm, "id");
+			message.sender = sJsonStr(pm, "sender");
+			message.text = sJsonStr(pm, "text");
+			message.created = sJsonInt(pm, "created");
+			message.rate_limited = sJsonBool(pm, "rate_limited");
+			message.needs_review = sJsonBool(pm, "needs_review");
+			info.pending_messages.Add(message);
+		}
+	}
+	info.view.Clear();
+	if(IsValueMap(m["view"])) {
+		ValueMap view = m["view"];
+		for(int i = 0; i < view.GetCount(); i++)
+			info.view.Add(AsString(view.GetKey(i)), AsString(view[i]));
+	}
+}
+
 bool AgentSessionRuntime::Load()
 {
+	if(remote_)
+		return true; // an attached instance holds no local catalog
 	if(!FileExists(catalog_path_))
 		return true;
 	String content = LoadFile(catalog_path_);
@@ -324,6 +485,27 @@ bool AgentSessionRuntime::Load()
 
 bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, String& id, String& error)
 {
+	if(remote_) {
+		// spawn: the daemon applies its AuthStore-loaded defaults underneath these overrides.
+		ValueMap request;
+		request.Add("command", Value(String("spawn")));
+		request.Add("name", Value(name));
+		if(!config.workspace_dir.IsEmpty())
+			request.Add("workspace_dir", Value(config.workspace_dir));
+		if(!config.provider_endpoint.IsEmpty())
+			request.Add("provider_endpoint", Value(config.provider_endpoint));
+		if(!config.model_name.IsEmpty())
+			request.Add("model_name", Value(config.model_name));
+		if(!config.api_key.IsEmpty())
+			request.Add("api_key", Value(config.api_key));
+		request.Add("thinking_effort", Value(config.thinking_effort));
+		ValueMap response;
+		if(RemoteCall(request, response, error)) {
+			id = AsString(response["id"]);
+			return !id.IsEmpty();
+		}
+		return false;
+	}
 	if(!broker_ready_) {
 		error = "local agent-message broker is unavailable or another Playground owns it" +
 		        (broker_takeover_.IsEmpty() ? String() : " (" + broker_takeover_ + ")");
@@ -388,6 +570,10 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 bool AgentSessionRuntime::Import(const String& name, const String& session_id, const AgentConfig& config,
 	                            String& id, String& error)
 {
+	if(remote_) {
+		error = "import is an embedded-mode operation";
+		return false;
+	}
 	if(!broker_ready_) {
 		error = "local agent-message broker is unavailable or another Playground owns it" +
 		        (broker_takeover_.IsEmpty() ? String() : " (" + broker_takeover_ + ")");
@@ -455,6 +641,15 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 bool AgentSessionRuntime::Send(const String& id, const String& text, String& error)
 {
 	String message = TrimBoth(text);
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("send_message")));
+		request.Add("id", Value(id));
+		request.Add("text", Value(text));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
 	if(message.IsEmpty()) {
 		error = "message is empty";
 		return false;
@@ -536,6 +731,11 @@ bool AgentSessionRuntime::SendFrom(const String& sender_id, const String& recipi
 	                               const String& request_id)
 {
 	String message = TrimBoth(text);
+	if(remote_) {
+	error = "agent-to-agent messaging stays inside the owning process";
+	return false;
+	}
+	
 	waits_for_approval = false;
 	if(message.IsEmpty() || message.GetCount() > 16 * 1024) {
 		error = message.IsEmpty() ? "message is empty" : "message exceeds 16 KiB";
@@ -625,6 +825,11 @@ bool AgentSessionRuntime::ApprovePending(const String& recipient_id, const Strin
 	                                    bool override_limit, String& error)
 {
 	RuntimeSession* recipient;
+	if(remote_) {
+	error = "message approval stays inside the owning process";
+	return false;
+	}
+	
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		recipient = FindLocked(recipient_id);
@@ -696,20 +901,32 @@ bool AgentSessionRuntime::ApprovePending(const String& recipient_id, const Strin
 
 void AgentSessionRuntime::SetRateLimits(const AgentMessageRateLimits& limits)
 {
+	if(remote_) {
+	return; // rate limits belong to the owning process
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	
 	rate_limiter_.SetLimits(limits);
 	SaveCatalogLocked();
 }
 
 AgentMessageRateLimits AgentSessionRuntime::GetRateLimits() const
 {
+	if(remote_) {
+	return AgentMessageRateLimits(); // defaults; the daemon enforces its own
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	
 	return rate_limiter_.GetLimits();
 }
 
 bool AgentSessionRuntime::Pause(const String& id, String& error)
 {
 	RuntimeSession* session;
+	if(remote_) {
+	return RemoteSimple("pause", id, error);
+	}
+	
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		session = FindLocked(id);
@@ -738,6 +955,10 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 bool AgentSessionRuntime::Resume(const String& id, bool approve_pending, String& error)
 {
 	RuntimeSession* session;
+	if(remote_) {
+	return RemoteBoolKey("resume", id, "approve_pending", approve_pending, error);
+	}
+	
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		session = FindLocked(id);
@@ -787,6 +1008,10 @@ bool AgentSessionRuntime::Resume(const String& id, bool approve_pending, String&
 bool AgentSessionRuntime::SetModel(const String& id, const String& model, String& error)
 {
 	String selected = TrimBoth(model);
+	if(remote_) {
+	return RemoteKeyVal("set_model", id, "model", model, error);
+	}
+	
 	if(selected.IsEmpty()) {
 		error = "model name is required";
 		return false;
@@ -819,6 +1044,14 @@ bool AgentSessionRuntime::SetModel(const String& id, const String& model, String
 
 bool AgentSessionRuntime::SetThinkingEffort(const String& id, int effort, String& error)
 {
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("set_thinking_effort")));
+		request.Add("id", Value(id));
+		request.Add("effort", Value(effort));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
 	if(effort < 0 || effort > 3) {
 		error = "thinking effort must be 0 (model default), 1 (low), 2 (medium) or 3 (high)";
 		return false;
@@ -857,6 +1090,10 @@ bool AgentSessionRuntime::SetThinkingEffort(const String& id, int effort, String
 bool AgentSessionRuntime::SetApprovalMode(const String& id, const String& mode, String& error)
 {
 	String selected = TrimBoth(mode);
+	if(remote_) {
+	return RemoteKeyVal("set_approval_mode", id, "mode", mode, error);
+	}
+	
 	if(selected.IsEmpty()) {
 		error = "approval mode is required";
 		return false;
@@ -895,6 +1132,15 @@ bool AgentSessionRuntime::IsAgentMode(const String& mode)
 
 bool AgentSessionRuntime::SetViewState(const String& id, const String& key, const String& value, String& error)
 {
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("view_state")));
+		request.Add("id", Value(id));
+		request.Add("key", Value(key));
+		request.Add("value", Value(value));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
 	if(key.IsEmpty()) {
 		error = "empty view state key";
 		return false;
@@ -923,6 +1169,10 @@ bool AgentSessionRuntime::SetViewState(const String& id, const String& key, cons
 bool AgentSessionRuntime::SetAgentMode(const String& id, const String& mode, String& error)
 {
 	String selected = ToLower(TrimBoth(mode));
+	if(remote_) {
+	return RemoteKeyVal("set_agent_mode", id, "mode", mode, error);
+	}
+	
 	if(!IsAgentMode(selected)) {
 		error = "unknown agent mode '" + mode + "' (code, ask, debug, orchestrator or plan)";
 		return false;
@@ -996,12 +1246,29 @@ bool AgentSessionRuntime::QueueJob(const String& id, int job, const String& text
 
 bool AgentSessionRuntime::Compact(const String& id, String& error, const String& instructions)
 {
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("compact")));
+		request.Add("id", Value(id));
+		request.Add("instructions", Value(instructions));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
 	return QueueJob(id, JOB_COMPACT, instructions, error);
 }
 
 bool AgentSessionRuntime::RunShell(const String& id, const String& command, String& error)
 {
 	String cmd = TrimBoth(command);
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("run_shell")));
+		request.Add("id", Value(id));
+		request.Add("command_text", Value(command));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
 	if(cmd.IsEmpty()) {
 		error = "the command is empty";
 		return false;
@@ -1011,6 +1278,27 @@ bool AgentSessionRuntime::RunShell(const String& id, const String& command, Stri
 
 bool AgentSessionRuntime::GetToolApproval(const String& id, AgentToolApproval& approval) const
 {
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("approvals")));
+		request.Add("id", Value(id));
+		ValueMap response;
+		if(!RemoteCall(request, response, error))
+			return false;
+		if(!sJsonBool(response, "pending"))
+			return false;
+		if(!IsValueMap(response["approval"]))
+			return false;
+		ValueMap entry(response["approval"]);
+		approval.request_id = sJsonStr(entry, "request_id");
+		approval.tool = sJsonStr(entry, "tool");
+		approval.arguments = sJsonStr(entry, "arguments");
+		approval.summary = sJsonStr(entry, "summary");
+		approval.directory = sJsonStr(entry, "directory");
+		approval.created = sJsonInt(entry, "created");
+		return true;
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	RuntimeSession* session = FindLocked(id);
 	if(!session || !session->approval_waiting || session->approval_decision >= 0)
@@ -1023,6 +1311,16 @@ bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& req
                                              AgentToolDecision decision, String& error)
 {
 	RuntimeSession* session;
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("approve")));
+		request.Add("id", Value(id));
+		request.Add("request_id", Value(request_id));
+		request.Add("decision", Value((int)decision));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		session = FindLocked(id);
@@ -1169,12 +1467,24 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			}
 			if(WhenStream)
 				WhenStream(terminal);
+			RelayStreamEvent(terminal); // task 9 D2: turn terminal state rides the same relay
 		}
 	}
 }
 
 bool AgentSessionRuntime::GetInfo(const String& id, AgentSessionInfo& info) const
 {
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("info")));
+		request.Add("id", Value(id));
+		ValueMap response;
+		if(!RemoteCall(request, response, error))
+			return false;
+		sReadSessionJson(response, info);
+		return true;
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	RuntimeSession* session = FindLocked(id);
 	if(!session)
@@ -1185,6 +1495,32 @@ bool AgentSessionRuntime::GetInfo(const String& id, AgentSessionInfo& info) cons
 
 bool AgentSessionRuntime::GetConversation(const String& id, Conversation& conversation) const
 {
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("transcript")));
+		request.Add("id", Value(id));
+		ValueMap response;
+		if(!RemoteCall(request, response, error))
+			return false;
+		Value snapshot = response["conversation"];
+		if(snapshot.Is<void>()) {
+			error = "the session broker predates full transcript snapshots";
+			return false;
+		}
+		try {
+			LoadFromJsonValue(conversation, snapshot); // void-returning; shape errors throw
+		}
+		catch(const ValueTypeError&) {
+			error = "unreadable transcript snapshot";
+			return false;
+		}
+		catch(const JsonizeError&) {
+			error = "unreadable transcript snapshot";
+			return false;
+		}
+		return true;
+	}
 	std::lock_guard<std::mutex> lock(mutex_);
 	RuntimeSession* session = FindLocked(id);
 	if(!session)
@@ -1197,6 +1533,25 @@ bool AgentSessionRuntime::GetConversation(const String& id, Conversation& conver
 Vector<AgentSessionInfo> AgentSessionRuntime::List(bool include_archived) const
 {
 	Vector<AgentSessionInfo> list;
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("list")));
+		request.Add("include_archived", Value(include_archived));
+		ValueMap response;
+		if(!RemoteCall(request, response, error) || !IsValueArray(response["sessions"]))
+			return list;
+		ValueArray sessions = response["sessions"];
+		for(int i = 0; i < sessions.GetCount(); i++) {
+			if(!IsValueMap(sessions[i]))
+				continue;
+			AgentSessionInfo info;
+			sReadSessionJson(ValueMap(sessions[i]), info);
+			list.Add(info);
+		}
+		return list;
+	}
+
 	std::lock_guard<std::mutex> lock(mutex_);
 	for(const auto& session : sessions_)
 		if(include_archived || !session->info.archived)
@@ -1230,6 +1585,10 @@ bool AgentSessionRuntime::SetArchivedLocked(const String& id, bool archived, Str
 bool AgentSessionRuntime::Archive(const String& id, String& error)
 {
 	{
+	if(remote_) {
+	return RemoteSimple("archive", id, error);
+	}
+	
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(!SetArchivedLocked(id, true, error))
 			return false;
@@ -1241,6 +1600,10 @@ bool AgentSessionRuntime::Archive(const String& id, String& error)
 bool AgentSessionRuntime::Restore(const String& id, String& error)
 {
 	{
+	if(remote_) {
+	return RemoteSimple("restore", id, error);
+	}
+	
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(!SetArchivedLocked(id, false, error))
 			return false;
@@ -1252,6 +1615,10 @@ bool AgentSessionRuntime::Restore(const String& id, String& error)
 bool AgentSessionRuntime::SetPinned(const String& id, bool pinned, String& error)
 {
 	{
+	if(remote_) {
+	return RemoteBoolKey("pin", id, "pinned", pinned, error);
+	}
+	
 		std::lock_guard<std::mutex> lock(mutex_);
 		RuntimeSession* session = FindLocked(id);
 		if(!session) {
@@ -1284,6 +1651,10 @@ bool AgentSessionRuntime::SetPinned(const String& id, bool pinned, String& error
 bool AgentSessionRuntime::Rename(const String& id, const String& name, String& error)
 {
 	String clean = TrimBoth(name);
+	if(remote_) {
+	return RemoteKeyVal("rename", id, "name", name, error);
+	}
+	
 	if(clean.IsEmpty()) {
 		error = "a session name is required";
 		return false;
@@ -1331,6 +1702,10 @@ bool AgentSessionRuntime::Rename(const String& id, const String& name, String& e
 bool AgentSessionRuntime::SetProject(const String& id, const String& project, String& error)
 {
 	String clean = TrimBoth(project);
+	if(remote_) {
+	return RemoteKeyVal("tag", id, "tag", project, error);
+	}
+	
 	for(wchar c : clean.ToWString())
 		if(c < 32 || c == 127) {
 			error = "a project tag cannot contain control characters";
@@ -1376,6 +1751,10 @@ bool AgentSessionRuntime::SetProject(const String& id, const String& project, St
 bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
 {
 	String folder;
+	if(remote_) {
+	return RemoteKeyVal("link_workspace", id, "path", path, error);
+	}
+	
 	if(!TrimBoth(path).IsEmpty()) {
 		folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
 		while(folder.GetCount() > 1 && folder.EndsWith("/"))
@@ -1435,6 +1814,10 @@ static String SessionFilePath(const String& workspace_dir, const String& id)
 bool AgentSessionRuntime::Delete(const String& id, String& error)
 {
 	std::unique_ptr<RuntimeSession> removed;
+	if(remote_) {
+	return RemoteSimple("delete", id, error);
+	}
+	
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(shutting_down_) {
@@ -1486,6 +1869,10 @@ bool AgentSessionRuntime::Delete(const String& id, String& error)
 bool AgentSessionRuntime::Move(const String& id, const String& path, String& error)
 {
 	String folder = NormalizePath(ExpandHomePath(TrimBoth(path)));
+	if(remote_) {
+	return RemoteKeyVal("move", id, "folder", path, error);
+	}
+	
 	while(folder.GetCount() > 1 && folder.EndsWith("/"))
 		folder.Trim(folder.GetCount() - 1);
 	if(TrimBoth(path).IsEmpty() || !DirectoryExists(folder)) {
@@ -1559,6 +1946,10 @@ bool AgentSessionRuntime::Move(const String& id, const String& path, String& err
 bool AgentSessionRuntime::MarkAccessed(const String& id, String& error)
 {
 	{
+	if(remote_) {
+	return RemoteSimple("mark_accessed", id, error);
+	}
+	
 		std::lock_guard<std::mutex> lock(mutex_);
 		RuntimeSession* session = FindLocked(id);
 		if(!session) {
@@ -1579,7 +1970,11 @@ bool AgentSessionRuntime::MarkAccessed(const String& id, String& error)
 
 void AgentSessionRuntime::SetClock(Function<int64()> clock)
 {
+	if(remote_) {
+	return; // the owning process keeps its own clock
+	}
 	std::lock_guard<std::mutex> lock(clock_mutex_);
+	
 	clock_ = pick(clock);
 }
 
@@ -1592,6 +1987,17 @@ int64 AgentSessionRuntime::Now() const
 void AgentSessionRuntime::Shutdown()
 {
 	std::vector<RuntimeSession*> sessions;
+	if(remote_) {
+		// Detaching never touches the daemon: the sessions outlive this UI by design.
+		attach_stop_.store(true);
+		if(attach_thread_.joinable())
+			attach_thread_.join();
+		// No subscription runs anymore, so liveness reads false -- IsBrokerReady promises
+		// "reachable right now", and a detached client is not attached.
+		remote_alive_.store(false);
+		return;
+	}
+
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(shutting_down_)
@@ -2178,7 +2584,10 @@ enum AgentBrokerCommandAction {
 	AGENT_BROKER_COMMAND_SUBSCRIBE   // task 9 D1: hold the connection, stream events
 };
 
-// The session snapshot shared by the "info" verb and every push event payload.
+// The session snapshot shared by the "info"/"list" verbs and every push event payload.
+// Keys only ever get added (ManagerApp treats these shapes as contracts); a client that
+// ignores unknown fields rides along. api_key_reference stays OFF the wire on purpose --
+// attached clients never need it and ${file:...} references deserve no extra exposure.
 static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
 {
 	m.Add("event", Value(String("session")));
@@ -2200,6 +2609,30 @@ static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
 	m.Add("approval_mode", Value(info.approval_mode));
 	m.Add("agent_mode", Value(info.agent_mode));
 	m.Add("pending_messages", Value(info.pending_messages.GetCount()));
+	// D2 attach surface: everything a forwarding TUI reads off an AgentSessionInfo copy.
+	m.Add("provider_endpoint", Value(info.provider_endpoint));
+	m.Add("last_error", Value(info.last_error));
+	m.Add("usage_report", Value(info.usage_report));
+	m.Add("accessed", Value((int)info.accessed));
+	m.Add("max_steps", Value(info.max_steps));
+	m.Add("shell_timeout_secs", Value(info.shell_timeout_secs));
+	ValueArray pending;
+	for(const AgentPendingMessage& message : info.pending_messages) {
+		ValueMap entry;
+		entry.Add("id", Value(message.id));
+		entry.Add("sender", Value(message.sender));
+		entry.Add("text", Value(message.text));
+		entry.Add("created", Value((int)message.created));
+		entry.Add("rate_limited", Value(message.rate_limited));
+		entry.Add("needs_review", Value(message.needs_review));
+		pending.Add(entry);
+	}
+	m.Add("pending", pending);
+	ValueMap view_json;
+	const Vector<String>& view_keys = info.view.GetKeys();
+	for(int i = 0; i < view_keys.GetCount(); i++)
+		view_json.Add(view_keys[i], Value(info.view[i]));
+	m.Add("view", view_json);
 }
 
 static bool sWantBool(const ValueMap& args, const char* key, bool fallback)
@@ -2223,11 +2656,9 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 	bool subscribe = false;
 	if(command == "list") {
 		ValueArray list;
-		for(const AgentSessionInfo& info : runtime.List()) {
+		for(const AgentSessionInfo& info : runtime.List(sWantBool(args, "include_archived", true))) {
 			ValueMap entry;
-			entry.Add("id", info.id);
-			entry.Add("name", info.name);
-			entry.Add("status", info.status);
+			sAddSessionJson(info, entry);
 			list.Add(entry);
 		}
 		response.Add("sessions", list);
@@ -2238,6 +2669,55 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		ok = runtime.SendFrom(args["sender"], args["recipient"], args["text"], waits, error,
 		                      args["request_id"]);
 		response.Add("status", waits ? "waiting_for_approval" : "queued");
+	}
+	// The TUI's composer Send (one session, plain text) -- kept separate from the agent-to-agent
+	// "send" above so neither wire contract moves.
+	else if(command == "send_message") {
+		ok = runtime.Send(AsString(args["id"]), AsString(args["text"]), error);
+	}
+	else if(command == "archive") {
+		ok = runtime.Archive(AsString(args["id"]), error);
+	}
+	else if(command == "restore") {
+		ok = runtime.Restore(AsString(args["id"]), error);
+	}
+	else if(command == "compact") {
+		ok = runtime.Compact(AsString(args["id"]), error, TrimBoth(AsString(args["instructions"])));
+	}
+	else if(command == "run_shell") {
+		// The shell text rides "command_text": the protocol's own "command" field names the verb.
+		ok = runtime.RunShell(AsString(args["id"]), AsString(args["command_text"]), error);
+	}
+	else if(command == "approvals") {
+		// Read-only view of the tool call this session waits on (APPROVED_TOOLS). ok stays true
+		// with "pending": false when nothing waits -- absence is a normal state, not an error.
+		AgentToolApproval approval;
+		if(runtime.GetToolApproval(AsString(args["id"]), approval)) {
+			ValueMap entry;
+			entry.Add("request_id", Value(approval.request_id));
+			entry.Add("tool", Value(approval.tool));
+			entry.Add("arguments", Value(approval.arguments));
+			entry.Add("summary", Value(approval.summary));
+			entry.Add("directory", Value(approval.directory));
+			entry.Add("created", Value((int)approval.created));
+			response.Add("pending", true);
+			response.Add("approval", entry);
+		}
+		else {
+			response.Add("pending", false);
+		}
+		ok = true;
+	}
+	else if(command == "approve") {
+		// Decision as the enum int (ApprovalPolicy.h): DENY / APPROVE_ONCE / APPROVE_FOR_SESSION.
+		int decision = sJsonInt(args, "decision", 0);
+		if(decision < 0 || decision > 2) {
+			error = "unknown approval decision";
+		}
+		else {
+			ok = runtime.DecideToolApproval(AsString(args["id"]), AsString(args["request_id"]),
+			                                (AgentToolDecision)decision, error);
+		}
 	}
 	else if(command == "takeover") {
 		ok = true;
@@ -2267,6 +2747,11 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 			String api_key = TrimBoth(AsString(args["api_key"]));
 			if(!api_key.IsEmpty())
 				config.api_key = api_key;
+			Value effort = args["thinking_effort"];
+			if(!effort.Is<void>()) {
+				int e = (effort.Is<double>() || effort.Is<int>()) ? (int)effort : config.thinking_effort;
+				config.thinking_effort = e < 0 ? 0 : (e > 3 ? 3 : e);
+			}
 			String id;
 			ok = runtime.Create(name, config, id, error);
 			if(ok)
@@ -2344,6 +2829,11 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 			}
 			response.Add("messages", messages);
 			response.Add("count", Value(messages.GetCount()));
+			// Full-fidelity snapshot for attached clients: the whole Conversation through its
+			// Jsonize (reasoning, tool calls, usage, branches, local messages), so the remote
+			// backend never has to hand-rebuild fields. messages/count above stay for the D1
+			// contract and quick counting.
+			response.Add("conversation", StoreAsJsonValue(conversation));
 			ok = true;
 		}
 	}
@@ -2353,6 +2843,21 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		ok = true;
 		response.Add("subscribed", true);
 		subscribe = true;
+	}
+	else if(command == "server_info") {
+		// Identity of the process owning this broker: attach-mode clients print it in the
+		// footer ("attached to the session broker of PID n"), ManagerApp's watching view can
+		// correlate. Read-only, works on any runtime-hosting process (daemon, TUI, test host).
+#ifdef PLATFORM_LINUX
+		response.Add("pid", Value((int)::getpid()));
+#elif defined(PLATFORM_WIN32)
+		response.Add("pid", Value((int)::GetCurrentProcessId()));
+#else
+		response.Add("pid", Value(0));
+#endif
+		response.Add("broker_path", Value(runtime.GetBrokerPath()));
+		response.Add("sessions", Value(runtime.List().GetCount()));
+		ok = true;
 	}
 	else
 		error = "unknown command";
@@ -2708,6 +3213,30 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 #endif
 }
 
+// Task 9 D2 attach support: the path-resolution rule shared with instances that would bind,
+// and a bounded server_info probe. Any transport-level success counts as alive (an older
+// daemon answers "unknown command" without a pid -- that still reads as PID 0, so a caller
+// spawning its own daemon takes the stale path over through the takeover ladder).
+String AgentSessionRuntime::ResolveBrokerPathFor(const String& catalog_path)
+{
+	return ResolveBrokerSocketPath(catalog_path.IsEmpty() ? ConfigFile("neutral_agent_sessions.json")
+	                                                      : catalog_path);
+}
+
+int AgentSessionRuntime::ProbeDaemon()
+{
+	ValueMap request;
+	request.Add("command", Value(String("server_info")));
+	ValueMap response;
+	String error;
+	if(!RequestBroker(ResolveBrokerPathFor(String()), request, response, error))
+		return 0;
+	Value pid = response["pid"];
+	if(pid.Is<int>() || pid.Is<double>())
+		return (int)pid;
+	return 0;
+}
+
 bool AgentSessionRuntime::SaveCatalogLocked()
 {
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_WIN32)
@@ -2799,41 +3328,143 @@ void AgentSessionRuntime::EmitBrokerState(const String& id)
 		ValueMap gone;
 		gone.Add("event", Value(String("session_gone")));
 		gone.Add("id", Value(id));
-		String line = AsJSON(Value(gone));
-		for(auto& sink : sinks) {
-			std::lock_guard<std::mutex> write_lock(sink->write_mutex);
-			sink->fn(line);
-		}
+		DispatchSinkLines(AsJSON(Value(gone)), id);
 		return;
 	}
 	ValueMap payload;
-	payload.Add("event", Value(String("session")));
-	payload.Add("id", Value(info.id));
-	payload.Add("name", Value(info.name));
-	payload.Add("status", Value(info.status));
-	payload.Add("project", Value(info.project));
-	payload.Add("model_name", Value(info.model_name));
-	payload.Add("workspace_dir", Value(info.workspace_dir));
-	payload.Add("linked_workspace", Value(info.linked_workspace));
-	payload.Add("updated", Value((int)info.updated));
-	payload.Add("modified", Value((int)info.modified));
-	payload.Add("needs_review", Value(info.needs_review));
-	payload.Add("pinned", Value(info.pinned));
-	payload.Add("pin_order", Value(info.pin_order));
-	payload.Add("archived", Value(info.archived));
-	payload.Add("pending_messages", Value(info.pending_messages.GetCount()));
+	sAddSessionJson(info, payload);
 	String line = AsJSON(Value(payload));
+	DispatchSinkLines(line, id);
+}
+
+// One NDJSON line to every interested subscriber, filtered against their "only" list
+// (empty filter = everything). Session-state and stream relays both ride this; each sink
+// serializes its own writes so concurrent emitters never interleave a partial line.
+void AgentSessionRuntime::DispatchSinkLines(const String& line, const String& session_id)
+{
+	std::vector<std::shared_ptr<BrokerSink>> sinks;
+	{
+		std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+		sinks = broker_sinks_;
+	}
 	for(auto& sink : sinks) {
 		if(!sink->only.IsEmpty()) {
 			bool matched = false;
 			for(int i = 0; i < sink->only.GetCount(); i++)
-				if(sink->only[i] == id) { matched = true; break; }
+				if(sink->only[i] == session_id) { matched = true; break; }
 			if(!matched)
 				continue;
 		}
 		std::lock_guard<std::mutex> write_lock(sink->write_mutex);
 		sink->fn(line);
 	}
+}
+
+// Task 9 D2: generation deltas cross the process boundary too, so an attached TUI keeps its
+// live rendering instead of redrawing at turn end. Same worker-thread contract as WhenStream
+// itself; no sinks registered (the common embedded case) costs one mutex round and nothing else.
+void AgentSessionRuntime::RelayStreamEvent(const AgentSessionStreamEvent& event)
+{
+	{
+		std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+		if(broker_sinks_.empty())
+			return;
+	}
+	ValueMap payload;
+	payload.Add("event", Value(String("stream")));
+	payload.Add("id", Value(event.session_id));
+	payload.Add("turn", Value(event.turn_id));
+	payload.Add("sequence", Value((int)event.sequence));
+	payload.Add("kind", Value((int)event.kind));
+	if(!event.text.IsEmpty())
+		payload.Add("text", Value(event.text));
+	if(!event.error.IsEmpty())
+		payload.Add("error", Value(event.error));
+	DispatchSinkLines(AsJSON(Value(payload)), event.session_id);
+}
+
+// Task 9 D2 attach mode: hold one subscribe connection to the owning process and pump every
+// event line into WhenChanged / WhenStream exactly as if the sessions were local. Reconnects
+// with a bounded backoff while the object lives (a daemon restart or takeover is survivable);
+// shutdown sets attach_stop_ and joins here.
+void AgentSessionRuntime::RunAttachSubscription()
+{
+#ifdef PLATFORM_LINUX
+	String partial;
+	while(!attach_stop_.load()) {
+		int fd = sBrokerConnect(broker_path_, 250);
+		if(fd < 0) {
+			for(int wait = 0; wait < 8 && !attach_stop_.load(); wait++)
+				Sleep(250);
+			continue;
+		}
+		timeval timeout = { 1, 0 };
+		::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+		String handshake = "{\"command\":\"subscribe\"}\n";
+		const char* data = ~handshake;
+		int remaining = handshake.GetCount();
+		bool sent_all = true;
+		while(remaining > 0) {
+			ssize_t done = ::send(fd, data, remaining, MSG_NOSIGNAL);
+			if(done <= 0) {
+				sent_all = false;
+				break;
+			}
+			data += done;
+			remaining -= (int)done;
+		}
+		if(sent_all) {
+			char chunk[8192];
+			while(!attach_stop_.load()) {
+				ssize_t n = ::recv(fd, chunk, sizeof(chunk), 0);
+				if(n == 0)
+					break;    // clean disconnect: the daemon ended or took the path over
+				if(n < 0) {
+					if(errno == EINTR)
+						continue;
+					break;    // timeout (EAGAIN) also lands here when idle -- harmless: loop on
+				}
+				partial.Cat(chunk, n);
+				int nl;
+				while((nl = partial.Find("\n")) >= 0) {
+					String line = partial.Left(nl);
+					partial.Remove(0, nl + 1);
+					if(line.IsEmpty())
+						continue;
+					Value parsed = ParseJSON(line);
+					if(!IsValueMap(parsed))
+						continue;
+					ValueMap m(parsed);
+					String event = AsString(m["event"]);
+					if(event == "session" || event == "session_gone") {
+						String id = AsString(m["id"]);
+						if(WhenChanged)
+							WhenChanged(id);
+					}
+					else if(event == "stream") {
+						AgentSessionStreamEvent ev;
+						ev.session_id = AsString(m["id"]);
+						ev.turn_id = AsString(m["turn"]);
+						Value seq = m["sequence"];
+						if(seq.Is<int>() || seq.Is<double>())
+							ev.sequence = (int64)(int)seq;
+						Value kind = m["kind"];
+						if(kind.Is<int>() || kind.Is<double>())
+							ev.kind = (AgentSessionStreamKind)(int)kind;
+						ev.text = AsString(m["text"]);
+						ev.error = AsString(m["error"]);
+						if(WhenStream)
+							WhenStream(ev);
+					}
+				}
+			}
+		}
+		::close(fd);
+	}
+#else
+	// The POSIX transport carries held subscriptions today; other platforms never attach
+	// (the constructor refuses before it gets here).
+#endif
 }
 
 END_UPP_NAMESPACE

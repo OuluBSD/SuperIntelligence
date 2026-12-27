@@ -6596,6 +6596,14 @@ static bool RunTest55()
 	check(!AgentSessionRuntime::RequestBroker(socket_path, req, resp, error) &&
 	      error.Find("unknown command") >= 0, "an unknown verb is refused: " + error);
 
+	// server_info names the owning process -- what attach-mode footers print.
+	req.Clear();
+	req.Add("command", Value(String("server_info")));
+	resp.Clear();
+	check(AgentSessionRuntime::RequestBroker(socket_path, req, resp, error) &&
+	      AsString(resp["broker_path"]) == socket_path && !AsString(resp["pid"]).IsEmpty(),
+	      "server_info names the owning process: " + error);
+
 	// spawn with per-call overrides creates a session with exactly those settings.
 	String id1;
 	{
@@ -6744,12 +6752,196 @@ static bool RunTest55()
 	return success;
 }
 
+// Task 9 D2: attach mode -- an AgentSessionRuntime constructed with attach_remote becomes a
+// client of a live broker: every operation crosses the wire and the owner's subscription feed
+// arrives as WhenChanged / WhenStream exactly like local sessions do. This is the TUI's attach
+// decision without spawning anything: two runtimes in one process, one hosting, one attached.
+static bool RunTest56()
+{
+#ifndef PLATFORM_LINUX
+	Cout() << "Task 56 skipped: attach mode rides the POSIX socket transport.\n";
+	return true;
+#else
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 56: Attach Mode (D2 runtime forwarding) ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_d2_root");
+	DeleteFolderDeep(root);
+	if(!RealizeDirectory(root)) {
+		Cerr() << "FAILED: cannot create test root\n";
+		return false;
+	}
+	String ws = AppendFileName(root, "ws");
+	RealizeDirectory(ws);
+	String socket_path = AppendFileName(root, "b.sock");
+
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	const char* prev_sock = getenv("SWEAGENT_BROKER_SOCKET");
+	String old_sock;
+	bool had_old_sock = false;
+	if(prev_sock) {
+		old_sock = prev_sock;
+		had_old_sock = true;
+	}
+	setenv("SWEAGENT_BROKER_SOCKET", ~socket_path, 1);
+
+	AgentConfig config;
+	config.workspace_dir = ws;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/d2-model";
+
+	// Nobody home yet: the static probe reads PID 0 and an attaching runtime falls back to
+	// embedded hosting exactly like a plain instance (the Seppo Q1 fallback branch).
+	check(AgentSessionRuntime::ProbeDaemon() == 0, "probe reads nobody home before any daemon starts");
+	StreamingMockProvider unused_provider; // never reached: the fallback only creates a paused session
+	AgentSessionRuntime fallback(AppendFileName(root, "fallback.json"),
+	                             [&](const AgentSessionInfo&) -> LlmProvider* { return &unused_provider; },
+	                             AgentSessionToolPolicy::NO_TOOLS,
+	                             AgentSessionTextStreamPolicy::NON_STREAMING,
+	                             /*attach_remote=*/true);
+	check(!fallback.IsRemote(), "an attaching runtime with nobody home stays embedded");
+	check(fallback.AttachNote().Find("no session daemon answered") >= 0,
+	      "the fallback explains itself for the UI footer: " + fallback.AttachNote());
+	check(fallback.IsBrokerReady(), "the fallback instance hosts its own broker");
+	String fallback_id, error;
+	check(fallback.Create("Fallback thread", config, fallback_id, error),
+	      "the fallback instance creates sessions locally: " + error);
+	fallback.Shutdown();
+	check(!FileExists(socket_path), "the fallback released the socket path");
+	check(FileExists(AppendFileName(root, "fallback.json")), "the fallback persisted its catalog");
+
+	// A daemon-style owner comes up; a second runtime attaches to it over the real transport.
+	StreamingMockProvider relay_provider;
+	relay_provider.label = "d2-relay";
+	AgentSessionRuntime daemon(AppendFileName(root, "catalog.json"),
+	                           [&](const AgentSessionInfo&) -> LlmProvider* { return &relay_provider; },
+	                           AgentSessionToolPolicy::NO_TOOLS,
+	                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+	check(daemon.IsBrokerReady() && daemon.GetBrokerPath() == socket_path,
+	      "daemon-style runtime bound the shared socket");
+	check(AgentSessionRuntime::ProbeDaemon() > 0, "probe finds the live owner now");
+
+	AgentSessionRuntime attached(AppendFileName(root, "attached-unused.json"), {},
+	                            AgentSessionToolPolicy::NO_TOOLS,
+	                            AgentSessionTextStreamPolicy::NON_STREAMING,
+	                            /*attach_remote=*/true);
+	check(attached.IsRemote(), "the constructor attached to the live daemon");
+	check(attached.RemotePid() > 0, "server_info named the owning process");
+	check(!FileExists(AppendFileName(root, "attached-unused.json")),
+	      "an attached client never writes a catalog of its own");
+
+	// Mutators forward: the session lands on the daemon with exactly these settings ...
+	String id, info_error;
+	check(attached.Create("Attached thread", config, id, info_error),
+	      "Create crossed the wire to the daemon: " + info_error);
+	AgentSessionInfo info;
+	check(daemon.GetInfo(id, info) && info.name == "Attached thread" &&
+	      info.model_name == "test/d2-model" && info.workspace_dir == ws,
+	      "the created session landed on the daemon with the caller's config");
+
+	// ... key-value verbs round-trip through the wire ...
+	check(attached.Rename(id, "renamed-remote", error) &&
+	      daemon.GetInfo(id, info) && info.name == "renamed-remote", "rename forwarded");
+	check(attached.SetProject(id, "d2-tagged", error) &&
+	      daemon.GetInfo(id, info) && info.project == "d2-tagged", "project tag forwarded");
+	check(attached.SetPinned(id, true, error) &&
+	      daemon.GetInfo(id, info) && info.pinned, "pin forwarded");
+	check(attached.SetViewState(id, "ui-key", "ui-value", error) &&
+	      daemon.GetInfo(id, info) && AsString(info.view.Get("ui-key")) == "ui-value", "view state forwarded");
+	check(attached.MarkAccessed(id, error) &&
+	      daemon.GetInfo(id, info) && info.accessed != 0, "mark_accessed forwarded");
+
+	// ... archive hides it from the attached list, restore brings it back ...
+	check(attached.Archive(id, error) &&
+	      daemon.GetInfo(id, info) && info.archived, "archive forwarded");
+	bool hidden = true;
+	for(const AgentSessionInfo& entry : attached.List(false))
+		if(entry.id == id)
+			hidden = false;
+	check(hidden, "List(false) via the wire hides the archived session");
+	check(attached.Restore(id, error) &&
+	      daemon.GetInfo(id, info) && !info.archived, "restore forwarded");
+
+	// The subscription relay proves the pump is alive before streaming depends on it: a change
+	// made on the daemon surfaces as WhenChanged on the attached client.
+	std::atomic<bool> relay_changed{false};
+	attached.WhenChanged = [&](const String& changed_id) {
+		if(changed_id == id)
+			relay_changed.store(true);
+	};
+	daemon.SetProject(id, "relayed-change", info_error);
+	int64 deadline = msecs() + 4000;
+	while(msecs() < deadline && !relay_changed.load())
+		Sleep(5);
+	check(relay_changed.load(), "a daemon-side change surfaced as WhenChanged on the attached client");
+
+	// Generation deltas cross too: a turn runs on the daemon and both deltas plus the terminal
+	// event arrive at the attached client's WhenStream in order (the RelayStreamEvent hook).
+	StreamEventLog remote_log;
+	attached.WhenStream = [&](const AgentSessionStreamEvent& event) { remote_log.Add(event); };
+	bool sent = attached.Send(id, "relay please", error);
+	check(sent, "Send crossed the wire as send_message: " + error);
+	bool ready = WaitForStreamState(attached, id, relay_provider, "ready");
+	check(ready, "the daemon-side turn finished while the client watched remotely");
+	auto events = remote_log.Snapshot();
+	bool got_ordered = false;
+	for(size_t i = 0; i + 1 < events.size(); i++)
+		if(events[i].kind == AgentSessionStreamKind::TEXT_DELTA && events[i].text == "first-delta" &&
+		   events[i + 1].kind == AgentSessionStreamKind::TEXT_DELTA && events[i + 1].text == "second-delta")
+			got_ordered = true;
+	bool got_complete = false;
+	for(const AgentSessionStreamEvent& event : events)
+		if(event.kind == AgentSessionStreamKind::COMPLETE && event.session_id == id)
+			got_complete = true;
+	check(got_ordered, "both streamed deltas arrived at the attached client in order");
+	check(got_complete, "the terminal COMPLETE event followed across the wire");
+
+	// A transcript read back through the wire carries the full conversation snapshot.
+	Conversation conversation;
+	check(attached.GetConversation(id, conversation) &&
+	      ConversationHasMessage(conversation, "assistant", "d2-relay final response"),
+	      "transcript forwarded the completed conversation");
+
+	// Shutdown isolation: the client leaving does not touch the owner's broker or catalog.
+	attached.Shutdown();
+	check(daemon.IsBrokerReady() && !attached.IsBrokerReady(),
+	      "the attached client shut down without touching the daemon");
+	daemon.Shutdown();
+	check(!FileExists(socket_path), "the daemon released the socket path");
+	check(FileExists(AppendFileName(root, "catalog.json")), "the daemon persisted its catalog");
+	check(!FileExists(AppendFileName(root, "attached-unused.json")),
+	      "the attached client still never wrote a catalog");
+
+	if(had_old_sock)
+		setenv("SWEAGENT_BROKER_SOCKET", ~old_sock, 1);
+	else
+		unsetenv("SWEAGENT_BROKER_SOCKET");
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 56 PASSED (attach-mode runtime forwarding)\n" : "Task 56 FAILED\n");
+	return success;
+#endif
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 56) {
+			bool success = RunTest56();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 55) {
 			bool success = RunTest55();
 			SetExitCode(success ? 0 : 1);
@@ -6996,6 +7188,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest53()) all_ok = false;
 		if(!RunTest54()) all_ok = false;
 		if(!RunTest55()) all_ok = false;
+		if(!RunTest56()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

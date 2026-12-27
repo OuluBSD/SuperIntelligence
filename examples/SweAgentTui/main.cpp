@@ -21,6 +21,10 @@
 #include "Picker.h"
 #include "Commands.h"
 #include "Recall.h"
+#ifdef PLATFORM_LINUX
+#include <unistd.h>
+#include <fcntl.h>
+#endif
 
 using namespace Upp;
 
@@ -1605,6 +1609,54 @@ public:
 };
 
 class SessionWindow;
+
+// ---- Task 9 D2: daemon attach mode ----------------------------------------------------
+// Live launches attach to a session daemon instead of hosting sessions in-process (Seppo's
+// Q1 auto-spawn decision): probe the broker path first, spawn SweAgentBrokerHost --daemon
+// detached when nobody answers, then hand the runtime the attach flag so it forwards every
+// operation over the RPC verbs. --embedded / SWEAGENT_NO_DAEMON=1 forces exactly today's
+// in-process behavior, which stays the reference implementation for every replay suite.
+static bool s_embedded_forced = false;
+
+#ifdef PLATFORM_LINUX
+// SweAgentBrokerHost ships beside the launcher symlinks in bin/, while /proc/self/exe (via
+// GetExeFilePath) resolves into the per-config build folder: try the exe's own folder first,
+// then its parent -- the two layouts uppbuilder produces both land on the host binary.
+static String FindSweAgentBrokerHost()
+{
+	String dir = GetFileFolder(GetExeFilePath());
+	if(dir.IsEmpty())
+		return String();
+	String candidate = AppendFileName(dir, "SweAgentBrokerHost");
+	if(FileExists(candidate))
+		return candidate;
+	candidate = AppendFileName(AppendFileName(dir, ".."), "SweAgentBrokerHost");
+	return FileExists(candidate) ? candidate : String();
+}
+
+static void SpawnSweAgentBrokerDaemon()
+{
+	String host = FindSweAgentBrokerHost();
+	if(host.IsEmpty())
+		return;
+	pid_t pid = ::fork();
+	if(pid != 0)
+		return; // the UI carries on either way; attach re-probes below
+	// Detached child: new session so terminal closes cannot signal it, stdio to /dev/null.
+	::setsid();
+	int null_fd = ::open("/dev/null", O_WRONLY);
+	if(null_fd >= 0) {
+		::dup2(null_fd, STDIN_FILENO);
+		::dup2(null_fd, STDOUT_FILENO);
+		::dup2(null_fd, STDERR_FILENO);
+		if(null_fd > STDERR_FILENO)
+			::close(null_fd);
+	}
+	::execl(~host, "SweAgentBrokerHost", "--daemon", nullptr);
+	::_exit(127);
+}
+#endif
+
 static SessionWindow* s_session_window = nullptr;
 static bool SessionKeyHook(Ctrl*, dword key, int count);
 static bool SessionPointerHook(Ctrl*, bool, int, Point, int, dword);
@@ -3616,8 +3668,24 @@ public:
 		// The kilo replay's shell call runs without asking (approvals off).
 		if(kilo_test_) config_.mode = "yolo";
 		// Reasoning streams too; only the styled transcript shows it while it arrives.
+		// Task 9 D2: live launches ask for attach mode -- the runtime probes the broker path,
+		// falls back to embedded hosting when nobody answers, and IsRemote() reports which
+		// side won. Replays never attach (their whole point is hermetic in-process sessions).
+		bool attach_requested = !fake_ && !s_embedded_forced;
+#ifdef PLATFORM_LINUX
+		if(attach_requested) {
+			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
+			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
+			if(AgentSessionRuntime::ProbeDaemon() <= 0) {
+				SpawnSweAgentBrokerDaemon();
+				for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
+					Sleep(250);
+			}
+		}
+#endif
 		runtime_ = std::make_unique<AgentSessionRuntime>(catalog, pick(factory), tools,
-		                                                AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS);
+		                                                AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS,
+		                                                attach_requested);
 		if(fake_) runtime_->SetClock([] { return s_fake_now.load(); });
 		if(fake_) SetRecallClock([] { return s_fake_now.load(); }); // stash ages and frecency (Task51)
 		runtime_->WhenChanged = [this](const String& id) { if(alive_->load()) OnChanged(id); };
@@ -3630,11 +3698,16 @@ public:
 		ShowFront();
 		// A collision now resolves itself at startup (the runtime takes the broker path over from
 		// the previous instance); say so in the footer, and name the holder when even that failed.
-		if(!runtime_->IsBrokerReady())
+		// Attach mode prints its own ownership line first: which process holds the sessions.
+		if(runtime_->IsRemote())
+			message_ = Format("attached to the session broker of PID %d", runtime_->RemotePid());
+		else if(!runtime_->IsBrokerReady())
 			message_ = "Session broker unavailable; close the other owner" +
 			           (runtime_->BrokerTakeover().IsEmpty() ? String() : "; " + runtime_->BrokerTakeover());
 		else if(!runtime_->BrokerTakeover().IsEmpty())
 			message_ = runtime_->BrokerTakeover();
+		else if(attach_requested && !runtime_->AttachNote().IsEmpty())
+			message_ = runtime_->AttachNote(); // attach asked for, daemon absent: running embedded
 		else if(!error.IsEmpty()) message_ = "Settings warning: " + error;
 		if(!message_.IsEmpty()) UpdateFrontFooter();
 		// The front page's composer needs the same deferral: ShowFront ran above while the
@@ -4062,6 +4135,9 @@ static int FindArgument(const Vector<String>& arguments, const String& wanted)
 GUI_APP_MAIN
 {
 	const Vector<String>& arguments = CommandLine();
+	// --embedded / SWEAGENT_NO_DAEMON=1: force the pre-daemon in-process behavior (task 9 D2).
+	if(FindArgument(arguments, "--embedded") >= 0 || !GetEnv("SWEAGENT_NO_DAEMON").IsEmpty())
+		s_embedded_forced = true;
 	int theme_arg = FindArgument(arguments, "--theme");
 	if(theme_arg >= 0) {
 		String name = theme_arg + 1 < arguments.GetCount() ? arguments[theme_arg + 1] : String();

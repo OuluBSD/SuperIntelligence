@@ -265,13 +265,28 @@ struct AgentSessionStreamEvent : Moveable<AgentSessionStreamEvent> {
 
 class AgentSessionRuntime : NoCopy {
 public:
+	// attach_remote (task 9 D2): ask to run attached to an already-listening broker instead of
+	// hosting one -- no local listener binds, no catalog is loaded or written here, and every
+	// operation forwards over the RPC verbs while a background subscription feeds WhenChanged /
+	// WhenStream as if the sessions were local. Probed once at construction; when nothing alive
+	// answers (or the platform lacks the POSIX transport this needs) the runtime falls back to
+	// its normal embedded behavior, so callers can request attach unconditionally and check
+	// IsRemote() to learn which mode they got. Callers that must never bind (tests, ingestion
+	// hosts) keep using the default false.
 	explicit AgentSessionRuntime(
 		const String& catalog_path = String(),
 		Function<LlmProvider*(const AgentSessionInfo&)> provider_factory = {},
 		AgentSessionToolPolicy tool_policy = AgentSessionToolPolicy::STANDARD_TOOLS,
-		AgentSessionTextStreamPolicy stream_policy = AgentSessionTextStreamPolicy::NON_STREAMING);
+		AgentSessionTextStreamPolicy stream_policy = AgentSessionTextStreamPolicy::NON_STREAMING,
+		bool attach_remote = false);
 	~AgentSessionRuntime();
 	AgentSessionToolPolicy GetToolPolicy() const { return tool_policy_; }
+	// Which side of the wire this instance is on: false = embedded (hosts sessions), true =
+	// attached (forwards them). RemotePid() is the owning process from its server_info reply
+	// (0 until known); AttachNote() explains a fallback for the UI footer.
+	bool IsRemote() const { return remote_; }
+	int RemotePid() const { return remote_pid_; }
+	String AttachNote() const { return attach_note_; }
 
 	// Events run on the calling thread, including agent worker threads.
 	Event<const String&> WhenChanged;
@@ -377,13 +392,21 @@ public:
 	void SetClock(Function<int64()> clock);
 	int64 Now() const;
 	String GetBrokerPath() const { return broker_path_; }
-	bool IsBrokerReady() const { return broker_ready_; }
+	// Embedded: this instance's own listener. Attached: the daemon last proved reachable
+	// (true after a successful RPC, false once one fails -- UIs can show that as offline).
+	bool IsBrokerReady() const { return remote_ ? remote_alive_.load() : broker_ready_; }
 	// What startup did about a broker path a previous instance still held: empty when there
 	// was no collision, else what happened ("took over ... from PID n") or why it failed.
 	String BrokerTakeover() const { return broker_takeover_; }
 	AgentMessageRateLimits GetRateLimits() const;
 	static bool RequestBroker(const String& socket_path, const ValueMap& request,
 	                          ValueMap& response, String& error);
+	// Attach-mode support for UIs that may spawn the daemon themselves (task 9 D2): the broker
+	// path an embedded instance would bind for a given catalog (env override included), and a
+	// bounded liveness probe answering with the owner's PID -- 0 means nobody home (an older
+	// daemon without server_info also reads as 0: spawning a new one takes the path over).
+	static String ResolveBrokerPathFor(const String& catalog_path);
+	static int ProbeDaemon();
 	void SetRateLimits(const AgentMessageRateLimits& limits);
 
 	// ---- Task 9 (agent daemons + attach protocol), phase D1 ----
@@ -447,6 +470,30 @@ private:
 	std::vector<BrokerClientConn> client_conns_;
 	void ReapBrokerClients();
 	void EmitBrokerState(const String& id);
+	void DispatchSinkLines(const String& line, const String& session_id);
+	void RelayStreamEvent(const AgentSessionStreamEvent& event);
+
+	// ---- Task 9 D2: attach mode internals ----
+	bool remote_ = false;
+	int remote_pid_ = 0;
+	// mutable: const queries (GetInfo/List RPCs through RemoteCall) record liveness -- std
+	// atomics only promise constness for loads, never for stores.
+	mutable std::atomic<bool> remote_alive_{false};
+	String attach_note_;
+	std::atomic<bool> attach_stop_{false};
+	std::thread attach_thread_;
+	// One RPC round trip to the owning process (the daemon when attached). Returns false with
+	// `error` explaining; a dead daemon surfaces as a connection failure the caller may retry.
+	bool RemoteCall(ValueMap& request, ValueMap& response, String& error) const;
+	bool RemoteSimple(const char* command, const String& id, String& error) const;
+	bool RemoteKeyVal(const char* command, const String& id, const char* key,
+	                  const String& value, String& error) const;
+	bool RemoteBoolKey(const char* command, const String& id, const char* key,
+	                   bool value, String& error) const;
+	// Held-subscription pump: subscribe once, dispatch every NDJSON line to WhenChanged /
+	// WhenStream / WhenToolApproval, reconnect with backoff while the object lives. POSIX-only
+	// body; other platforms never start it.
+	void RunAttachSubscription();
 
 	RuntimeSession* FindLocked(const String& id) const;
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
