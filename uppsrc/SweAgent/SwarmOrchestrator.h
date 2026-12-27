@@ -122,12 +122,19 @@ struct SwarmResult : Moveable<SwarmResult> {
 	int pushes_sent = 0;      // deliveries confirmed by a transport (incl. briefs)
 	int pushes_queued = 0;    // mailbox messages that needed at least one retry (O2a)
 	Vector<SwarmUndeliverable> undeliverable; // messages that never landed (O2a)
+	// O2c board-aware scheduling telemetry: Consult scans made before assignment and
+	// assignment rounds skipped because a foreign claim held the item's area. These
+	// counts ARE the shared-checkout tripwire signal (Seppo Q3: collision avoidance
+	// must demonstrably work before one checkout stays the default).
+	int board_consults = 0;
+	int board_deferrals = 0;
 	int64 wall_ms = 0;
 	String note;              // accounting summary / error detail
 
 	void Jsonize(JsonIO& json) {
 		json("success", success)("status", status)("pushes_sent", pushes_sent)
-		   ("pushes_queued", pushes_queued)("wall_ms", wall_ms)("note", note);
+		   ("pushes_queued", pushes_queued)("board_consults", board_consults)
+		   ("board_deferrals", board_deferrals)("wall_ms", wall_ms)("note", note);
 	}
 };
 

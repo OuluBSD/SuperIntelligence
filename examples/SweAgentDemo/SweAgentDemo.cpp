@@ -7943,12 +7943,130 @@ static bool RunTest62()
 	return success;
 }
 
+static bool RunTest63()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 63: board-aware scheduling (task 10 O2c)        ===\n";
+	Cout() << "========================================================\n";
+	String saved_root = GetEnv("SWEAGENT_PLANS_ROOT");
+	String root = AppendFileName(GetTempPath(),
+	                             "sweagent_gating_test_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	RealizeDirectory(workspace);
+	SetEnv("SWEAGENT_PLANS_ROOT", root);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	providers.Add("w-alpha");
+	for(int i = 0; i < 16; i++)
+		providers.Get("w-alpha").script.Add(MakeContentResponse(Format("ack %d", i)));
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return &providers.Get(info.name);
+	};
+
+	// A rival holds the hot area for the rest of history (TTL far beyond the test).
+	{
+		ContextBoard rival(root);
+		String berr;
+		ContextBoard::Verdict v = rival.AnnounceWrite("rival-worker", "src/hot.cpp",
+		                                              Vector<String>(), 0.9, 3600, berr);
+		check(berr.IsEmpty() && v.kind == ContextBoard::VerdictKind::PROCEED,
+		      "the fixture claim seeds cleanly");
+	}
+
+	SwarmOrchestrator orch;
+	orch.provider_factory = factory;
+	auto base_config = [&]() {
+		SwarmConfig cfg;
+		cfg.workspace_dir = workspace;
+		cfg.transport = "thread";
+		SwarmWorkerSpec w;
+		w.name = "w-alpha";
+		w.brief = "Acknowledge.";
+		w.workspace_dir = workspace;
+		cfg.workers.Add(w);
+		SwarmWorkItem hot;
+		hot.seq = 1;
+		hot.title = "contended work";
+		hot.urgency = 1; // most urgent FIRST -- yet the board must still defer it
+		hot.instructions = "Touch src/hot.cpp carefully.\nareas: src/hot.cpp";
+		cfg.inline_items.Add(hot);
+		SwarmWorkItem free_item;
+		free_item.seq = 2;
+		free_item.title = "uncontested work";
+		free_item.urgency = 2;
+		free_item.description = "No specific area named here.";
+		cfg.inline_items.Add(free_item);
+		return cfg;
+	};
+
+	// Part 1: while the rival holds, the hot item defers and the free one flows past.
+	{
+		SwarmConfig cfg = base_config();
+		cfg.budget.max_run_seconds = 4;
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		bool hot_assigned = false;
+		bool free_assigned = false;
+		for(int i = 0; i < res.assignments.GetCount(); i++)
+			if(res.assignments[i].delivered) {
+				if(res.assignments[i].seq == 1)
+					hot_assigned = true;
+				if(res.assignments[i].seq == 2)
+					free_assigned = true;
+			}
+		check(free_assigned && !hot_assigned,
+		      "the uncontested item is assigned while the contended one defers");
+		check(res.board_consults > 0 && res.board_deferrals > 0,
+		      "consults and deferrals are counted");
+		check(res.status == "budget-exhausted",
+		      "the still-contended item holds the run open until the ceiling");
+		check(res.note.Find("[board:") >= 0, "the note reports the board trail");
+	}
+
+	// Part 2: once the holder releases, the deferred item assigns on the next run.
+	{
+		{
+			ContextBoard rival(root);
+			String berr;
+			rival.Release("rival-worker", "src/hot.cpp", true, berr);
+			check(berr.IsEmpty(), "the fixture claim settles");
+		}
+		SwarmConfig cfg = base_config();
+		cfg.budget.max_run_seconds = 30;
+		SwarmResult res = orch.Run(cfg, Function<bool()>());
+		check(res.status == "completed" && res.assignments.GetCount() == 2,
+		      "with the area free, both items assign");
+		check(res.note.Find("[board:") >= 0, "the free run still reports board telemetry");
+	}
+
+	if(saved_root.IsEmpty())
+		SetEnv("SWEAGENT_PLANS_ROOT", "");
+	else
+		SetEnv("SWEAGENT_PLANS_ROOT", saved_root);
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 63 PASSED (board-aware scheduling O2c)\n" : "Task 63 FAILED\n");
+	return success;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 63) {
+			bool success = RunTest63();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 62) {
 			bool success = RunTest62();
 			SetExitCode(success ? 0 : 1);
@@ -8237,6 +8355,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest60()) all_ok = false;
 		if(!RunTest61()) all_ok = false;
 		if(!RunTest62()) all_ok = false;
+		if(!RunTest63()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

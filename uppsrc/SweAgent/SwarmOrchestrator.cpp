@@ -570,6 +570,91 @@ struct QueuedMail : Moveable<QueuedMail> {
 	String reason;          // last failure text
 };
 
+// O2c item->area mapping v1 (design doc, deliberate-reuse section): an explicit
+// "areas:" marker anywhere in the task text wins; else path-like tokens in the
+// description/instructions (must contain '/', carry a short file-extension tail,
+// and never look like URLs); else NO areas -- an area-less item is always
+// assignable. Symbol-level inference stays out of scope.
+namespace {
+
+int sNextSep(const String& s, const Vector<String>& seps, int from) {
+	int best = -1;
+	for(int k = 0; k < seps.GetCount(); k++) {
+		int p = s.Find(seps[k], from);
+		if(p >= 0 && (best < 0 || p < best))
+			best = p;
+	}
+	return best;
+}
+
+}
+
+Vector<String> ItemAreas(const SwarmWorkItem& item) {
+	Vector<String> areas;
+	auto add_area = [&](const String& raw) {
+		String a = TrimBoth(raw);
+		a.Replace("\\", "/");
+		while(a.GetCount() > 2 && a.Left(2) == "./")
+			a = a.Mid(2); // Mid returns fresh; the discard-as-statement trap is real here
+		if(a.IsEmpty() || a == ".")
+			return;
+		if(areas.GetCount() < 8)
+			areas.Add(a);
+	};
+	Vector<String> comma_sep;
+	comma_sep.Add(",");
+	comma_sep.Add(";");
+	Vector<String> word_sep;
+	word_sep.Add(" ");
+	word_sep.Add("\t");
+	word_sep.Add(",");
+	word_sep.Add(";");
+	auto scan_text = [&](const String& text, bool marker_first) {
+		int pos = 0;
+		while(pos <= text.GetCount()) {
+			int nl = text.Find("\n", pos);
+			String line = nl >= 0 ? text.Mid(pos, nl - pos) : text.Mid(pos);
+			pos = nl >= 0 ? nl + 1 : text.GetCount() + 1;
+			int marker = ToLower(line).Find("areas:");
+			if(marker >= 0) {
+				String rest = line.Mid(marker + 6);
+				int start = 0;
+				for(;;) {
+					int sep = sNextSep(rest, comma_sep, start);
+					String piece = sep >= 0 ? rest.Mid(start, sep - start) : rest.Mid(start);
+					add_area(piece);
+					if(sep < 0)
+						break;
+					start = sep + 1;
+				}
+				if(marker_first && !areas.IsEmpty())
+					return true; // the explicit marker wins over token scanning
+				continue;
+			}
+			// Token scan: whitespace/comma separated path-like words.
+			int start = 0;
+			for(;;) {
+				int sep = sNextSep(line, word_sep, start);
+				String tok = sep >= 0 ? line.Mid(start, sep - start) : line.Mid(start);
+				if(tok.Find("/") >= 0 && tok.Find("http") != 0) {
+					int dot = tok.ReverseFind(".");
+					int tail = dot >= 0 ? tok.GetCount() - dot - 1 : 0;
+					if(dot >= 0 && dot >= tok.Find("/") && tail >= 1 && tail <= 5)
+						add_area(tok);
+				}
+				if(sep < 0)
+					break;
+				start = sep + 1;
+			}
+		}
+		return false;
+	};
+	scan_text(item.instructions, true);
+	if(areas.IsEmpty())
+		scan_text(item.description + " " + item.title, false);
+	return areas;
+}
+
 }
 
 SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> cancel_requested)
@@ -769,12 +854,20 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		return result;
 	}
 
-	// Assignment loop: one unassigned item per idle worker, highest urgency first.
-	// O1 counts DELIVERIES as assignments; completion tracking through the Plans
-	// tools and board-aware gating land in O2 (design doc).
+	// Assignment loop: highest-urgency-first over UNCONTESTED items only (O2c): every
+	// candidate's areas get a read-only Consult ("write" view, appends nothing) against
+	// the shared board; a YIELD defers the item to a later tick -- uncontested items
+	// flow past it meanwhile, and the consult/deferral counters are the tripwire
+	// telemetry Seppo gated the shared checkout on (Q3). Completion tracking itself
+	// stays worker-driven (plans_task_set + board_release in hand); O1 counted DELIVERIES.
+	std::unique_ptr<ContextBoard> owned_board;
+	String board_root = SweMemoryStore::PlansRoot();
+	if(!board_root.IsEmpty())
+		owned_board.reset(new ContextBoard(board_root)); // RAII: every return path frees it
 	bool cancelled = false;
 	bool budget_hit = false;
 	int assigned = 0;
+	Vector<int> taken; // item indexes already assigned this run
 	while(assigned < items.GetCount()) {
 		if(cancel_requested && cancel_requested()) {
 			cancelled = true;
@@ -785,15 +878,42 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 			break;
 		}
 		flush_mail(); // mailbox rides along every tick, assignments included
-		// Next undelivered item + any ready worker.
+		// Pick the highest-priority undelivered item the board does not contest.
 		int item_idx = -1;
-		for(int i = 0; i < items.GetCount(); i++)
-			if(i >= assigned) { // items are consumed in order; earlier ones delivered
-				item_idx = i;
-				break;
+		for(int i = 0; i < items.GetCount(); i++) {
+			bool got = false;
+			for(int t = 0; t < taken.GetCount(); t++)
+				if(taken[t] == i) {
+					got = true;
+					break;
+				}
+			if(got)
+				continue;
+			if(owned_board) {
+				String berr;
+				Vector<String> areas = ItemAreas(items[i]);
+				bool contested = false;
+				for(int a = 0; a < areas.GetCount(); a++) {
+					ContextBoard::Verdict v =
+						owned_board->Consult("orchestrator", areas[a], "write", berr);
+					result.board_consults++;
+					if(v.kind == ContextBoard::VerdictKind::YIELD) {
+						contested = true;
+						break;
+					}
+				}
+				if(contested) {
+					result.board_deferrals++;
+					continue; // retry this item on a later tick
+				}
 			}
-		if(item_idx < 0)
+			item_idx = i;
 			break;
+		}
+		if(item_idx < 0) {
+			Sleep(200); // everything left is contended; poll cheaply, never storm
+			continue;
+		}
 		String ready_worker;
 		for(int wi = 0; wi < config.workers.GetCount(); wi++) {
 			String status = transport->WorkerStatus(config.workers[wi].name);
@@ -820,6 +940,7 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 		outcome.delivered = transport->Push(push, perr);
 		if(!outcome.delivered)
 			outcome.reason = perr;
+		taken.Add(item_idx);
 		assigned++;
 		result.assignments.Add(pick(outcome));
 		if(WhenAssigned)
@@ -865,6 +986,11 @@ SwarmResult SwarmOrchestrator::Run(const SwarmConfig& config, Function<bool()> c
 	if(pushes_queued > 0 || !result.undeliverable.IsEmpty())
 		result.note.Cat(Format(" [mailbox: %d retried, %d undeliverable]", pushes_queued,
 		                       result.undeliverable.GetCount()));
+	if(owned_board)
+		result.note.Cat(Format(" [board: %d consults, %d deferrals]", result.board_consults,
+		                       result.board_deferrals));
+	else
+		result.note.Cat(" [board: gating off -- no Plans root configured]");
 	result.wall_ms = msecs() - t0;
 	result.note.Cat(" [scratch: ");
 	result.note.Cat(scratch);
