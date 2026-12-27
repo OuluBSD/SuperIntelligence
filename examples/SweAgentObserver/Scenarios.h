@@ -45,6 +45,17 @@ struct Scenario : Moveable<Scenario> {
 	Vector<String> prompts;                     // fed to the agent sequentially, same conversation
 	Vector<ScenarioCheck> checks;
 	Vector<ChatMessage> mock_script;            // --mock completion sequence (tool calls then content)
+
+	// Board-pair mode (task 11 B1): two scripted agents share one hermetic plans
+	// root and contend over overlapping context areas. 'schedule' interleaves their
+	// prompts ('a'/'b' chars, per-agent counters advance in order); each agent gets
+	// its own prompts and mock script. Guarded runs consult the ContextBoard beside
+	// the save tool; bypassed runs pass saves straight through -- the collision the
+	// board prevents IS the measured delta, like every other guard-path divergence.
+	bool board_pair = false;
+	String schedule;
+	Vector<String> prompts_a, prompts_b;
+	Vector<ChatMessage> mock_script_a, mock_script_b;
 };
 
 Vector<Scenario> BuildScenarios();

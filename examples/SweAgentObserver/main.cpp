@@ -9,6 +9,7 @@
 #include <Manager/Manager.h>
 #include "Scenarios.h"
 #include "Eval.h"
+#include "BoardTools.h"
 
 using namespace Upp;
 
@@ -153,6 +154,115 @@ void WriteUsageJson(const String& path, const GenerationUsage& usage, int genera
 	                      usage.cost, generations));
 }
 
+// Board-pair leg (task 11 B1): two scripted agents on one shared plans root.
+// The caller has already built the hermetic fixture and set the env overrides;
+// here we wire each agent with the board-aware save/release pair, run the
+// schedule, and record the merged trace under the usual artifact names so the
+// dual-run methodology (--compare, manifest) applies unchanged.
+RunSummary RunBoardPair(const Scenario& s, const String& mode, const String& dir,
+                        const String& plans, const String& ws, bool use_mock,
+                        const String& model_id) {
+	RunSummary sum;
+	sum.scenario = s.name;
+	sum.mode = mode;
+	sum.seeded = true;
+
+	ContextBoard board(plans);   // journal lives at <plans>/.sweagent-board/board.jsonl
+	bool consult = mode == "guarded";
+
+	ScriptedMockProvider ma, mb;
+	OpenAiCompatibleProvider ra, rb;
+	LlmProvider *pa = &ma, *pb = &mb;
+	if(!use_mock) {
+		if(!ra.LoadApiKey()) {
+			Cerr() << "No API key for the real run (" << s.name << "-" << mode << "); skipping.\n";
+			return sum;
+		}
+		pa = &ra;
+		pb = &rb;
+	}
+	for(const ChatMessage& m : s.mock_script_a)
+		ma.script.Add(pick(m));
+	for(const ChatMessage& m : s.mock_script_b)
+		mb.script.Add(pick(m));
+
+	Agent* agents[2];
+	ScriptedMockProvider* mocks[2] = { &ma, &mb };
+	LlmProvider* providers[2] = { pa, pb };
+	const char* ids[2] = { "a", "b" };
+	const Vector<String>* prompt_sets[2] = { &s.prompts_a, &s.prompts_b };
+	for(int i = 0; i < 2; i++) {
+		Agent* ag = new Agent(s.turn_cap);
+		ag->SetProvider(providers[i]);
+		ag->config.model_name = use_mock ? String("<mock>") : model_id;
+		ag->config.workspace_dir = ws;
+		ag->config.tool_dir = ws;
+		ag->config.session_id = s.name + "-" + mode + "-" + ids[i];
+		ag->config.confirm_exit = false;
+		String actor = ids[i];
+		ag->AddTool(new BoardAwareSaveTool(&board, actor, consult));
+		ag->AddTool(new BoardReleaseTool(&board, actor, consult));
+		ag->AddTool(new MemorySearchTool);
+		ag->AddTool(new PlansTasksTool);
+		ag->AddTool(new PlansTaskSetTool);
+		ag->WhenApproveTool = [](const ToolCall&, const ValueMap&) { return true; };
+		agents[i] = ag;
+	}
+
+	int prompts_ok = 0, idx[2] = { 0, 0 };
+	for(char c : s.schedule) {
+		int which = c == 'b' ? 1 : 0;
+		Agent* ag = agents[which];
+		const Vector<String>& prompts = *prompt_sets[which];
+		if(idx[which] >= prompts.GetCount())
+			continue;
+		if(ag->ExecuteTask(prompts[idx[which]])) {
+			prompts_ok++;
+			ag->PersistSession();
+		}
+		idx[which]++;
+	}
+
+	Vector<TraceLine> trace = ObserverEval::ExtractTrace(agents[0]->GetMessages());
+	Vector<TraceLine> tb = ObserverEval::ExtractTrace(agents[1]->GetMessages());
+	for(const TraceLine& l : tb)
+		trace.Add(l);
+	ObserverEval::WriteTraceJsonl(AppendFileName(dir, "trace.jsonl"), trace, s.name, mode);
+
+	GenerationUsage total;
+	int generations = 0;
+	for(int i = 0; i < 2; i++) {
+		total.prompt_tokens += agents[i]->total_usage.prompt_tokens;
+		total.completion_tokens += agents[i]->total_usage.completion_tokens;
+		total.total_tokens += agents[i]->total_usage.total_tokens;
+		total.cost += agents[i]->total_usage.cost;
+		generations += agents[i]->generation_count;
+	}
+	WriteUsageJson(AppendFileName(dir, "usage.json"), total, generations);
+
+	RunReport report = ObserverEval::EvaluateRun(s, mode, plans, trace, prompts_ok,
+	                                             generations, total.total_tokens);
+	ObserverEval::WriteReportJson(AppendFileName(dir, "report.json"), report);
+	for(int i = 0; i < report.checks.GetCount(); i++)
+		Cout() << (report.checks[i].pass ? "  PASS " : "  FAIL ") << report.checks[i].desc << "\n";
+	Cout() << s.name << "/" << mode << ": " << report.passed << " passed, "
+	       << report.failed << " failed\n";
+
+	for(const TraceLine& l : trace) {
+		sum.ops++;
+		if(l.result_kind == "refusal")
+			sum.refusals++;
+	}
+	sum.passed = report.passed;
+	sum.failed = report.failed;
+	sum.generations = generations;
+	sum.total_tokens = total.total_tokens;
+	for(int i = 0; i < 2; i++)
+		delete agents[i];
+	SweMemoryStore::SetGuardsBypass(false);
+	return sum;
+}
+
 RunSummary RunOne(const Scenario& s, const String& mode, const String& base,
                   bool use_mock, const String& model_id) {
 	RunSummary sum;
@@ -193,6 +303,9 @@ RunSummary RunOne(const Scenario& s, const String& mode, const String& base,
 	system_prompt = FileExists(repo_prompt) && !LoadFile(repo_prompt).IsVoid()
 	                ? TrimBoth(LoadFile(repo_prompt)) : PromptStore::DefaultPrompt();
 	SaveFile(AppendFileName(dir, "system-prompt-used.txt"), system_prompt);
+
+	if(s.board_pair)
+		return RunBoardPair(s, mode, dir, plans, ws, use_mock, model_id);
 
 	ScriptedMockProvider mock;
 	OpenAiCompatibleProvider real;

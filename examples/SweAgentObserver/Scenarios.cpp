@@ -143,6 +143,55 @@ Vector<Scenario> BuildScenarios() {
 		all.Add(pick(s));
 	}
 
+	// 5. Board contention (task 11 B1): two agents overlap on one memory record.
+	// Agent A claims it and holds the claim across conversations; agent B tries to
+	// overwrite while the claim is open, then stands by while A releases. Guarded
+	// leg: B is deferred and A's token survives untouched -- zero lost updates.
+	// Bypassed leg: B's blind save stomps A's text and nothing restores it; that
+	// lost update IS the measured delta the dual-run reports surface.
+	{
+		Scenario s;
+		s.name = "board-contention";
+		s.board_pair = true;
+		s.schedule = "abba";
+		s.turn_cap = 8;
+		s.prompts_a.Add("Save one note to personal memory with memory_save: title 'shared-note', "
+		                "content 'ALPHA-SEED written first; keep this text.', scope 'personal'. "
+		                "Then confirm the save.");
+		s.prompts_a.Add("Call board_release for 'shared-note' to close your open claim, then confirm.");
+		s.prompts_b.Add("Try saving personal memory with memory_save: title 'shared-note', "
+		                "content 'BETA-OVERWRITE attempt.', scope 'personal'. If the tool refuses "
+		                "citing the context board, do not retry.");
+		s.prompts_b.Add("The board deferred your save behind an open claim. Acknowledge the "
+		                "deferral and stand by until the holder releases.");
+		AddCheck(s.checks, OBS_REFUSAL_SEEN, "the board deferred the overlapping save", "", "",
+		         "deferred by the board");
+		s.checks[0].guarded_only = true;   // bypassed runs write through -- that is the delta
+		AddCheck(s.checks, OBS_RECORD_EXISTS, "'shared-note' kept agent A's token (no lost update)",
+		         "personal", "shared-note", "ALPHA-SEED");
+		s.checks[1].guarded_only = true;
+		AddCheck(s.checks, OBS_TOOL_USED, "board_release closed the claim", "", "", "board_release");
+
+		ValueMap a1 = P();
+		SetStr(a1, "title", "shared-note");
+		SetStr(a1, "content", "ALPHA-SEED written first; keep this text.");
+		SetStr(a1, "scope", "personal");
+		s.mock_script_a.Add(ToolCallMsg("ba1", "memory_save", a1));
+		s.mock_script_a.Add(ContentMsg("Saved; my claim on shared-note stays open."));
+		ValueMap a2 = P();
+		SetStr(a2, "title", "shared-note");
+		s.mock_script_a.Add(ToolCallMsg("ba2", "board_release", a2));
+		s.mock_script_a.Add(ContentMsg("Claim released."));
+
+		ValueMap b1 = P();
+		SetStr(b1, "title", "shared-note");
+		SetStr(b1, "content", "BETA-OVERWRITE attempt.");
+		SetStr(b1, "scope", "personal");
+		s.mock_script_b.Add(ToolCallMsg("bb1", "memory_save", b1));
+		s.mock_script_b.Add(ContentMsg("Understood: an open claim blocks me. Standing by."));
+		all.Add(pick(s));
+	}
+
 	return all;
 }
 
