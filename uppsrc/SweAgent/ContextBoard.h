@@ -52,6 +52,7 @@ public:
 		String holder_area;       // the held area as published (may be an ancestor)
 		int64 holder_since = 0;   // its first journal line's time
 		int64 expires = 0;        // claim expiry without heartbeats
+		Vector<String> holder_touch; // the holder's latest published touched lines (ledger, B2)
 	};
 
 	explicit ContextBoard(const String& root_dir);
@@ -70,6 +71,11 @@ public:
 	Verdict AnnounceWrite(const String& agent, const String& area, Vector<String> touch,
 	                      double confidence, int ttl, String& error);
 	bool Renew(const String& agent, const String& area, int ttl, String& error);
+	// Touched-lines ledger (B2): republishes the claim's heartbeat carrying the lines
+	// touched so far, so consulters see progress, not just intent. Empty `lines` keeps
+	// the previous publication.
+	bool RepublishTouch(const String& agent, const String& area, Vector<String> lines,
+	                    int ttl, String& error);
 	// committed=true -> commit_ok (work landed), false -> abandon (released untouched).
 	bool Release(const String& agent, const String& area, bool committed, String& error);
 
@@ -103,10 +109,14 @@ private:
 		int    line = 0;     // arrival index of its latest activity line
 		int64 since = 0;     // created of the claim line
 		int    ttl = 0;      // latest published ttl
+		Vector<String> touch; // latest published touched-lines publication (B2 ledger)
 	};
 	// Replays the journal into live/unsettled claims plus the full message list.
 	void Replay(Vector<LiveClaim>& claims, Vector<BoardMessage>& out) const;
 	static bool Overlaps(const String& a_norm, const String& b_norm);
+	// Splits "path" or "path:L7" / "path:L12-L40" into base + inclusive line window
+	// (missing bounds unbounded); false when no range spec -- base = whole input.
+	static bool ParseLineRange(const String& area_norm, String& base, int& lo, int& hi);
 
 	String journal_path_;
 	Function<int64()> clock_;

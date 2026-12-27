@@ -37,15 +37,84 @@ String ContextBoard::NormalizeArea(const String& path_or_prefix)
 	return out;
 }
 
+// Line-range specs (B2): "path", "path:L7" or "path:L12-L40". The suffix is matched
+// case-insensitively at the END of the normalized area only; a malformed spec stays
+// part of the name (whole-area semantics), so junk can never silently widen a claim.
+bool ContextBoard::ParseLineRange(const String& area_norm, String& base, int& lo, int& hi)
+{
+	const int BIG = 0x3fffffff;
+	base = area_norm;
+	lo = 1;
+	hi = BIG;
+	int colon = -1;
+	for(int i = 0; i + 1 < area_norm.GetCount(); i++)
+		if((area_norm[i] == ':' || area_norm[i] == ':') && (area_norm[i + 1] == 'L' || area_norm[i + 1] == 'l'))
+			colon = i; // last occurrence wins
+	if(colon < 0)
+		return false;
+	String spec = area_norm.Mid(colon + 2);
+	if(spec.IsEmpty())
+		return false;
+	// Digits, optional '-', optional digits. Nothing else may appear.
+	int dash = spec.Find('-');
+	auto all_digits = [](const String& t) {
+		if(t.IsEmpty())
+			return false;
+		for(int i = 0; i < t.GetCount(); i++)
+			if(t[i] < '0' || t[i] > '9')
+				return false;
+		return true;
+	};
+	if(dash < 0) {
+		if(!all_digits(spec))
+			return false;
+		lo = hi = ScanInt(spec);
+	}
+	else {
+		auto strip_l = [](String t) { // "L12" and "12" both name a line; keep it tolerant
+			t = TrimBoth(t);
+			if(!t.IsEmpty() && (t[0] == 'L' || t[0] == 'l'))
+				t = t.Mid(1);
+			return TrimBoth(t);
+		};
+		String left = strip_l(spec.Left(dash)), right = strip_l(spec.Mid(dash + 1));
+		if(left.IsEmpty() && right.IsEmpty())
+			return false; // a bare '-' is no range at all
+		if(!left.IsEmpty() && !all_digits(left))
+			return false;
+		if(!right.IsEmpty() && !all_digits(right))
+			return false;
+		lo = left.IsEmpty() ? 1 : ScanInt(left);
+		hi = right.IsEmpty() ? BIG : ScanInt(right);
+		if(lo > hi) {
+			int t = lo;
+			lo = hi;
+			hi = t;
+		}
+	}
+	base = area_norm.Left(colon);
+	return !base.IsEmpty();
+}
+
 bool ContextBoard::Overlaps(const String& a_norm, const String& b_norm)
 {
 	if(a_norm == b_norm)
 		return true;
+	String abyte, bbase;
+	int alo = 1, ahi = 0x3fffffff, blo = 1, bhi = 0x3fffffff;
+	bool arange = ParseLineRange(a_norm, abyte, alo, ahi);
+	bool brange = ParseLineRange(b_norm, bbase, blo, bhi);
+	String abase = arange ? abyte : a_norm;
+	String bbase_n = brange ? bbase : b_norm;
 	auto covers = [](const String& parent, const String& child) {
 		return child.GetCount() > parent.GetCount() &&
 		       child.Left(parent.GetCount()) == parent && child[parent.GetCount()] == '/';
 	};
-	return covers(a_norm, b_norm) || covers(b_norm, a_norm);
+	if(!(abase == bbase_n || covers(abase, bbase_n) || covers(bbase_n, abase)))
+		return false;
+	if(!arange || !brange)
+		return true; // an unspecced area covers whole files and every window inside them
+	return alo <= bhi && blo <= ahi;
 }
 
 ContextBoard::ContextBoard(const String& root_dir)
@@ -140,17 +209,22 @@ void ContextBoard::Replay(Vector<LiveClaim>& claims, Vector<BoardMessage>& out) 
 				c.line = index;
 				c.since = msg.created;
 				c.ttl = msg.ttl;
+				c.touch = clone(msg.touch);
 				claims.Add(pick(c));
 			}
 			else {
 				claims[slot].line = index;
 				claims[slot].ttl = msg.ttl;
+				if(!msg.touch.IsEmpty())
+					claims[slot].touch = clone(msg.touch);
 			}
 		}
 		else if(msg.kind == "heartbeat") {
 			if(slot >= 0) {
 				claims[slot].line = index;
 				claims[slot].ttl = msg.ttl;
+				if(!msg.touch.IsEmpty()) // the ledger republishes progress, never erases it
+					claims[slot].touch = clone(msg.touch);
 			}
 			// A heartbeat without a prior claim is ignored: nothing to extend.
 		}
@@ -201,6 +275,7 @@ ContextBoard::Verdict ContextBoard::Consult(const String& agent, const String& a
 		int64 last_touch = holder->line < all.GetCount() ? all[holder->line - 1].created
 		                                                     : holder->since;
 		v.expires = last_touch + holder->ttl;
+		v.holder_touch = clone(holder->touch); // latest touched-lines publication (B2)
 		return v;
 	}
 	v.contended = saw_read || holder != nullptr;
@@ -256,6 +331,18 @@ bool ContextBoard::Renew(const String& agent, const String& area, int ttl, Strin
 	msg.kind = "heartbeat";
 	msg.agent = agent;
 	msg.area = area;
+	msg.ttl = ttl;
+	return Append(msg, error);
+}
+
+bool ContextBoard::RepublishTouch(const String& agent, const String& area, Vector<String> lines,
+                                  int ttl, String& error)
+{
+	BoardMessage msg;
+	msg.kind = "heartbeat";
+	msg.agent = agent;
+	msg.area = area;
+	msg.touch = clone(lines);
 	msg.ttl = ttl;
 	return Append(msg, error);
 }

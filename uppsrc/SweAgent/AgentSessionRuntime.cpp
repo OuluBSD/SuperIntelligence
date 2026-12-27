@@ -1342,6 +1342,35 @@ bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& req
 	return true;
 }
 
+// Task 11 B2: maps a gated tool call to its context area on the shared board --
+// empty when the call has no mappable area, and the gate then never consults.
+// File tools resolve their path against the directory the call would run in, so
+// two sessions sharing a workspace agree on the area string; memory titles key
+// their own namespace. Line-range specs ("path:L10-L40") ride through untouched --
+// the board parses them at overlap time.
+static String GateBoardArea(const String& tool, const ValueMap& args, const String& directory)
+{
+	if(tool == "file_write" || tool == "file_edit" || tool == "write" || tool == "edit") {
+		String path = TrimBoth(AsString(args["path"]));
+		if(path.IsEmpty())
+			return String();
+		if(!path.StartsWith("/"))
+			path = AppendFileName(directory, path);
+		return ContextBoard::NormalizeArea(path);
+	}
+	if(tool == "memory_save") {
+		String title = TrimBoth(AsString(args["title"]));
+		if(title.IsEmpty())
+			return String();
+		return "memory/" + ContextBoard::NormalizeArea(title);
+	}
+	return String();
+}
+
+// The claim TTL the gate announces with (Seppo decision 2026-12-27): short enough
+// that a stalled writer's fence dies by expiry without any release machinery.
+static const int kGateClaimTtlSecs = 60;
+
 // The APPROVED_TOOLS gate (Agent::WhenApproveTool), on the session's worker thread.
 bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& call, const ValueMap& args)
 {
@@ -1362,6 +1391,32 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		raw->approval = request;
 		raw->approval_waiting = true;
 		raw->approval_decision = -1;
+	}
+	// Task 11 B2 (Seppo decision 2026-12-27: auto-deny conflicts only): opt-in via
+	// SWEAGENT_BOARD_ENFORCE=1, a contested write is denied WITHOUT a popup and the
+	// verdict text rides DENIED_OBSERVATION parity into the transcript and the approval
+	// stream; a clean call keeps its normal human approval below. Announcing claims with
+	// the short gate TTL means expiry releases stale fences without any daemon; the
+	// journal lives beside the plans repo root (Q1-A) so attached clients see it too.
+	if(GetEnv("SWEAGENT_BOARD_ENFORCE") == "1") {
+		String root = SweMemoryStore::PlansRoot();
+		if(!root.IsEmpty()) {
+			String area = GateBoardArea(call.name, args, request.directory);
+			if(!area.IsEmpty()) {
+				ContextBoard board(root);
+				String berr;
+				ContextBoard::Verdict v =
+					board.AnnounceWrite(raw->info.id, area, Vector<String>(), 0.5, kGateClaimTtlSecs, berr);
+				if(v.kind == ContextBoard::VerdictKind::YIELD && berr.IsEmpty()) {
+					String deny = Format("%s The context board shows '%s' holding an open write claim "
+					                     "on '%s'; retry after they release.",
+					                     Agent::DENIED_OBSERVATION, ~v.holder, ~v.holder_area);
+					raw->agent.SetNextDenialObservation(deny);
+					RelayApproval(request, "resolved", (int)AgentToolDecision::DENY);
+					return false;
+				}
+			}
+		}
 	}
 	Notify(request.session_id);
 	// Task 9 D3: the raise rides the push channel too, so attached clients learn about the

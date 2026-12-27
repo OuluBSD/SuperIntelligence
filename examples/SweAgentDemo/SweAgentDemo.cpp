@@ -7302,8 +7302,156 @@ static bool RunTest58()
 	v = board.Consult("nellie", "docs/notes", "write", error);
 	check(v.kind == ContextBoard::VerdictKind::PROCEED, "the board keeps working after junk input");
 
+	// B2: line-range areas and the touched-lines ledger, on their own journal.
+	String rroot = AppendFileName(root, "ranges");
+	RealizeDirectory(rroot);
+	ContextBoard ranges(rroot);
+	int64 rnow = 5000;
+	ranges.SetClock([&]() { return rnow; });
+	v = ranges.AnnounceWrite("writer", "notes.md:L10-L40", Vector<String>(), 0.5, 120, error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED && error.IsEmpty(),
+	      "a line-range claim proceeds when nothing overlaps");
+	Vector<String> touched;
+	touched.Add("L12");
+	touched.Add("L13");
+	check(ranges.RepublishTouch("writer", "notes.md:L10-L40", pick(touched), 120, error),
+	      "the touched-lines ledger republishes cleanly");
+	v = ranges.Consult("challenger", "notes.md:L15-L25", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD && v.holder == "writer" &&
+	      v.holder_touch.GetCount() == 2,
+	      "an intersecting window yields and carries the published lines");
+	v = ranges.Consult("challenger2", "notes.md:L50-L60", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "a disjoint window proceeds");
+	v = ranges.AnnounceWrite("memo_writer", "memo.md", Vector<String>(), 0.5, 120, error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "a whole-file claim proceeds");
+	v = ranges.Consult("window_reader", "memo.md:L3", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD, "a whole-file claim covers windows inside it");
+	v = ranges.Consult("other_file", "other.md:L3", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::PROCEED, "ranges in different files never collide");
+	v = ranges.Consult("sloppy", "notes.md:L40-L10", "write", error);
+	check(v.kind == ContextBoard::VerdictKind::YIELD, "reversed bounds are normalized, still a hit");
+
 	DeleteFolderDeep(root);
-	Cout() << (success ? "Task 58 PASSED (context board core)\n" : "Task 58 FAILED\n");
+	Cout() << (success ? "Task 58 PASSED (context board core + B2 ranges/ledger)\n" : "Task 58 FAILED\n");
+	return success;
+}
+
+static bool RunTest59()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 59: Board-gated approvals (task 11 B2)         ===\n";
+	Cout() << "========================================================\n";
+	String root = AppendFileName(GetTempPath(), "sweagent_board_gate_" + SessionStore::GenerateId());
+	String workspace = AppendFileName(root, "workspace");
+	String plans = AppendFileName(root, "plans");
+	String catalog = AppendFileName(root, "sessions.json");
+	RealizeDirectory(workspace);
+	RealizeDirectory(plans);
+	bool success = true;
+	auto check = [&](bool condition, const String& name) {
+		if(!condition) {
+			Cerr() << "FAILED: " << name << "\n";
+			success = false;
+		}
+		else
+			Cout() << "  ok: " << name << "\n";
+	};
+
+	// The gate is opt-in and hermetic: enforcement flag on, plans root pinned to this test.
+	SetEnv("SWEAGENT_BOARD_ENFORCE", "1");
+	SweMemoryStore::SetRootOverride(plans);
+	struct EnvGuard {
+		~EnvGuard() {
+			SetEnv("SWEAGENT_BOARD_ENFORCE", "");
+			SweMemoryStore::SetRootOverride(String());
+		}
+	} guard;
+
+	const String shared_area = ContextBoard::NormalizeArea(AppendFileName(workspace, "shared.txt"));
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.provider_endpoint = "http://127.0.0.1:1/v1/chat/completions";
+	config.model_name = "test/board-gate";
+	config.max_steps = 4;
+	ArrayMap<String, ToolPolicyMockProvider> providers;
+	for(const char *name : { "Holder", "Challenger", "Uncontested" })
+		providers.Add(name);
+	providers.Get("Holder").script.Add(MakeToolCallResponse("hold-1", "file_write",
+		"{\"path\":\"shared.txt\",\"content\":\"holder version\"}"));
+	providers.Get("Holder").script.Add(MakeContentResponse("holder done"));
+	providers.Get("Challenger").script.Add(MakeToolCallResponse("chal-1", "file_write",
+		"{\"path\":\"shared.txt\",\"content\":\"challenger stomp\"}"));
+	providers.Get("Challenger").script.Add(MakeContentResponse("challenger stands down"));
+	providers.Get("Uncontested").script.Add(MakeToolCallResponse("free-1", "file_write",
+		"{\"path\":\"other.txt\",\"content\":\"quiet lane\"}"));
+	providers.Get("Uncontested").script.Add(MakeContentResponse("uncontested done"));
+
+	String error;
+	String holder, challenger, free_id;
+	std::atomic<int> raises{0};
+	{
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS);
+		runtime.WhenToolApproval = [&](const AgentToolApproval&) { raises.fetch_add(1); };
+
+		// 1. The holder's own uncontested write asks normally -- and announces its claim.
+		check(runtime.Create("Holder", config, holder, error), "the holder session is created");
+		AgentToolApproval approval;
+		check(runtime.Send(holder, "write it", error) && WaitForToolApproval(runtime, holder, approval),
+		      "an uncontested write waits for the human gate");
+		check(approval.tool == "file_write" && approval.summary == "shared.txt",
+		      "the gate request names the file tool");
+		ContextBoard journal_board(plans);
+		Vector<BoardMessage> jb = journal_board.Journal();
+		check(jb.GetCount() >= 1 && jb[0].kind == "predict" && jb[0].area == shared_area &&
+		      jb[0].agent == holder,
+		      "the gate announced the holder's claim before the popup");
+
+		// 2. A challenger hitting the same area is auto-denied: no popup, verdict in the transcript.
+		check(runtime.Create("Challenger", config, challenger, error), "the challenger session is created");
+		int raises_before = raises.load();
+		check(runtime.Send(challenger, "stomp it", error), "the challenger sends");
+		check(WaitForRuntimeReady(runtime, challenger, providers.Get("Challenger"), 2),
+		      "the denied turn completes without ever waiting");
+		check(raises.load() == raises_before, "the auto-denial raised no approval request");
+		String observation = LastToolObservation(runtime, challenger);
+		check(observation.StartsWith(Agent::DENIED_OBSERVATION),
+		      "the denial keeps the DENIED_OBSERVATION parity prefix");
+		check(observation.Find(holder) >= 0 && observation.Find("shared.txt") >= 0 &&
+		      observation.Find("context board") >= 0,
+		      "the verdict text names holder, area and the board");
+		check(!FileExists(AppendFileName(workspace, "shared.txt")), "the contested write never ran");
+		jb = journal_board.Journal();
+		bool settled = false;
+		for(const BoardMessage& m : jb)
+			if(m.kind == "abandon" && m.agent == challenger)
+				settled = true;
+		check(settled, "the yielded attempt settled itself on the journal");
+
+		// 3. Approving the holder lands the write; the fence lifts with the release-free expiry.
+		check(runtime.DecideToolApproval(holder, "hold-1", AgentToolDecision::APPROVE_ONCE, error) &&
+		      WaitForRuntimeReady(runtime, holder, providers.Get("Holder"), 2) &&
+		      FileExists(AppendFileName(workspace, "shared.txt")),
+		      "the approved holder write runs");
+
+		// 4. Uncontested areas keep the normal human flow -- conflicts only auto-deny.
+		check(runtime.Create("Uncontested", config, free_id, error), "the third session is created");
+		int before_free = raises.load();
+		check(runtime.Send(free_id, "write yours", error) && WaitForToolApproval(runtime, free_id, approval),
+		      "an uncontested write still pops the gate");
+		check(raises.load() == before_free + 1 && approval.summary == "other.txt",
+		      "only the contested call skipped the popup");
+		check(runtime.DecideToolApproval(free_id, approval.request_id, AgentToolDecision::APPROVE_ONCE,
+		                                 error) &&
+		      WaitForRuntimeReady(runtime, free_id, providers.Get("Uncontested"), 2),
+		      "the uncontested write is approved and runs");
+		check(FileExists(AppendFileName(workspace, "other.txt")), "its file landed");
+		runtime.Shutdown();
+	}
+
+	DeleteFolderDeep(root);
+	Cout() << (success ? "Task 59 PASSED (board-gated approvals)\n" : "Task 59 FAILED\n");
 	return success;
 }
 
@@ -7313,6 +7461,11 @@ CONSOLE_APP_MAIN
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 59) {
+			bool success = RunTest59();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 58) {
 			bool success = RunTest58();
 			SetExitCode(success ? 0 : 1);
@@ -7577,6 +7730,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest56()) all_ok = false;
 		if(!RunTest57()) all_ok = false;
 		if(!RunTest58()) all_ok = false;
+		if(!RunTest59()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {

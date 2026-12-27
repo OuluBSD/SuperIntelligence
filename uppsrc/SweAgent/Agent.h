@@ -46,6 +46,12 @@ public:
 	// mini-swe-agent's modes: "confirm" (the default) and "human" ask before commands, "yolo" does not.
 	static bool ApprovalRequired(const String& mode) { return mode != "yolo"; }
 	static constexpr const char *DENIED_OBSERVATION = "Error: the user denied this tool call; it was not run.";
+	// Task 11 B2: a gate that denies WITHOUT a popup (context-board verdicts) hands its
+	// explanation here right before WhenApproveTool returns false; the next denial consumes
+	// it as the tool result instead of DENIED_OBSERVATION. Board texts start with the
+	// DENIED_OBSERVATION prefix so parity checks keep reading true. Set and consumed on the
+	// worker thread, synchronously around the approval callback.
+	void SetNextDenialObservation(const String& text);
 	static bool ToolAllowed(const String& mode, const Tool& tool);
 	// The tools of this agent that tool_mode allows.
 	Vector<Tool*> ActiveTools() const;
@@ -99,6 +105,9 @@ private:
 
 	mutable std::mutex pending_mutex_;
 	Vector<String> pending_inputs_;
+	String pending_denial_observation_;
+	// Consumed by the next denial: the override text when set, DENIED_OBSERVATION otherwise.
+	String TakeDenialObservation();
 };
 
 #endif

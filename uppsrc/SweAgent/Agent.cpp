@@ -49,6 +49,22 @@ Vector<String> Agent::TakeQueuedInputs()
 	return inputs;
 }
 
+void Agent::SetNextDenialObservation(const String& text)
+{
+	std::lock_guard<std::mutex> lock(pending_mutex_);
+	pending_denial_observation_ = text;
+}
+
+String Agent::TakeDenialObservation()
+{
+	std::lock_guard<std::mutex> lock(pending_mutex_);
+	if(pending_denial_observation_.IsEmpty())
+		return String(DENIED_OBSERVATION);
+	String text = pick(pending_denial_observation_);
+	pending_denial_observation_.Clear();
+	return text;
+}
+
 bool Agent::AppendQueuedInputs()
 {
 	Vector<String> inputs = TakeQueuedInputs();
@@ -427,7 +443,7 @@ bool Agent::RunLocalCommand(const String& command, bool preserve_cancel)
 		observation = "Error: tool call cancelled before execution.";
 	else if(tool->NeedsApproval() && WhenApproveTool && !WhenApproveTool(call, args))
 		observation = cancel_requested.load() ? String("Error: tool call cancelled before execution.")
-		                                      : String(DENIED_OBSERVATION);
+		                                      : TakeDenialObservation();
 	else {
 		if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
 			shell->timeout_seconds = config.tool_timeout_secs;
@@ -661,7 +677,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			}
 			else if(tool->NeedsApproval() && WhenApproveTool && !WhenApproveTool(tc, args)) {
 				observation = cancel_requested.load() ? String("Error: tool call cancelled before execution.")
-				                                      : String(DENIED_OBSERVATION);
+				                                      : TakeDenialObservation();
 			}
 			else {
 				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
