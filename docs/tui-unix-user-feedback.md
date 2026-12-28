@@ -495,3 +495,55 @@ truncation or awkwardness; (2) retest the run-on join fix with a tool-round-then
 (3) keep hunting keyboard-only UI gaps. Results go to one record per lane, `<lane>-round3-2026-12-28`,
 topics [records, ui-gap], verdicts 1–5 with short reasons plus new gaps. The picker-ban rule rode
 along unchanged. All three threads were already working their listings when dispatch closed.
+
+### Mode evaluation (plan/ask/orchestrator/debug) — supervisor-driven, 2026-12-29
+
+Seppo asked what the agent modes actually give: does plan work, does it offer options, can they be
+edited before submit, is the summary good, too-much/too-little anywhere, and what do the other
+modes change. The fat single-message dispatch died first (below); the phased rerun drove every
+lane's daemon directly — modes stamped over the broker wire (`set_agent_mode` verb, NDJSON over
+AF_UNIX, one request per connection), probes injected into each thread, ground truth pulled with
+the `transcript` verb instead of pane captures.
+
+**The failure that started it:** all six round-3/mode-eval mission sessions ended
+`last_error: "Max steps reached without task completion"` at exactly 20 generations (alpha's
+mode-eval burned 321K input tokens over 5 minutes then hard-died). The lanes' agents noticed dead
+panes, relaunched TUIs, and never saw the reason — the error text lives only in the catalog.
+Fix applied: `max_steps: 40` in all three lanes' settings.yaml + daemon cycles (two socket-hijack
+stumbles on the way: a double-spawn left two daemons on one path, and killing the older one
+unlinked the shared socket file — recovered by single-spawn recycles). Catalogs confirm 40 now.
+
+**Verdicts (all three lanes unless noted):**
+
+1. **Does plan work end to end?** Yes. Stamped plan mode reflected in the footer ("Plan · qwen/…")
+   and the session; the CHANGELOG-planning probe returned a complete numbered plan (alpha: 11
+   steps) with zero tool executions — plan mode gates approval-needing tools by design and held.
+2. **Does it give options?** Steps, not alternatives: one coherent actionable sequence per lane
+   (repo inspection, tag-history backfill, Keep-a-Changelog categories, Unreleased section,
+   consistency checks, swarm board/claim coordination). No competing option sets offered.
+3. **Editable before submit?** Yes, conversationally: "replace step 3 with 'use git tags for
+   version names'" landed verbatim (alpha) / restated with "nothing executed" (gamma), rest of
+   the plan intact. There is no structured edit surface — amending means chatting; nothing is
+   executable to pre-approve because plan mode runs no approval tools at all.
+4. **Good summary?** Yes: right-sized (1.3–1.9K chars), well structured, "revised plan only"
+   instruction honored, swarm-context aware. Rendered frames matched the persisted transcripts.
+5. **Too much / too little?** Five findings: (a) the 20-step cap killed long missions silently —
+   now raised, but the death message is catalog-only, invisible to whoever watches the pane;
+   (b) mode cycling binds Tab to CW_HISTORY focus in the kilo theme — injection can't reach it,
+   and there is no `/mode` slash command; server-side stamping worked perfectly as the control
+   channel; (c) under ask mode alpha VERBALLY claimed it would delegate to a "general-purpose
+   agent" and then did nothing — capability heresy worth watching; (d) gamma's ask-mode shell
+   probe spent 1.36K output tokens and persisted an EMPTY assistant message — a silent lifecycle
+   edge adjacent to tonight's RESPONSE_START work; (e) beta caught a literal `$lane` bug in my
+   own probe payload unprompted — robustness point for the lane.
+6. **Other modes:** ask = zero tools, refusals clean (beta's was textbook: named its actual
+   capabilities, refused to invent output). orchestrator = full toolset with accurate capability
+   maps (shell/file/board/memory/mailbox). debug = indistinguishable from code at the model level
+   (same gating, same enumerated tools). Modes are tool-gating switches; prompt-flavor differences
+   were not separately probed.
+
+Method notes kept for reuse: the wire driver lives conceptually in `/tmp/modeeval.py` (sid/status/
+waitidle against the lane catalog; stamps as the lane user); `transcript` verb returns the exact
+persisted conversation — always prefer it over capture-pane for reply ground truth; wait-polls can
+false-positive "ready" if fired before the daemon flips to running, so pause ~6s after Enter
+before polling.
