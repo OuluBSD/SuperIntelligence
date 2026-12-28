@@ -117,7 +117,22 @@ not the composer, and chars typed into a non-editable pane are dropped silently.
 HUMAN typing mid-answer would lose words with only a focus highlight (if any) to show why.
 Driver rule reinforced: poll the status line for idle (Processing/Thinking absent) BEFORE any
 send-keys, and prefer `send-keys -l`. Candidate fix: a visible "input goes to: Input pane" cue,
-or auto-focus-the-composer when keys arrive while it is unfocused in a thread view. OPEN.
+or auto-focus-the-composer when keys arrive while it is unfocused in a thread view. **Mechanism
+CONFIRMED same evening**: on an established instance whose last turn had just completed, even
+`send-keys -l` + Esc left the composer untouched; after SIGTERM+relaunch the SAME injection
+landed instantly -- fresh processes focus the composer, post-turn ones do not reliably return
+focus to it. Keep OPEN as the focus-cue / refocus fix.
+
+F11 — **Gamma TUI went UNRESPONSIVE right after its long turn completed** (observed
+2026-12-28-late): the pane froze on the last frame; every injected key (letters, Esc, Enter)
+was ignored; process stayed alive burning ~6% CPU with repeated `recvfrom` syscalls (syscall
+nr 45 sampled 5x, two threads) and NO screen updates over multi-second samples -- an idle TUI
+should be near-0% parked on stdin. Repro hint: it happened immediately after the turn that ran
+many tool calls (req 11 / tools 10+, 85K input tokens) reached completion -- i.e. possible
+post-turn state corruption in the live (daemon-backed) path, not the fake replays. Recovery:
+SIGTERM + relaunch (session survives in the daemon catalog). Impact: HIGH for the monitor lane
+-- a supervisor whose view is a dead pane sees nothing and cannot act. Diagnosis needs a live
+repro with logging; filed before cause is known. OPEN.
 
 Driver playbook (working recipe, keep here until it belongs in docs):
 tmux server per account on /tmp/jam-tui/<a>.sock (chmod 666); pane = sudo -u <a> with
