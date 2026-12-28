@@ -547,3 +547,27 @@ waitidle against the lane catalog; stamps as the lane user); `transcript` verb r
 persisted conversation — always prefer it over capture-pane for reply ground truth; wait-polls can
 false-positive "ready" if fired before the daemon flips to running, so pause ~6s after Enter
 before polling.
+
+## Empty-reply guard shipped (closes verdict 5d)
+
+The silent-blank edge from gamma's ask-mode probe is fixed and live in the fleet (714a711).
+Root cause: qwen4-35b spent an entire completion on the reasoning channel — `finish:"stop"`,
+non-empty `reasoning`, empty `content`, no tool calls — and the agent loop treated zero-tool-calls
+as success, persisting a blank assistant message marked ready. The loop now injects "Your previous
+reply contained no visible text. Answer the user now." up to twice; a third consecutive blank ends
+the turn with a named error (`provider returned an empty reply twice`) instead of silence.
+Regression coverage in Test 45: EMPTY_ONCE proves nudge-recover (nudge + recovered answer both
+persist in order), EMPTY_ALWAYS proves the error termination (status `error`, `last_error` names
+itself). Full demo suite plus all 15 TUI headless suites green — the only red lines across runs
+were two known timing flakes (clangd initialize under load in Task 21, interleave-gate sequencing
+in Test 45's later block), each passing standalone reruns with the change in place; stash-rebuild
+confirmed neither pre-dates nor post-dates the guard.
+
+Fleet cycling lessons for next time: (a) the tmux pane shells do NOT carry SWEAGENT_BROKER_SOCKET
+after the original command — the env was a one-shot prefix on `new-session`, so relaunching the
+TUI bare from the prompt silently falls back to "running embedded"; always send the full
+`SWEAGENT_BROKER_SOCKET=... SWEAGENT_WORKSPACE=... bin/SweAgentTui` line. (b) A botched restart
+left one stray broker bound to the per-user default socket path (`~/.config/u++/SweAgentBrokerHost/…`)
+— harmless to the fleet socket but worth killing by explicit PID so lanes stay one-daemon-one-TUI.
+(c) All three lanes cycled cleanly: sessions persisted through SIGTERM drain (message counts
+14/12/18 intact), transcripts verified over the wire, everything attached to fresh guarded daemons.
