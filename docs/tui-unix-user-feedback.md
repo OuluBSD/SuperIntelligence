@@ -329,3 +329,51 @@ persist in the daemon catalog -- restart is always safe and returns a fresh-proc
 Also: alpha's completed sheets rate U1=2 / E1=2 because runtime-tree file navigation still
 forces shell escapes even with menus+palette -- candidate next feature (in-TUI file browse of
 the shared tree).
+### Approved fix batch shipped 2026-12-28-night (T11, U1/E6/U12, U11)
+
+Seppo approved the ranked batch after the survey tally ("go ahead with that batch"). All three
+items shipped and committed on main:
+
+1. **T11 step-budget signal** (SI 5625765). The input bar's running counter now carries the cap:
+   `[time:35s req:12/20 tools:8]` -- each provider request is one step, so `req:N/max` shows the
+   approaching budget BEFORE a turn dies on it. Uncapped sessions and fake replays keep the old
+   byte-identical format; the 104-column width test covers the capped variant. Live-verified on a
+   real run in the scratch lane (`[time:1s req:2/20 tools:1]`). ThreadView suites pass.
+
+2. **The shell-escape family dies at both ends.** Daemon side (SI 9bbe7f6): `file_read` and
+   `list_dir` accept ABSOLUTE paths -- AppendFileName used to splice "/abs/x" onto the session
+   workspace so every outside read died with a misleading "file not found: <as asked>" (the exact
+   U1 wall all three agents hit reading the questionnaire kit). Errors now name the path actually
+   tried. Writes stay workspace-confined on purpose; TeamRunner's pinned team reader overrides
+   Execute entirely and is untouched. New Task 69 pins resolution/pagination/errors/list_dir.
+   Also refreshed stale Task 44/45 tool goldens (standard set grew to 13 with Task 10's
+   board/mailbox additions; both suites were red on main before this change, verified by baseline).
+   TUI side (SI a42ad32): `/browse` + palette "Browse files" (Agent section) -- picker browser from
+   the thread's effective workspace (or an argument path), enter opens folders/views files (tall
+   viewer, pgup/pgdn, 4000-line cap), ctrl+y copies a file's contents out (OSC52/app clip like
+   /copy), ../ climbs. Front page answers it too. Two bugs caught during live verification:
+   a `continue` past `ff.Next()` spun the UI hot forever on "." (process at 50% CPU, dead screen
+   -- traced via stderr fprintf instrumentation), and the front-page command whitelist silently
+   dropped the new command until added. Live-verified: popup entry with description, execution
+   from slash + thread view, correct rendering (title/path, ".."+parent detail, dirs-first, hint
+   row). In-modal key navigation NOT verifiable under tmux injection tonight (see below); the
+   memory picker showed identical unresponsiveness in the same process, so it is the environment,
+   not the feature.
+
+3. **U11 keyboard expand** (SI f1e0aa8). "Click to expand" stays kilo's visible copy for parity,
+   but `ctrl+e` now toggles the nearest block from ANY focus in the thread -- prompt included --
+   where before only `e` with History focus worked and nobody ever had History focus. Palette
+   shows [e, ctrl+e]; key-table tests pin per-theme behaviour and that plain 'e' at the prompt
+   stays text.
+
+Driver-lane finding (extends the 2026-12-26 modal-picker note): tonight tmux-injected keys reached
+NEITHER the browse NOR the pre-existing memory picker inside Execute()-modals -- not arrows, not
+Enter, not typed filtering (which DID work in earlier observations). Slash dropdowns and composer
+input were unaffected. Practical rule stands: script-typed checks can prove reach/render/execute
+only; modal internals need the headless suites or a real terminal. Fleet re-rate round should
+therefore ask agents to try /browse through their own lanes and report honestly what they could
+and could not operate.
+
+All 15 SweAgentTui suites pass at HEAD (f1e0aa8). SweAgentDemo all-tests passes including the new
+Task 69. Remaining fleet propagation: broker hosts must be rebuilt (stale-binary pitfall) and
+agent TUIs restarted before the re-rate round measures anything new.
