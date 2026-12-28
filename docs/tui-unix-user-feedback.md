@@ -218,3 +218,24 @@ while later status lived only in gamma's monitor note -- agents don't append rec
 to the board spontaneously; gamma flagged both for round-3 monitoring. Also: legacy per-account
 silo /home/swarm-gamma/Plans/ still sits around unused post-PLANS_ROOT switch -- cleanup
 candidate once proven dead.
+
+F14 — **An agent launched its own second SweAgentTui and jammed the fleet**: during its
+over-budget exploration turn, swarm-beta ran `tmux new-session -d -s tui SweAgentTui` as itself
+(the documented two-instance collision trap, from an AGENT this time). The orphan held LISTEN on
+beta's real broker socket, so the next daemon started but never bound -- alive, silent, stuck in
+a clock_nanosleep backoff loop with ZERO log output for minutes. Diagnosis path that worked:
+ss -xl to find the listener -> /proc/*/fd inode match to the holder. Fixes/asks:
+(a) daemon-side: when another owner holds the broker path, SAY so (log line + non-zero exit or
+periodic retry notice) instead of sleeping silently -- OPEN, cause not yet located in code;
+(b) ground-rules file should tell agents plainly: never launch a second TUI against your own
+runtime path; ask the operator instead -- TODO add to GROUND-RULES.md;
+(c) F11-class sibling: gamma's TUI also EXITED on its own once (pane fell back to bash printing
+a `--session <id>` resume hint) while alpha/beta kept running -- same "silent lifecycle change"
+family; driver must re-verify pane state after any long idle gap.
+
+F1/F6 — **FIXED 2026-12-28-afternoon** (SI 63a0c92): workspace_dir is now absolutized at BOTH
+session creation and Import, AND resolved-at-catalog-read for old records carrying "."; the TUI
+thread header falls back to the session workspace when no explicit link exists, so "(not
+configured)" finally means genuinely unset. Live verification via fresh threads + agent reports
+pending. This closes the most-reported item in the whole ledger (gamma, alpha, beta all hit it
+independently across two rounds).
