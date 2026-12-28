@@ -136,6 +136,16 @@ def scan_buses(cur):
     return out
 
 def collect():
+    # Two overlapping collects would both scan the same delta and append verbatim
+    # duplicates (gamma's supervisor round 1 spotted four in events.jsonl) -- hold an
+    # exclusive lock for the whole scan+append+cursor cycle.
+    import fcntl
+    lock = open(CURSOR + ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another collect is running; skipping", file=sys.stderr)
+        return
     cur = load_cursor()
     all_events = []
     pushes, cur["push_pos"] = scan_pushes(cur)
