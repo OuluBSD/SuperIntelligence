@@ -550,6 +550,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 	// after construction (AuthStore::LoadSettings assigns config = sc.agent), which
 	// silently left the member stale -- the loop cap ignored the saved setting.
 	int step_limit = config.max_steps > 0 ? config.max_steps : max_steps;
+	int empty_nudges = 0;
 	while(step < step_limit) {
 		if(cancel_requested) {
 			if(WhenError)
@@ -630,6 +631,25 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		}
 
 		if(response.tool_calls.IsEmpty()) {
+			// finish:"stop" with empty content is a real provider shape for reasoning models:
+			// qwen4-35b once spent the whole completion on the reasoning channel and stopped
+			// without emitting visible text -- the turn would end "successfully" holding an
+			// empty assistant message nobody notices. Nudge up to twice; still empty -> fail
+			// visibly instead of persisting a silent blank.
+			if(response.content.IsEmpty() && empty_nudges < 2) {
+				empty_nudges++;
+				LOG("Agent: empty completion at step " << step << "; nudging (" << empty_nudges << "/2)");
+				conversation.Add(conversation.GetLast(), "user",
+				                 "Your previous reply contained no visible text. Answer the user now.");
+				continue;
+			}
+			if(response.content.IsEmpty()) {
+				session_error = "provider returned an empty reply twice";
+				if(WhenError)
+					WhenError(session_error);
+				PersistSession();
+				return false;
+			}
 			if(WhenFinished)
 				WhenFinished(response.content);
 			if(AppendQueuedInputs())

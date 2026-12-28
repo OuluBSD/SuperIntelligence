@@ -732,7 +732,7 @@ public:
 
 class StreamingMockProvider : public LlmProvider {
 public:
-	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL, TOOL_ROUND };
+	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL, TOOL_ROUND, EMPTY_ONCE, EMPTY_ALWAYS };
 
 	String label;
 	Mode mode = ORDERED;
@@ -770,6 +770,16 @@ public:
 			while((!cancel_token || !cancel_token->load()) && msecs() < deadline)
 				Sleep(2);
 			return false;
+		}
+		if(mode == EMPTY_ONCE || mode == EMPTY_ALWAYS) {
+			int step = steps.fetch_add(1);
+			response.role = MessageRole::ASSISTANT;
+			response.content = String();   // finish stop, no content, no calls -- the reasoning-model blank
+			if(mode == EMPTY_ONCE && step >= 2) {
+				on_text(label + " recovered");
+				response.content = label + " recovered answer";
+			}
+			return true;
 		}
 		if(mode == TOOL_ROUND) {
 			int step = steps.fetch_add(1);
@@ -4631,6 +4641,55 @@ static bool RunTest45()
 		check(runtime.GetConversation(id, conversation) &&
 		      ConversationHasMessage(conversation, "assistant", "multi after-tool response"),
 		      "multi-step turn persists its final response");
+		runtime.Shutdown();
+	}
+
+	// finish:"stop" with empty content and no tool calls -- qwen4-35b once spent a whole
+	// completion on the reasoning channel and stopped without visible text, leaving an empty
+	// assistant message marked ready (gamma's 2026-12-29 mode-eval finding). The agent nudges
+	// up to twice; a third consecutive blank fails visibly instead of ending silently.
+	{
+		String workspace = make_workspace("empty-nudge-workspace");
+		String catalog = AppendFileName(root, "empty-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "empty";
+		provider.mode = StreamingMockProvider::EMPTY_ONCE;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Empty once", config, id, error);
+		bool sent = created && runtime.Send(id, "answer something", error);
+		bool ready = sent && WaitForStreamState(runtime, id, provider, "ready");
+		check(ready, "a nudged turn recovers to a real answer");
+		Conversation conversation;
+		check(runtime.GetConversation(id, conversation) &&
+		      ConversationHasMessage(conversation, "user", "Your previous reply contained no visible text. Answer the user now.") &&
+		      ConversationHasMessage(conversation, "assistant", "empty recovered answer"),
+		      "the nudge and the recovered answer persist in order");
+		runtime.Shutdown();
+	}
+	{
+		String workspace = make_workspace("empty-always-workspace");
+		String catalog = AppendFileName(root, "empty-always-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "blank";
+		provider.mode = StreamingMockProvider::EMPTY_ALWAYS;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::NO_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Empty always", config, id, error);
+		bool sent = created && runtime.Send(id, "answer something", error);
+		bool errored = sent && WaitForStreamState(runtime, id, provider, "error");
+		check(errored, "two nudges then a persistent blank ends the turn as an error, not a silent success");
+		AgentSessionInfo info;
+		check(runtime.GetInfo(id, info) && info.last_error.Find("empty") >= 0,
+		      "the failure names itself in last_error");
 		runtime.Shutdown();
 	}
 
