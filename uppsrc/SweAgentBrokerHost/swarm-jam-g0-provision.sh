@@ -136,13 +136,26 @@ for a in "${AGENTS[@]}"; do
 	if [ ! -f "$cfg" ]; then
 		printf '%s\n' '{' '	"dismissed_help": [' \
 			'		"threads", "thread-view", "thread-started",' \
-			'		"running-commands", "workspace-intro"]' '}' \
+			'		"running-commands", "workspace-intro"],' \
+			'	"menu_bar": true' '}' \
 			| sudo -u "$a" tee "$cfg" >/dev/null
 		sudo chown "$a:$a" "$cfg"
 		sudo chmod 600 "$cfg"
 		say "first-run popups pre-dismissed for $a (F2/F7)"
 	else
-		say "sweagenttui.json already present for $a; left untouched"
+		# Existing configs keep everything they carry; only the fleet decisions get merged in
+		# (Seppo 2026-12-28: menubar on for every account). Dismissals/preferences never touched.
+		if command -v python3 >/dev/null 2>&1; then
+			sudo python3 -c "
+import json
+d = json.load(open('$cfg'))
+if not d.get('menu_bar'):
+    d['menu_bar'] = True
+    json.dump(d, open('$cfg', 'w'), indent=1)
+    print('merged menu_bar into existing $a config')
+"
+		fi
+		say "sweagenttui.json present for $a; fleet keys merged, rest untouched"
 	fi
 done
 
