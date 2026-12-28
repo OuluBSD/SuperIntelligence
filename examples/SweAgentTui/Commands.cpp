@@ -54,8 +54,11 @@ static const CommandDef COMMANDS[] = {
 	  nullptr, false, 0, true },
 	{ CMD_FOCUS_HISTORY, "Focus the history", "View", "History pane",
 	  { { K_ESCAPE, "esc", CW_INPUT, 2 }, { K_ALT_H, "alt+h", CW_THREAD, 1 }, {} }, nullptr, false, 0, true },
+	// U11 (all three survey agents): "Click to expand" read as mouse-only because the one
+	// keyboard path ('e') needed History focus nobody had. ctrl+e toggles the same block from
+	// anywhere in the thread -- the prompt included -- without touching kilo's visible copy.
 	{ CMD_BLOCK, "Open or close a block", "View", "The block at the History cursor",
-	  { { 'e', "e", CW_HISTORY }, {} }, nullptr, false, CN_BLOCKS, true },
+	  { { 'e', "e", CW_HISTORY }, { K_CTRL_E, "ctrl+e", CW_THREAD }, {} }, nullptr, false, CN_BLOCKS, true },
 	// The prompt keeps the focus in the composer-panel themes, so the history scrolls under it:
 	// pgup/pgdn step a page while the Input is focused, ctrl+end follows the newest message.
 	{ CMD_PAGE_UP, "Page up", "View", "Scroll the history up",
@@ -313,7 +316,11 @@ bool RunCommandTests()
 		{ K_ESCAPE, CW_HISTORY, &kilo, CMD_FOCUS_INPUT, "kilo: esc returns from the history to the prompt" },
 		{ K_ALT_H, CW_OTHER, &kilo, CMD_FOCUS_HISTORY, "kilo: alt+h focuses the conversation" },
 		{ K_ALT_H, CW_INPUT, &kilo, CMD_FOCUS_HISTORY, "kilo: alt+h works from the prompt too" },
+		{ K_CTRL_E, CW_INPUT, &kilo, CMD_BLOCK, "kilo: ctrl+e toggles the block from the prompt (U11)" },
+		{ K_CTRL_E, CW_OTHER, &kilo, CMD_BLOCK, "kilo: ctrl+e toggles with neither pane focused" },
 		{ K_ALT_H, CW_OTHER, &noctium, -1, "noctium: alt+h belongs to nobody" },
+		{ K_CTRL_E, CW_INPUT, &noctium, -1, "noctium: no collapsible blocks, so no toggle key" },
+		{ 'e', CW_INPUT, &kilo, -1, "kilo: plain e typed at the prompt stays text" },
 		{ K_ESCAPE, CW_INPUT, &kilo, -1, "kilo: esc in the Input pane stays put" },
 		{ K_SHIFT_TAB, CW_HISTORY, &kilo, -1, "kilo: shift+tab is noctium's" },
 		{ 'i', CW_HISTORY, &kilo, -1, "kilo: i is noctium's focus key" },
@@ -347,7 +354,7 @@ bool RunCommandTests()
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
 		"#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|-|"
-		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e]|Page up [f7, pgup]|"
+		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e, ctrl+e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
 		"#App|Configuration [c]|Toggle the menu bar [alt+m]|Quit [f10]|";
