@@ -63,7 +63,11 @@ extern const char *BUSY_COMPACT_TEXT; // ... before /compact.
 
 // Footer hints as alternating label and key segments. History focus adds
 // Workspace:w and Rename:n. A non-empty token counter follows the hints.
-Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens);
+// `signals` is the live status strip (Seppo 2026-12-28: carry signal -- broker link state,
+// effective workspace -- instead of constant key hints); it precedes the counter and defaults
+// empty so existing callers and byte-goldens stay identical.
+Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens,
+                                        const String& signals = String());
 
 // The folder that holds .git, starting at `dir` and going up; empty if none.
 String FindGitRoot(const String& dir);

@@ -2359,9 +2359,9 @@ class SessionWindow : public TopWindow {
 		status_.Scanner(scanner ? ScannerTick() : -1);
 		status_.SetText(bar);
 		status_.Right(InputBarRight(running, now - start, progress));
-		// Alpha exploration #1-2 (startup discoverability): name the two discovery doors in the
-		// status bar -- "?" opens help/palette (new binding), ctrl+p was already the palette key.
-		status_.Hint(shell_mode_ ? "esc" : "?", shell_mode_ ? "exit shell mode" : "help / commands");
+		// Static key hints were the wrong use of this slot (Seppo): the right end now carries the
+		// signal strip via UpdateNavigation; discovery lives in the palette ("?"/ctrl+p) and menu bar.
+		status_.Hint(shell_mode_ ? "esc" : "", shell_mode_ ? "exit shell mode" : "");
 	}
 	// ---- the kilo composer (themes with composer_panel) ----
 	void UpdateComposerFrame(const AgentSessionInfo& info) {
@@ -3158,7 +3158,23 @@ class SessionWindow : public TopWindow {
 	}
 	void UpdateNavigation(bool history) {
 		if(!details_) return;
-		navigation_.Segments(ThreadViewFooterSegments(history, tokens_), "SweAgent");
+		// Seppo 2026-12-28: the bar should carry SIGNAL, not constant key hints. Link state and
+		// the effective workspace are tonight's worst-failure families made visible (F5 silently
+		// wrong Plans root, F14 jammed broker socket). Fake replays stay golden-clean: signals
+		// only ride on real runs.
+		String signals;
+		if(!fake_ && runtime_) {
+			AgentSessionInfo info;
+			if(runtime_->GetInfo(selected_id_, info)) {
+				String ws = ThreadWorkspace(info);
+				if(ws.StartsWith("/home/"))
+					ws = "~" + ws.Mid(5);
+				if(!ws.IsEmpty())
+					signals << Format("ws:%s", ws);
+			}
+			signals << Format("broker:%s", runtime_->IsBrokerReady() ? "ok" : "LOST");
+		}
+		navigation_.Segments(ThreadViewFooterSegments(history, tokens_, signals), "SweAgent");
 	}
 	bool IsSessionBusy() const {
 		AgentSessionInfo info;
@@ -3782,8 +3798,10 @@ public:
 		// Exploration logs (alpha/beta/gamma *-tui-exploration, all flag this first): "?" on an empty
 		// composer fired a literal "?" request at the live agent -- tokens burned, junk thread created.
 		// The conventional help key opens the command palette instead; a human who truly wants a
-		// question mark just has another character in the pane by the time it matters.
-		if(key == '?' && composer_.HasFocus() && TrimBoth(composer_.Get()).IsEmpty()) {
+		// question mark just has another character in the pane by the time it matters. Works with or
+		// without composer focus (the refocus guard below would otherwise swallow it as a letter).
+		if(key == '?' && !shell_mode_ && !slash_.IsVisible() && (details_ || front_) &&
+		   TrimBoth(String(~composer_)).IsEmpty()) {
 			ShowPalette();
 			return true;
 		}
@@ -3806,6 +3824,17 @@ public:
 		// The menu bar's sections while it shows: alt+1..6 opens the nth menu (Seppo, 2026-12-25).
 		if(prefs_.menu_bar && key >= (dword)K_ALT_1 && key <= (dword)K_ALT_6) {
 			ShowMenu((int)(key - (dword)K_ALT_1));
+			return true;
+		}
+		// Alpha exploration #5 (CRITICAL): printable keys vanished with zero feedback whenever focus
+		// had drifted off the composer (post-turn drift was reproducible nightly). Self-healing:
+		// refocus and forward the key itself -- wherever focus went, typing lands in the draft.
+		// Chords above already consumed their letters; shell mode and popups keep their own flows.
+		if((details_ || front_) && !shell_mode_ && !popup_open_ && !composer_.HasFocus() &&
+		   key >= ' ' && key < 0x7f) {
+			composer_.SetFocus();
+			FocusChanged(false);
+			composer_.DispatchKey(key);
 			return true;
 		}
 		// The kilo composer (themes with composer_panel): the slash popup, '!' shell mode and

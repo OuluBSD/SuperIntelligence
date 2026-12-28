@@ -142,12 +142,16 @@ String InputBarWithReasoning(const String& bar, const String& reasoning, int max
 	return bar + " " + FromUnicode(w, CHARSET_UTF8);
 }
 
-Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens)
+Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens,
+                                        const String& signals)
 {
 	Vector<String> s;
 	if(ActiveTheme().composer_panel) {
 		// Kilo's bottom line carries no nav-key hints -- the mode word lives in the composer
 		// frame and the edit explains its own keys; only the turn counters ride along.
+		// The signal strip (ws/broker) is live state, not a hint, so it rides here too.
+		if(!signals.IsEmpty())
+			s << " " + signals;
 		if(!tokens.IsEmpty())
 			s << " " + tokens;
 		return s;
@@ -158,6 +162,8 @@ Vector<String> ThreadViewFooterSegments(bool history_focus, const String& tokens
 		s << " FocusInput:" << "i" << " Workspace:" << "w" << " Rename:" << "n" << " Back:" << "ESC";
 	else
 		s << " FocusHistory:" << "ESC";
+	if(!signals.IsEmpty())
+		s << " " << signals;
 	if(!tokens.IsEmpty())
 		s << " " + tokens;
 	return s;
