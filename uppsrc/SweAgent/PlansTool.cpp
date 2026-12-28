@@ -133,9 +133,15 @@ Value PlansTasksTool::Execute(const ValueMap& args, const String& workspace_dir)
 	if(p && !p->description.IsEmpty())
 		sb << " - " << p->description;
 	sb << "\n";
+	// Tasks whose phase_seq matches no listed phase (hand-written JSON with a string
+	// "phase", or a moved-away seq) used to vanish from every section -- a supervisor
+	// would conclude "no tasks". List them under their real phase_seq instead.
+	Vector<int> filed;
 	for(const Phase* ph : store->PhasesFor(slug)) {
+		filed.Add(ph->seq); // every real phase counts as filed, even outside the filter below
 		if(phase > 0 && ph->seq != phase)
 			continue;
+		filed.Add(ph->seq);
 		sb << Format("ph%d %s\n", ph->seq, ph->title);
 		bool any = false;
 		for(const Task* t : store->TasksForPhase(slug, ph->seq)) {
@@ -146,6 +152,15 @@ Value PlansTasksTool::Execute(const ValueMap& args, const String& workspace_dir)
 		}
 		if(!any)
 			sb << "  (no tasks)\n";
+	}
+	for(const Task* t : store->TasksFor(slug)) {
+		bool known = false;
+		for(int s : filed)
+			if(s == t->phase_seq) known = true;
+		if(!known)
+			sb << Format("UNFILED #%d [phase_seq:%d] [%s] %s (u%d)\n", t->seq, t->phase_seq,
+			             t->status.IsEmpty() ? "open" : t->status, t->title,
+			             t->urgency == 0 ? 3 : t->urgency);
 	}
 	return String(sb);
 }
