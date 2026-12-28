@@ -1773,7 +1773,7 @@ public:
 static bool FrontPageCommand(int id) {
 	switch(id) {
 	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
-	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS:
+	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS: case CMD_BROWSE:
 		return true;
 	}
 	return false;
@@ -2556,6 +2556,7 @@ class SessionWindow : public TopWindow {
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_MEMORY: ShowMemory(); return true;
 		case CMD_TASKS: ShowTasks(); return true;
+		case CMD_BROWSE: BrowseFiles(args); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
 			if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
@@ -2908,6 +2909,113 @@ class SessionWindow : public TopWindow {
 			d.fill = true;
 			RunPopup(d);
 		}
+	}
+	// /browse (Seppo batch 2026-12-28, survey U1/E6/U12): the runtime-tree file browser. It
+	// starts at the thread's effective workspace (or `args` as an absolute start) and walks any
+	// folder on disk with the memory/tasks picker machinery: enter opens a folder or views a
+	// file, ctrl+y copies the selected file's contents out. Reading shared docs, questionnaires
+	// and plans no longer forces a shell escape. Writes stay out of this surface on purpose.
+	enum { BR_UP = -2, BR_COPY = 2 };
+	void BrowseFiles(const String& start) {
+		String root = start;
+		if(root.IsEmpty()) {
+			AgentSessionInfo info;
+			if(runtime_ && runtime_->GetInfo(selected_id_, info))
+				root = ThreadWorkspace(info);
+		}
+		if(root.IsEmpty() || !DirectoryExists(root)) {
+			root = GetCurrentDirectory();
+			if(root.IsEmpty()) {
+				ShowPopup(ErrorSpec("No folder to browse from; pass one: /browse <path>"));
+				return;
+			}
+		}
+		root = NormalizePath(root);
+		while(true) {
+			if(!DirectoryExists(root)) {
+				ShowPopup(ErrorSpec("Not a folder: " + root));
+				return;
+			}
+			Vector<String> dirs, files;
+			FindFile ff(AppendFileName(root, "*"));
+			while(ff) {
+				String name = ff.GetName();
+				// Advance every pass: a `continue` past ff.Next() spins here forever on "."
+				if(name != "." && name != "..")
+					(ff.IsFolder() ? dirs : files).Add(name);
+				ff.Next();
+			}
+			Sort(dirs);
+			Sort(files);
+			PickerSpec s;
+			s.id = "browse";
+			s.title = "Browse files - " + root;
+			s.placeholder = "Filter names";
+			s.large = true;
+			Vector<String> paths; // parallel to the items: what Enter/copy acts on (".." has none)
+			String parent = GetFileFolder(root);
+			if(parent.GetCount() && parent != root) { // "/" has no way up
+				PickerItem& up = s.items.Add(PickerItem("../", root, ""));
+				up.value = BR_UP;
+			}
+			for(int i = 0; i < dirs.GetCount(); i++) {
+				PickerItem& it = s.items.Add(PickerItem(dirs[i] + "/", String(), ""));
+				it.value = paths.GetCount();
+				paths.Add(AppendFileName(root, dirs[i]));
+			}
+			for(int i = 0; i < files.GetCount(); i++) {
+				PickerItem& it = s.items.Add(PickerItem(files[i], String(), ""));
+				it.value = paths.GetCount();
+				paths.Add(AppendFileName(root, files[i]));
+			}
+			s.hints << "enter" << "open" << "ctrl+y" << "copy file";
+			s.actions.Add(PickerAction(K_CTRL_Y, BR_COPY));
+			PickerResult r = RunPicker(s);
+			if(r.item < 0)
+				return; // ESC
+			if(r.action == BR_COPY) {
+				if(r.item < 0 || r.value == BR_UP || DirectoryExists(paths[r.value])) {
+					ShowToast("Select a file to copy");
+					continue;
+				}
+				String content = LoadFile(paths[r.value]);
+				if(content.IsVoid()) { ShowPopup(ErrorSpec("cannot read " + paths[r.value])); continue; }
+				CopyToClipboard(content);
+				ShowToast(Format("Copied %d bytes from %s", content.GetCount(), paths[r.value]));
+				continue;
+			}
+			if(r.value == BR_UP) {
+				root = GetFileFolder(root);
+				continue;
+			}
+			String picked = paths[r.value];
+			if(DirectoryExists(picked)) {
+				root = picked;
+				continue;
+			}
+			ViewBrowsedFile(picked);
+		}
+	}
+	void ViewBrowsedFile(const String& path) {
+		String content = LoadFile(path);
+		if(content.IsVoid()) {
+			ShowPopup(ErrorSpec("cannot read " + path));
+			return;
+		}
+		const int CAP = 4000;
+		Vector<String> lines = Split(content, '\n', false);
+		int shown = min(lines.GetCount(), CAP);
+		PopupSpec p;
+		p.id = "file-view";
+		p.tall = true;
+		for(int i = 0; i < shown; i++)
+			p.rows.Add(lines[i]);
+		if(p.rows.IsEmpty())
+			p.rows.Add("(empty file)");
+		p.message = Format("%s -- %d line%s%s   pgup/pgdn scroll, esc closes", path, shown,
+		                   shown == 1 ? "" : "s",
+		                   lines.GetCount() > CAP ? Format(" (first %d of %d)", CAP, lines.GetCount()) : String());
+		RunPopup(p);
 	}
 	// ctrl+o, /stashes: the stashed drafts, newest first; the chosen one replaces the input.
 	// Picker themes: kilo's Stash dialog (ctrl+d twice deletes, the list comes back); others:
@@ -4113,7 +4221,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");

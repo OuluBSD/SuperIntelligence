@@ -41,6 +41,11 @@ static const CommandDef COMMANDS[] = {
 	  { {}, {} }, "/memory", false, CN_PICKERS, true },
 	{ CMD_TASKS, "Open tasks", "Agent", "The focused project's tasks from the Plans store",
 	  { {}, {} }, "/tasks", false, CN_PICKERS, true },
+	// The runtime-tree file browser (Seppo batch 2026-12-28, survey U1/E6/U12): browse folders
+	// from the thread's workspace out to any absolute path, view a file, ctrl+y copies it. It
+	// ends the shell escapes that reading shared docs and plans used to force.
+	{ CMD_BROWSE, "Browse files", "Agent", "Browse folders on disk, open a file; enter opens, ctrl+y copies",
+	  { {}, {} }, "/browse", false, CN_PICKERS, true },
 	// History is focusable in every theme (Seppo, 2026-12-25); the keys differ. Noctium walks
 	// with 'i'/shift+tab/esc-in-input; kilo reaches it with alt+h and ESC brings the focus back
 	// to the prompt -- the way out matters more than the way in.
@@ -322,11 +327,12 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /unstash /stashes /menubar /quit /exit ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
 	                    FindSlashCommand("/memory") == CMD_MEMORY && FindSlashCommand("/tasks") == CMD_TASKS &&
+	                    FindSlashCommand("/browse") == CMD_BROWSE &&
 	                    FindSlashCommand("/quit") == CMD_QUIT && FindSlashCommand("/exit") == CMD_QUIT &&
 	                    FindSlashCommand("/nope") < 0 && GetCommand(FindSlashCommand("/rename")).args &&
 	                    GetCommand(FindSlashCommand("/tag")).args,
@@ -340,7 +346,7 @@ bool RunCommandTests()
 		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
-		"#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|-|"
+		"#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|-|"
 		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
@@ -350,9 +356,10 @@ bool RunCommandTests()
 	                    thread.items[11].detail == "/unstash",
 	                    "the slash name is the detail of a slash command");
 	// The sections differ per theme: noctium has no mode, shell, block, sessions-picker or
-	// memory/tasks picker commands (kilo's six); both themes list the focus commands, with their own keys.
-	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 6,
-	                    "noctium: no mode, shell, block, sessions picker or memory/tasks commands");
+	// memory/tasks/browse picker commands (kilo's seven); both themes list the focus commands,
+	// with their own keys.
+	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 7,
+	                    "noctium: no mode, shell, block, sessions picker, memory/tasks or browse commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
 	// ("mode" reaches "Browse memory" through the subsequence rule -- m..o..d..e in its text.)
 	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory"),
