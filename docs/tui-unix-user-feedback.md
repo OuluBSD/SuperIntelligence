@@ -316,3 +316,16 @@ overwrite/delete any shared memory record without asking -- stale records get fi
 guard blockage is itself survey material. Gamma additionally tasked to aggregate once all
 answersets exist (gamma-survey-summary: themes by score, surprising lows, what numbers hide).
 All three lanes dispatched and processing at dispatch time; collection watch running.
+
+Survey-dispatch lessons (driver playbook additions, same evening): on ESTABLISHED panes the
+input path degraded through the evening -- long `send-keys -l` payloads appeared to vanish
+(wrapped draft lines defeat naive grep verification), Enter sometimes no-ops, stray probe chars
+accumulated invisibly in drafts. The self-heal fix (69affa5) did NOT cover this class: U++
+routes printables to the FOCUSED control before the frame's Key override sees them, so a
+drifted focus swallows keys below our guard. Working pattern proven repeatedly: type -> capture
+verify THE FULL TAIL of the composer region (not a mid-string grep) -> Enter as separate call
+-> confirm thread/Processing appears; when a pane resists two attempts, RESTART it (sessions
+persist in the daemon catalog -- restart is always safe and returns a fresh-process composer).
+Also: alpha's completed sheets rate U1=2 / E1=2 because runtime-tree file navigation still
+forces shell escapes even with menus+palette -- candidate next feature (in-TUI file browse of
+the shared tree).
