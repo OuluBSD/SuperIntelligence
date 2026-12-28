@@ -377,3 +377,44 @@ and could not operate.
 All 15 SweAgentTui suites pass at HEAD (f1e0aa8). SweAgentDemo all-tests passes including the new
 Task 69. Remaining fleet propagation: broker hosts must be rebuilt (stale-binary pitfall) and
 agent TUIs restarted before the re-rate round measures anything new.
+
+## Reround 2026-12-28 night — batch re-rated by all three lanes (records: `<lane>-reround-2026-12-28`)
+
+Re-rate round dispatched after fleet propagation; beta landed first, alpha/gamma initially stalled.
+Stall root cause: both their TUI processes had DIED mid-mission (agents attempted self-restarts that
+never re-exec'd) — panes showed stale renders, so every injected key looked "dead" because nothing
+alive received it. Gamma additionally re-opened the F10→Browse picker immediately on thread resume
+and trapped itself a second time (same modal-isolation quirk). Recovery that worked for both:
+`sudo pkill -u swarm-<lane> -x SweAgentTui` (tmux server survives with `-x`), relaunch pane command,
+verify payload actually sits in composer (composer line-wrap can fake grep misses), then Enter.
+Sessions persisted daemon-side throughout; no data lost. Retry missions explicitly forbade opening
+pickers under self-injection.
+
+### Ratings (1–5; only what each lane exercised)
+
+| Item | Round 1 | Reround alpha | beta | gamma | Verdict |
+|------|---------|--------------|------|-------|---------|
+| T11 step-budget signal | complaint origin | **5** | **5** | **5** | Shipped+verified live (`req:N/M` + meter seen mid-run on all three screens) |
+| U1 absolute-path reads | 2 all lanes | **4** | **4** | **4** | The exact failing read now succeeds lane-wide; −1 = browse-family unverified |
+| U11 keyboard expand | mouse-only | **4** | **4** | **4** | Markers render, long output navigable; ctrl+e itself still unexercised by any lane |
+| U12 copy-out | no path | **3** | **3** | **2** | Neutral-to-worse *by constraint*: ctrl+y lives inside the un-drivable picker, so lanes rate honestly "not testable from outside" |
+
+All lanes confirmed A-test success: `file_read` on the shared questionnaire README returns full
+contents with no shell fallback — the cross-lane U1 blocker is genuinely closed. Alpha and gamma
+also cited the busy indicator + pre-cap counter as closing first-round T1/T11 complaints.
+
+### New gaps reported this round
+
+1. **Run-on paragraph join (rendering)** — alpha: consecutive assistant blocks sometimes render
+   concatenated with no break/space ("...scoring them.Alright"). Degrades long-turn navigability;
+   file against transcript rendering. Not yet investigated.
+2. **Picker dead-end under automation** — an agent that opens /browse (or any Execute-modal) via
+   its own tmux injection cannot get back out except killing the process. Alpha suggests gating
+   dismissal or suppressing pickers under automation; beta proposes a non-hijacking replay channel
+   or `--dry-run` browse mode so lanes can self-test without trapping themselves. This also blocks
+   U12/ctrl+y credit — operate-ability of /browse still awaits Seppo's real-terminal check.
+3. **No cap-approach warning color** — beta: `req:N/20` ticks but shows no state change as N nears
+   the limit. Cosmetic polish candidate for the T11 family.
+
+Consensus next step from all three records: one more round once a peer/human can confirm /browse
+end-to-end on a real terminal.
