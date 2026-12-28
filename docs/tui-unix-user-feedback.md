@@ -116,7 +116,9 @@ left empty, no Busy note seen afterwards. Two candidate explanations: (a) tmux w
 not the composer, and chars typed into a non-editable pane are dropped silently. Either way a
 HUMAN typing mid-answer would lose words with only a focus highlight (if any) to show why.
 Driver rule reinforced: poll the status line for idle (Processing/Thinking absent) BEFORE any
-send-keys, and prefer `send-keys -l`. Candidate fix: a visible "input goes to: Input pane" cue,
+send-keys, and prefer `send-keys -l`. tmux gotcha hit here: `-l` makes EVERY following argument
+literal -- `send-keys -l 'text' Enter` types the word "Enter"; send key names in a SEPARATE
+invocation without -l. Candidate fix: a visible "input goes to: Input pane" cue,
 or auto-focus-the-composer when keys arrive while it is unfocused in a thread view. **Mechanism
 CONFIRMED same evening**: on an established instance whose last turn had just completed, even
 `send-keys -l` + Esc left the composer untouched; after SIGTERM+relaunch the SAME injection
