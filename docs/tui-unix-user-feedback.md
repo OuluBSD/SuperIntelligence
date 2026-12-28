@@ -168,9 +168,14 @@ so the task loaded with phase_seq=0 and matched no phase — "(no tasks)" while 
 work sat in the store. A supervisor relying on plans_tasks would wrongly report zero progress.
 FIXED twice over: data repaired (phase resolved to phase_seq=1), AND plans_tasks now appends an
 UNFILED section listing any task whose phase_seq matches no known phase (SI a80638f) -- silent
-loss becomes visible loss. Daemons rebuilt + restarted to ship it; live recheck commissioned
-from gamma itself. Deeper candidate (OPEN): tolerant task loading that accepts a string phase
-and resolves it against the project's phase slugs, so hand-written JSON keeps working.
+loss becomes visible loss. Daemons rebuilt + restarted to ship it; **VERIFIED LIVE by gamma
+itself**: re-run shows "#1 [done] Prove ManagerApp sees agent memory/tasks (u3)" under ph1, no
+UNFILED noise; gamma authorized to annotate both friction records as resolved. Deeper candidate
+(OPEN): tolerant task loading that accepts a string phase and resolves it against the project's
+phase slugs, so hand-written JSON keeps working.
 
 Gamma also noted (unfiled, low priority): events.jsonl contains verbatim DUPLICATED entries --
-possible logging quirk worth one look before round 2 telemetry reads.
+CONFIRMED (4 of 20 lines identical): concurrent collects double-append the same delta (no
+locking). Fixed with an exclusive flock around collect() (SI 4f01c8b); contention path tested
+("another collect is running; skipping"). Note: this sblo shell predates tonight's usermod, so
+swarmjam writes from here need `sg swarm-coders` or sudo until next login.
