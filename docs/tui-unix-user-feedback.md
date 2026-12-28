@@ -125,10 +125,12 @@ focus to it. Keep OPEN as the focus-cue / refocus fix.
 
 F11 — **Gamma TUI went UNRESPONSIVE right after its long turn completed** (observed
 2026-12-28-late): the pane froze on the last frame; every injected key (letters, Esc, Enter)
-was ignored; process stayed alive burning ~6% CPU with repeated `recvfrom` syscalls (syscall
-nr 45 sampled 5x, two threads) and NO screen updates over multi-second samples -- an idle TUI
-should be near-0% parked on stdin. Repro hint: it happened immediately after the turn that ran
-many tool calls (req 11 / tools 10+, 85K input tokens) reached completion -- i.e. possible
+was ignored; process stayed alive with repeated `recvfrom` syscalls (nr 45 sampled 5x, two
+threads) and NO screen updates over multi-second samples. An earlier "~6% CPU spin" claim was
+RETRACTED -- `ps %cpu` there was a cumulative average, and a healthy idle peer (alpha) shows
+the same ~5% while blocked normally in `poll` (nr 7); the solid evidence is frozen frame +
+dead keys + non-poll syscall, not CPU. Repro hint: it happened immediately after the turn that
+ran many tool calls (req 11 / tools 10+, 85K input tokens) reached completion -- i.e. possible
 post-turn state corruption in the live (daemon-backed) path, not the fake replays. Recovery:
 SIGTERM + relaunch (session survives in the daemon catalog). Impact: HIGH for the monitor lane
 -- a supervisor whose view is a dead pane sees nothing and cannot act. Diagnosis needs a live
