@@ -359,6 +359,8 @@ bool Agent::Compact(const String& instructions, bool preserve_cancel)
 		model = env_model;
 	Vector<Tool*> none;
 	ChatMessage response;
+	if(WhenResponseStart)
+		WhenResponseStart();
 	provider->SetCancelToken(&cancel_requested);
 	bool generated;
 	if(WhenTextDelta)
@@ -557,6 +559,8 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		}
 		step++;
 		ChatMessage response;
+		if(WhenResponseStart)
+			WhenResponseStart();
 		provider->SetCancelToken(&cancel_requested);
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
 		bool generated;

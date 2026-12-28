@@ -44,6 +44,10 @@ struct AgentSessionRuntime::RuntimeSession {
 	int64 stream_sequence = 0;
 	String stream_error;
 	bool stream_active = false;
+	// The first response start of a turn is not relayed: the turn's own beginning already tells
+	// consumers where accumulation starts, and keeping the wire identical for single-request
+	// turns leaves every existing event-sequence consumer untouched.
+	bool stream_first_response = true;
 	bool recovered = false;
 	// APPROVED_TOOLS: the tool call waiting for a decision; guarded by the runtime's mutex_.
 	std::condition_variable approval_wake;
@@ -328,6 +332,25 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		agent.WhenTextDelta = delta_event(AgentSessionStreamKind::TEXT_DELTA);
 	if(stream_policy_ == AgentSessionTextStreamPolicy::TEXT_AND_REASONING_DELTAS)
 		agent.WhenReasoningDelta = delta_event(AgentSessionStreamKind::REASONING_DELTA);
+	// Boundary between the provider requests inside one turn (tool rounds). The leading marker
+	// of a turn is swallowed so single-request event streams stay byte-identical to before.
+	agent.WhenResponseStart = [this, raw] {
+		std::lock_guard<std::mutex> lock(raw->stream_mutex);
+		if(!raw->stream_active)
+			return;
+		if(raw->stream_first_response) {
+			raw->stream_first_response = false;
+			return;
+		}
+		AgentSessionStreamEvent event;
+		event.session_id = raw->info.id;
+		event.turn_id = raw->stream_turn_id;
+		event.sequence = raw->stream_sequence++;
+		event.kind = AgentSessionStreamKind::RESPONSE_START;
+		if(WhenStream)
+			WhenStream(event);
+		RelayStreamEvent(event);
+	};
 	agent.WhenConversationChanged = [this, raw](const Conversation& conversation) {
 		{
 			std::lock_guard<std::mutex> snapshot_lock(raw->snapshot_mutex);
@@ -1504,6 +1527,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 			session->stream_turn_id = session->info.id + ":" + AsString(++session->stream_turn_count);
 			session->stream_sequence = 0;
 			session->stream_error.Clear();
+			session->stream_first_response = true;
 			session->stream_active = true;
 		}
 		bool ok = job == JOB_COMPACT ? session->agent.Compact(job_text, true)

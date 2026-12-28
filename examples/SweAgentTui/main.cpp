@@ -1683,6 +1683,39 @@ static String ReconcileStreamedText(const String& snapshot_answer, const String&
 	return streamed;
 }
 
+// The streamed buffer of a multi-response turn holds every response joined with "\n\n", marked
+// by `starts` (character offsets; starts[0] == 0). Only the LAST response is still being generated
+// -- earlier ones are persisted messages the transcript already shows -- so the live remainder is
+// the suffix of whichever segment the persisted message matches, plus any later segments that
+// raced ahead of persistence. Falls back to the flat rule when no boundaries are known.
+static String ReconcileSegmentedRemainder(const String& snapshot_answer, const String& streamed,
+                                          const Vector<int>& starts)
+{
+	if(snapshot_answer.IsEmpty())
+		return streamed; // nothing persisted yet: show the whole live buffer, as before
+	if(starts.GetCount() <= 1)
+		return ReconcileStreamedText(snapshot_answer, streamed);
+	for(int i = starts.GetCount() - 1; i >= 0; i--) {
+		int begin = starts[i];
+		// starts[] point past the "\n\n" joins, so a segment's own text ends two before the
+		// next start (the final segment runs to the buffer end).
+		int end = i + 1 < starts.GetCount() ? starts[i + 1] - 2 : streamed.GetCount();
+		String seg = streamed.Mid(begin, end - begin);
+		if(seg.Find(snapshot_answer) != 0)
+			continue;
+		String out = seg.Mid(snapshot_answer.GetCount());
+		for(int j = i + 1; j < starts.GetCount(); j++) {
+			int jb = starts[j];
+			int je = j + 1 < starts.GetCount() ? starts[j + 1] - 2 : streamed.GetCount();
+			if(!out.IsEmpty())
+				out << "\n\n";
+			out << streamed.Mid(jb, je - jb);
+		}
+		return out;
+	}
+	return ReconcileStreamedText(snapshot_answer, streamed);
+}
+
 static String SafeTranscriptText(const String& text)
 {
 	String out;
@@ -1797,6 +1830,10 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, TextCtrl::EditPos> view_positions_;
 	VectorMap<String, bool> view_follow_;
 	VectorMap<String, String> stream_turns_, stream_text_;
+	// Character offsets where each provider response's deltas began inside stream_text_. A turn
+	// with several responses (tool rounds between) keeps the segments apart so reconciliation
+	// compares against the message actually being streamed, not the whole fused buffer.
+	VectorMap<String, Vector<int> > stream_seg_starts_;
 	VectorMap<String, int64> stream_next_sequence_;
 	String selected_id_, rendered_text_;
 	bool details_ = false, fake_ = false, viewport_test_ = false, markdown_test_ = false;
@@ -2272,19 +2309,32 @@ class SessionWindow : public TopWindow {
 		if(!selected_id_.IsEmpty() && runtime_->GetConversation(selected_id_, snapshot)) {
 			Size cell = CellSize();
 			int width = cell.cx > 0 ? max(2, transcript_.GetSize().cx / cell.cx - 11) : 70;
-			String streamed, snapshot_answer, remainder;
+			String streamed, snapshot_answer, remainder, live_src;
 			int answer_id = -1, override_id = -1;
 			int stream = stream_text_.Find(selected_id_);
 			if(stream >= 0 && !stream_text_[stream].IsEmpty()) {
 				streamed = stream_text_[stream];
+				live_src = streamed;
+				Vector<int> seg_starts;
+				int sg = stream_seg_starts_.Find(selected_id_);
+				if(sg >= 0) seg_starts = clone(stream_seg_starts_[sg]);
 				Vector<int> path = snapshot.GetPath();
 				if(!path.IsEmpty()) {
 					const ConversationMessage& msg = snapshot.Get(path.Top());
 					if(msg.role == "assistant" && !msg.content.IsEmpty()) { snapshot_answer = msg.content; answer_id = msg.id; }
 				}
-				remainder = ReconcileStreamedText(snapshot_answer, streamed);
-				if(!remainder.IsEmpty() && !snapshot_answer.IsEmpty() && streamed.StartsWith(snapshot_answer))
-					override_id = answer_id;
+				remainder = ReconcileSegmentedRemainder(snapshot_answer, streamed, seg_starts);
+				if(!snapshot_answer.IsEmpty()) {
+					// The message being streamed is the LAST response of the turn; its live text
+					// replaces it in place only when that segment continues the persisted content.
+					String last_seg = seg_starts.GetCount()
+					                ? streamed.Mid(seg_starts.Top(), streamed.GetCount() - seg_starts.Top())
+					                : streamed;
+					if(last_seg.StartsWith(snapshot_answer)) {
+						override_id = answer_id;
+						live_src = last_seg;
+					}
+				}
 			}
 			if(ActiveTheme().message_panels) {
 				AgentSessionInfo info;
@@ -2296,7 +2346,7 @@ class SessionWindow : public TopWindow {
 				// built again once if the new text shows or hides that scroll bar.
 				auto columns = [&] { return cell.cx > 0 ? max(10, min(GetSize().cx / cell.cx, transcript_.TextColumns() + 2)) : 80; };
 				for(int pass = 0, cols = columns(); pass < 2; pass++) {
-					TranscriptBuilder b = BuildStyledTranscript(snapshot, info, running, override_id, streamed,
+					TranscriptBuilder b = BuildStyledTranscript(snapshot, info, running, override_id, live_src,
 					                                            override_id < 0 ? remainder : String(), cols);
 					if(info.status == "error" && !info.last_error.IsEmpty())
 						b.Error("Error: " + ReadableTurnError(info.last_error));
@@ -2311,7 +2361,7 @@ class SessionWindow : public TopWindow {
 				}
 			}
 			else {
-			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, streamed);
+			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, live_src);
 			if(override_id < 0 && !remainder.IsEmpty()) display.Message("assistant", remainder);
 			AgentSessionInfo info; // a failed turn (no key, bad model, HTTP error) ends with its error
 			if(runtime_->GetInfo(selected_id_, info) && info.status == "error" && !info.last_error.IsEmpty())
@@ -3619,20 +3669,38 @@ private:
 		PostCallback([this, guard, session_id, turn_id, sequence, kind, delta, error] {
 			if(!guard->load() || !runtime_) return;
 			bool reasoning = kind == AgentSessionStreamKind::REASONING_DELTA;
-			if(kind == AgentSessionStreamKind::TEXT_DELTA || reasoning) {
+			bool boundary = kind == AgentSessionStreamKind::RESPONSE_START;
+			if(kind == AgentSessionStreamKind::TEXT_DELTA || reasoning || boundary) {
 				int turn = stream_turns_.Find(session_id);
 				if(turn < 0 || stream_turns_[turn] != turn_id) {
 					stream_turns_.GetAdd(session_id) = turn_id;
 					stream_text_.GetAdd(session_id).Clear();
 					stream_reasoning_.GetAdd(session_id).Clear();
+					stream_seg_starts_.GetAdd(session_id).Clear();
+					stream_seg_starts_.GetAdd(session_id).Add(0);
 					reasoning_mark_.GetAdd(session_id) = 0;
 					turn_assistants_.GetAdd(session_id) = -1;
 					stream_next_sequence_.GetAdd(session_id) = 0;
 				}
 				int next = stream_next_sequence_.Find(session_id);
 				if(next < 0 || stream_next_sequence_[next] != sequence) return;
-				(reasoning ? stream_reasoning_ : stream_text_).GetAdd(session_id) << delta;
 				stream_next_sequence_.GetAdd(session_id) = sequence + 1;
+				if(boundary) {
+					// A new provider response began inside this turn (a tool round ended): keep
+					// the two responses apart instead of fusing their texts into a run-on line.
+					int rmark = stream_reasoning_.Find(session_id);
+					if(rmark >= 0 && !stream_reasoning_[rmark].IsEmpty())
+						stream_reasoning_[rmark] << "\n\n";
+					int xt = stream_text_.Find(session_id);
+					if(xt >= 0) {
+						if(!stream_text_[xt].IsEmpty())
+							stream_text_[xt] << "\n\n";
+						stream_seg_starts_.GetAdd(session_id).Add(stream_text_[xt].GetCount());
+					}
+				}
+				else {
+					(reasoning ? stream_reasoning_ : stream_text_).GetAdd(session_id) << delta;
+				}
 				// Only the styled transcript shows streamed reasoning.
 				if(reasoning && !ActiveTheme().message_panels) return;
 			}
@@ -3642,6 +3710,8 @@ private:
 					stream_turns_.Remove(turn);
 					int text = stream_text_.Find(session_id);
 					if(text >= 0) stream_text_.Remove(text);
+					int segs = stream_seg_starts_.Find(session_id);
+					if(segs >= 0) stream_seg_starts_.Remove(segs);
 					int r = stream_reasoning_.Find(session_id);
 					if(r >= 0) stream_reasoning_.Remove(r);
 					if((r = reasoning_start_.Find(session_id)) >= 0) {
@@ -4087,8 +4157,21 @@ static bool RunViewportFormatTests()
 	                        ReconcileStreamedText("hel", "hello") == "lo" &&
 	                        ReconcileStreamedText("hello", "hello").IsEmpty() &&
 	                        ReconcileStreamedText("hello world", "hello").IsEmpty();
-	bool ok = Check(stream_reconcile,
-	                "stream text reconciles with empty, partial and authoritative snapshots without duplication");
+	// A multi-response turn streams as segments joined with "\n\n"; the remainder must be the
+	// suffix of the segment the persisted message matches -- never a run-on across responses.
+	Vector<int> seg23;
+	seg23.Add(0);
+	seg23.Add(7);                          // "first" + "\n\n" + "second half"
+	bool segmented_reconcile =
+	    ReconcileSegmentedRemainder("", "first\n\nsecond half", seg23) == "first\n\nsecond half" &&
+	    ReconcileSegmentedRemainder("first", "first\n\nsecond half", seg23) == "second half" &&
+	    ReconcileSegmentedRemainder("second ", "first\n\nsecond half", seg23) == "half" &&
+	    ReconcileSegmentedRemainder("second half", "first\n\nsecond half", seg23).IsEmpty() &&
+	    ReconcileSegmentedRemainder("nomatch", "first\n\nsecond half", seg23) == "first\n\nsecond half" &&
+	    ReconcileSegmentedRemainder("hel", "hello", Vector<int>()) == "lo";
+	bool ok = Check(stream_reconcile && segmented_reconcile,
+	                "stream text reconciles with empty, partial and authoritative snapshots without duplication, "
+	                "and multi-response turns keep their response boundaries");
 	Conversation c;
 	int root = c.Add(-1, "user", "Show details").id;
 	int answer = c.Add(root, "assistant", "Working").id;

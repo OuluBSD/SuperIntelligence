@@ -30,6 +30,11 @@ public:
 	Event<const String&>                  WhenTextDelta;
 	// Visible reasoning as it streams (opt-in, like WhenTextDelta).
 	Event<const String&>                  WhenReasoningDelta;
+	// Fires on the agent thread right before EVERY provider request of a turn. A turn is one
+	// ExecuteTask that can span several requests (tool rounds in between); stream consumers that
+	// accumulate deltas into one buffer need this boundary to keep responses from fusing into
+	// run-on text ("...them." + "Alright..." with no separator at the message boundary).
+	Function<void()>                      WhenResponseStart;
 	Event<const String&, const ValueMap&> WhenAction;
 	Event<const String&, const String&>   WhenObservation;
 	Event<const String&>                  WhenFinished;

@@ -732,7 +732,7 @@ public:
 
 class StreamingMockProvider : public LlmProvider {
 public:
-	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL };
+	enum Mode { ORDERED, INTERLEAVED, PARTIAL_ERROR, BLOCK_FOR_CANCEL, TOOL_ROUND };
 
 	String label;
 	Mode mode = ORDERED;
@@ -741,6 +741,7 @@ public:
 	std::atomic<bool>* cancel_token = nullptr;
 	std::atomic<int> stream_calls{0};
 	std::atomic<int> plain_calls{0};
+	std::atomic<int> steps{0};
 
 	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>& tools,
 	                    const String&, ChatMessage& response) override
@@ -769,6 +770,23 @@ public:
 			while((!cancel_token || !cancel_token->load()) && msecs() < deadline)
 				Sleep(2);
 			return false;
+		}
+		if(mode == TOOL_ROUND) {
+			int step = steps.fetch_add(1);
+			if(step == 0 && tools.GetCount() > 0) {
+				on_text("pre-tool-delta");
+				response.role = MessageRole::ASSISTANT;
+				response.content = String();
+				ToolCall& call = response.tool_calls.Add();
+				call.id = "multi-step-call";
+				call.name = "file_read";
+				call.arguments = "{\"path\": \"definitely-missing-regression.txt\"}";
+				return true;   // tool round: the agent runs it and requests again
+			}
+			on_text("post-tool-delta");
+			response.role = MessageRole::ASSISTANT;
+			response.content = label + " after-tool response";
+			return true;
 		}
 		if(mode == INTERLEAVED) {
 			on_text(label + "-delta-1");
@@ -4575,6 +4593,47 @@ static bool RunTest45()
 		runtime.Shutdown();
 	}
 
+	// A turn spanning two provider requests marks the second one with RESPONSE_START (the
+	// leading marker is swallowed): stream consumers keep the responses apart instead of
+	// fusing them into run-on text -- the 2026-12-28 fleet transcript report.
+	{
+		String workspace = make_workspace("multi-step-workspace");
+		String catalog = AppendFileName(root, "multistep-catalog.json");
+		StreamingMockProvider provider;
+		provider.label = "multi";
+		provider.mode = StreamingMockProvider::TOOL_ROUND;
+		StreamEventLog log;
+		AgentSessionRuntime runtime(catalog, [&](const AgentSessionInfo&) { return &provider; },
+		                           AgentSessionToolPolicy::STANDARD_TOOLS,
+		                           AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		runtime.WhenStream = [&](const AgentSessionStreamEvent& event) { log.Add(event); };
+		AgentConfig config;
+		configure(config, workspace);
+		String id, error;
+		bool created = runtime.Create("Multi-step", config, id, error);
+		bool sent = created && runtime.Send(id, "read the missing file then answer", error);
+		bool ready = sent && WaitForStreamState(runtime, id, provider, "ready");
+		check(ready, "multi-step stream completes");
+		auto events = log.Snapshot();
+		check(events.size() == 4, "two deltas plus one boundary and one terminal for a two-request turn");
+		if(events.size() == 4) {
+			check(events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
+			      events[0].text == "pre-tool-delta", "first response streams without a leading boundary");
+			check(events[1].kind == AgentSessionStreamKind::RESPONSE_START && events[1].sequence == 1 &&
+			      events[1].turn_id == events[0].turn_id && events[1].session_id == id,
+			      "the second request begins with an in-turn boundary");
+			check(events[2].kind == AgentSessionStreamKind::TEXT_DELTA && events[2].sequence == 2 &&
+			      events[2].text == "post-tool-delta", "second response deltas follow the boundary");
+			check(events[3].kind == AgentSessionStreamKind::COMPLETE && events[3].sequence == 3,
+			      "completion closes the turn");
+		}
+		Conversation conversation;
+		check(runtime.GetConversation(id, conversation) &&
+		      ConversationHasMessage(conversation, "assistant", "multi after-tool response"),
+		      "multi-step turn persists its final response");
+		runtime.Shutdown();
+	}
+
 	// Two independent sessions interleave their chunks while retaining per-turn sequence numbers.
 	{
 		String workspace_a = make_workspace("interleave-a");
@@ -4765,10 +4824,15 @@ static bool RunTest45()
 		bool created = runtime.Create("No tools while streaming", config, id, error);
 		bool no_tools = created && CheckNoToolsTurn(runtime, id, provider, marker, String(), "Streaming no-tools");
 		auto events = log.Snapshot();
-		check(no_tools && events.size() == 2 &&
-		      events[0].kind == AgentSessionStreamKind::TEXT_DELTA && events[0].sequence == 0 &&
-		      events[1].kind == AgentSessionStreamKind::COMPLETE && events[1].sequence == 1,
-		      "streaming policy does not bypass NO_TOOLS");
+		// Two scripted requests: the rejected tool call (empty content -- no delta), then the
+		// final content response. The turn's first request carries no boundary marker; the
+		// retry request does, right before its delta.
+		check(no_tools && events.size() == 3 &&
+		      events[0].kind == AgentSessionStreamKind::RESPONSE_START && events[0].sequence == 0 &&
+		      events[1].kind == AgentSessionStreamKind::TEXT_DELTA && events[1].sequence == 1 &&
+		      events[1].text.Find("No tool was executed.") >= 0 &&
+		      events[2].kind == AgentSessionStreamKind::COMPLETE && events[2].sequence == 2,
+		      "streaming policy does not bypass NO_TOOLS, and the retry request is marked");
 		runtime.Shutdown();
 	}
 
