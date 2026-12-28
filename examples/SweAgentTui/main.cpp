@@ -1716,6 +1716,71 @@ static String ReconcileSegmentedRemainder(const String& snapshot_answer, const S
 	return ReconcileStreamedText(snapshot_answer, streamed);
 }
 
+// The --dry browse channel (Seppo, 2026-12-28 night): what /browse shows a scripted session
+// without opening a popup -- one directory listing or file dump as plain text, and errors come
+// back as text too, so a caller never has to raise an Execute() modal just to learn that a path
+// does not exist. Free-standing so the headless suites can assert on it without a window.
+static String DryBrowseListing(const String& start)
+{
+	String root = TrimBoth(start);
+	if(root.IsEmpty())
+		return "browse --dry: nothing to browse from; pass one: /browse --dry <path>";
+	root = NormalizePath(root);
+	const int CAP = 300;  // entries per section before omission kicks in
+	const int FCAP = 400; // lines of a dumped file
+	if(DirectoryExists(root)) {
+		Vector<String> dirs, files;
+		FindFile ff(AppendFileName(root, "*"));
+		while(ff) {
+			String name = ff.GetName();
+			// Advance every pass: a `continue` past ff.Next() spins here forever on "."
+			if(name != "." && name != "..")
+				(ff.IsFolder() ? dirs : files).Add(name);
+			ff.Next();
+		}
+		Sort(dirs);
+		Sort(files);
+		String out = Format("browse (dry) %s", root);
+		out += Format("\n%d directories, %d files", dirs.GetCount(), files.GetCount());
+		int omitted = 0;
+		for(int i = 0; i < dirs.GetCount(); i++) {
+			if(i < CAP) out += "\n" + dirs[i] + "/";
+			else        omitted++;
+		}
+		for(int i = 0; i < files.GetCount(); i++) {
+			if(i < CAP) out += "\n" + files[i];
+			else        omitted++;
+		}
+		if(omitted)
+			out += Format("\n... %d more omitted; descend with /browse --dry <folder>", omitted);
+		return out;
+	}
+	String content = LoadFile(root);
+	if(content.IsVoid())
+		return Format("browse --dry: not a folder or readable file: %s", root);
+	// A manual line walk: this tree's staged Split is not trustworthy for display caps.
+	String out = Format("browse (dry) %s", root);
+	int i = 0, lines = 0, shown = 0;
+	bool truncated = false;
+	while(i <= content.GetCount()) {
+		int nl = content.Find('\n', i);
+		if(nl < 0 && i >= content.GetCount())
+			break;
+		String line = nl < 0 ? content.Mid(i) : content.Mid(i, nl - i);
+		lines++;
+		if(shown < FCAP) { out += "\n" + line; shown++; }
+		else             truncated = true;
+		if(nl < 0)
+			break;
+		i = nl + 1;
+	}
+	if(truncated)
+		out += Format("\n... %d more lines omitted", lines - shown);
+	else
+		out += Format("\n-- %d line%s", lines, lines == 1 ? "" : "s");
+	return out;
+}
+
 static String SafeTranscriptText(const String& text)
 {
 	String out;
@@ -1877,6 +1942,9 @@ class SessionWindow : public TopWindow {
 	int64 toast_until_ = 0;                       // ClockMs() when the toast goes
 	BusyNote busy_note_;                          // the input bar's note after a refused send
 	VectorMap<String, HistoryBrowse> browse_;     // by session: Up/Down through its earlier prompts (Task51)
+	// The --dry channel's listing per thread (Seppo, 2026-12-28 night): one ephemeral text rides
+	// the next render as a local message; it never reaches the runtime or the model.
+	VectorMap<String, String> browse_notes_;
 	bool shell_mode_ = false;
 	bool quit_confirmed_ = false; // F10 asks once per run, not every time (CMD_QUIT guard)
 	// Memory record editing state (/memory -> ctrl+e): the composer temporarily holds the
@@ -2018,7 +2086,7 @@ class SessionWindow : public TopWindow {
                 if(!msg.finish.IsEmpty()) result.Put("Finish: " + SafeTranscriptText(msg.finish) + "\n");
                 // Token usage is in the footer's counter, as in noctium, not in the history.
             }
-            else if(msg.role == "tool") result.Put("Tool result [" + msg.tool_call_id + "]: " + SafeTranscriptText(ClipToolResult(msg.content)) + "\n");
+            else if(msg.role == "tool") result.Put("Tool result [" + msg.tool_call_id + "]: " + SafeTranscriptText(ClipToolResult(msg.content, msg.tool_call_id == "browse-dry" ? 500 : 30)) + "\n");
         }
         return result;
     }
@@ -2253,7 +2321,8 @@ class SessionWindow : public TopWindow {
 				else if(m.role == "tool") {
 					if(!HasToolCall(c, path, start, k, m.tool_call_id)) {
 						String key = sid + "/tool:" + m.tool_call_id;
-						b.ToolBlock(key, "Tool result", m.content, true, blocks_.IsOpen(key));
+						b.ToolBlock(key, m.tool_call_id == "browse-dry" ? String("Browse (dry)") : String("Tool result"),
+						            m.content, true, blocks_.IsOpen(key));
 						b.Blank();
 					}
 					final_answer = false;
@@ -2336,6 +2405,17 @@ class SessionWindow : public TopWindow {
 					}
 				}
 			}
+			// The --dry channel's note rides this render only: appended after everything the
+			// runtime persisted (so the reconciliation above still sees the real last message),
+			// removed again before the progress checks touch the snapshot.
+			int note_msg = -1;
+			int note = browse_notes_.Find(selected_id_);
+			if(note >= 0 && !selected_id_.IsEmpty()) {
+				ConversationMessage& nm = snapshot.Add(snapshot.GetLast(), "tool", browse_notes_[note]);
+				nm.local = true;
+				nm.tool_call_id = "browse-dry";
+				note_msg = nm.id;
+			}
 			if(ActiveTheme().message_panels) {
 				AgentSessionInfo info;
 				runtime_->GetInfo(selected_id_, info);
@@ -2372,6 +2452,8 @@ class SessionWindow : public TopWindow {
 				rendered_text_ = display.text;
 			}
 			}
+			if(note_msg >= 0)
+				snapshot.Remove(note_msg); // the note was render-only; the snapshot goes on untouched
 			CheckToolCalls(selected_id_, ConversationProgress(snapshot, false));
 			int64 in, out;
 			AgentSessionInfo now;
@@ -2967,6 +3049,21 @@ class SessionWindow : public TopWindow {
 	// and plans no longer forces a shell escape. Writes stay out of this surface on purpose.
 	enum { BR_UP = -2, BR_COPY = 2 };
 	void BrowseFiles(const String& start) {
+		// The --dry / --dry-run channel: no picker, no popups -- the listing replaces this
+		// thread's note and shows at the transcript end on the next render. Every outcome (a
+		// listing, a dump, an error, an unknown flag) travels through the note so a scripted
+		// session always sees the result in its captures.
+		String arg = TrimBoth(start);
+		if(arg.GetCount() && arg[0] == '-') {
+			int sp = arg.Find(' ');
+			String flag = sp < 0 ? arg : arg.Mid(0, sp);
+			if(flag != "--dry" && flag != "--dry-run") {
+				SetBrowseNote(Format("browse: unknown flag %s; use /browse [--dry|--dry-run] [path]", flag));
+				return;
+			}
+			DryBrowse(sp < 0 ? String() : TrimBoth(arg.Mid(sp + 1)));
+			return;
+		}
 		String root = start;
 		if(root.IsEmpty()) {
 			AgentSessionInfo info;
@@ -3045,6 +3142,17 @@ class SessionWindow : public TopWindow {
 			}
 			ViewBrowsedFile(picked);
 		}
+	}
+	// The dry channel's two halves: build the listing, then park it on the thread. Without an
+	// open thread there is no transcript to render into, so a toast carries the short version.
+	void DryBrowse(const String& start) { SetBrowseNote(DryBrowseListing(start)); }
+	void SetBrowseNote(const String& text) {
+		if(selected_id_.IsEmpty()) {
+			ShowToast(text.GetCount() > 70 ? text.Mid(0, 70) + "..." : text);
+			return;
+		}
+		browse_notes_.GetAdd(selected_id_) = text; // replaces the thread's previous listing
+		RefreshConversation();
 	}
 	void ViewBrowsedFile(const String& path) {
 		String content = LoadFile(path);
@@ -3142,6 +3250,7 @@ class SessionWindow : public TopWindow {
 		String error;
 		if(!runtime_->Delete(id, error)) { ShowPopup(ThreadErrorSpec("Delete failed: " + error)); return false; }
 		drafts_.RemoveKey(id); view_positions_.RemoveKey(id); view_follow_.RemoveKey(id); browse_.RemoveKey(id);
+		browse_notes_.RemoveKey(id);
 		Recall().ForgetThread(id);
 		if(last_opened_ == id) last_opened_.Clear();
 		if(details_ && selected_id_ == id) { selected_id_.Clear(); ShowFront(); } // the open thread is gone: the front page
@@ -4374,6 +4483,28 @@ static bool RunComposerModeTests()
 		            ~("the summary starts the context; the counter drops: " + tokens()));
 	}
 	DeleteFolderDeep(workspace);
+	// The --dry browse channel's listing builder (Seppo, 2026-12-28 night): directories, files,
+	// error texts and the file dump all come back as strings -- no popup can appear from them.
+	{
+		String dry_root = NewTestWorkspace();
+		RealizeDirectory(dry_root);
+		RealizeDirectory(AppendFileName(dry_root, "zeta-dir"));
+		SaveFile(AppendFileName(dry_root, "alpha.txt"), "first");
+		String listing = DryBrowseListing(dry_root);
+		ok &= Check(listing.StartsWith("browse (dry) ") && listing.Find("\n1 directories, 1 files") >= 0 &&
+		            listing.Find("\nzeta-dir/") >= 0 && listing.Find("\nalpha.txt") >= 0,
+		            ~("the dry listing names both entries: " + listing));
+		String missing = DryBrowseListing(AppendFileName(dry_root, "no-such-thing"));
+		ok &= Check(missing.StartsWith("browse --dry: not a folder or readable file:"),
+		            "a missing path answers with text, never a popup");
+		ok &= Check(DryBrowseListing(String()).Find("nothing to browse from") >= 0,
+		            "an empty argument explains itself in text");
+		String doc = AppendFileName(dry_root, "doc.md");
+		SaveFile(doc, "# Title\nline two\nline three\n");
+		String dump = DryBrowseListing(doc);
+		ok &= Check(dump.Find("# Title") >= 0 && dump.Find("line three") >= 0 && dump.Find("-- 3 lines") >= 0,
+		            ~("the file dump shows its lines and count: " + dump));
+	}
 	SelectTheme(theme);
 	if(ok) Cout() << "COMPOSER_MODES_TEST_PASS\n";
 	return ok;

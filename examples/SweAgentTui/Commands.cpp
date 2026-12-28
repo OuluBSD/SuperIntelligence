@@ -43,8 +43,10 @@ static const CommandDef COMMANDS[] = {
 	  { {}, {} }, "/tasks", false, CN_PICKERS, true },
 	// The runtime-tree file browser (Seppo batch 2026-12-28, survey U1/E6/U12): browse folders
 	// from the thread's workspace out to any absolute path, view a file, ctrl+y copies it. It
-	// ends the shell escapes that reading shared docs and plans used to force.
-	{ CMD_BROWSE, "Browse files", "Agent", "Browse folders on disk, open a file; enter opens, ctrl+y copies",
+	// ends the shell escapes that reading shared docs and plans used to force. --dry / --dry-run
+	// (Seppo, 2026-12-28 night) prints the listing or dumps the file into the thread instead of
+	// opening popups -- the channel scripted sessions use where picker keys do not land.
+	{ CMD_BROWSE, "Browse files", "Agent", "Browse folders on disk (--dry prints a listing, no popups); enter opens, ctrl+y copies",
 	  { {}, {} }, "/browse", false, CN_PICKERS, true },
 	// History is focusable in every theme (Seppo, 2026-12-25); the keys differ. Noctium walks
 	// with 'i'/shift+tab/esc-in-input; kilo reaches it with alt+h and ESC brings the focus back
