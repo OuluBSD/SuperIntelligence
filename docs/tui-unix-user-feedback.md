@@ -181,3 +181,40 @@ CONFIRMED (4 of 20 lines identical): concurrent collects double-append the same 
 locking). Fixed with an exclusive flock around collect() (SI 4f01c8b); contention path tested
 ("another collect is running; skipping"). Note: this sblo shell predates tonight's usermod, so
 swarmjam writes from here need `sg swarm-coders` or sudo until next login.
+
+## Supervisor round 2 + fleet UI-gap exploration 2026-12-28-afternoon
+
+Seppo: "round 2, see what gamma notices now" + unix-user-agents should explore SweAgentTui for
+missing features. Gamma ran both missions (record: gamma-supervisor-round-2, shared scope);
+alpha/beta each got a TUI-only exploration assignment.
+
+F12 — **Max-steps cap ate the deliverable**: alpha and beta both hit "Error: Max steps reached
+without task completion" mid-exploration (187K/173K input tokens) and their exploration notes
+were never saved. The error DOES render visibly (good -- better than silence), but the agent
+loses in-flight work. Candidates: (a) system-prompt nudge "when the step budget runs low,
+persist findings first"; (b) auto-draft of partial state on cap-hit. Disposition: OPEN, fix
+candidate agreed direction not yet chosen. Follow-up sent: save records from existing notes
+in a short turn (records arriving: alpha-tui-exploration, beta-tui-exploration).
+
+F13 — **Referenced record not persisted**: gamma's round-2 report cites "gamma-ui-gaps ... full
+detail" but no such record exists in ANY scope (shared, project, personal checked). Claim vs
+store divergence -- exactly the silent-failure family as F5. Could be turn truncation rather
+than a tool failure; asked gamma to re-save explicitly. OPEN pending answer.
+
+Gamma UI-gap preliminary list (from its own keyboard-only pass, triage):
+- "?" does NOT open help -- silently types into the composer. Real discoverability gap for
+  humans too; candidate: F1/? bound to a help popup listing keys (footer hints already exist;
+  a full map does not).
+- Keybinding discovery is trial-and-error against a live agent (typed text becomes a request).
+  Same fix family as above.
+- Workspace "(not configured)" display -- KNOWN F1/F6, still lying in every thread header.
+- Long tool output collapses to "... Click to expand" -- MOUSE affordance with no found
+  keyboard equivalent; accessibilty gap, candidate: Tab/Enter-to-expand binding.
+- Exit path Ctrl-C then F10 works (escape hatch exists) -- positive note, no action.
+
+Observability observations carried forward: burst-flush clusters stamp many sessions with one
+identical ts (ordering unreliable in events.jsonl); BOARD.md had one stale announcement note
+while later status lived only in gamma's monitor note -- agents don't append reconcile status
+to the board spontaneously; gamma flagged both for round-3 monitoring. Also: legacy per-account
+silo /home/swarm-gamma/Plans/ still sits around unused post-PLANS_ROOT switch -- cleanup
+candidate once proven dead.
