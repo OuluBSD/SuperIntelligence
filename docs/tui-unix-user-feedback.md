@@ -143,3 +143,34 @@ until capture shows none; THEN type assignment (send-keys -l) + single Enter; po
 every ~30s; read results via grep on scrollback (-S -60); F6 interrupts if needed. Alt+letter
 opens Manager menus (bare arrows do not move the menu bar; Down/Enter work on lists). Esc at top
 level quits -- navigate with deliberate presses, capture with -e to see highlights.
+
+## Supervisor monitor lane, first round 2026-12-28-late (gamma as pure observer)
+
+Seppo's directive: one agent (gamma/supervisor) only MONITORS the others through SweAgentTui --
+chat/messageboard, common memory, todo state -- and complains about every gap. First round ran
+exactly as assigned: gamma surveyed daemons, session catalogs, git state, event logs, mailbox and
+board tools through its own thread, saved `gamma-supervisor-round-1` plus two friction records
+into the SHARED Plans root. Verdict: the observe-only role WORKS at round-1 depth -- but the
+complaints are real, and two are hard bugs:
+
+SF1 (= supervisor-friction-1) — **Project-scope writes blocked by a 2755 tree**:
+shared-plans/SwarmJam/jam/{memory,tasks,phases} were created setgid WITHOUT group-write, so
+swarm-gamma got EACCES writing project-scope memory ("cannot write .../memory/....json").
+Same first-writer family as finding #18 and the .sweagent trap. FIXED: chmod g+rwX + setgid
+across shared-plans live; provision script section 3b now heals or pre-creates the tree;
+write-probe as swarm-gamma passes (PROJECT_SCOPE_WRITE_OK). Also found en route: SIX leaked
+root-owned SweAgentBrokerHost processes from earlier ad-hoc runs — killed during the restart
+cycle; they explain several of tonight's root-owned artifacts.
+
+SF2 (= supervisor-friction-2) — **plans_tasks hid a done task entirely**: the backing record
+carried "phase": "<slug>" (string) where Task.phase_seq is an int; Jsonize ignores unknown keys,
+so the task loaded with phase_seq=0 and matched no phase — "(no tasks)" while real completed
+work sat in the store. A supervisor relying on plans_tasks would wrongly report zero progress.
+FIXED twice over: data repaired (phase resolved to phase_seq=1), AND plans_tasks now appends an
+UNFILED section listing any task whose phase_seq matches no known phase (SI a80638f) -- silent
+loss becomes visible loss. Daemons rebuilt + restarted to ship it; live recheck commissioned
+from gamma itself. Deeper candidate (OPEN): tolerant task loading that accepts a string phase
+and resolves it against the project's phase slugs, so hand-written JSON keeps working.
+
+Gamma also noted (unfiled, low priority): events.jsonl contains verbatim DUPLICATED entries --
+possible logging quirk worth one look before round 2 telemetry reads.

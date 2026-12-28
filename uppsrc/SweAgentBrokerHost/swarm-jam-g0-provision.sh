@@ -46,6 +46,19 @@ for a in "${AGENTS[@]}"; do
 done
 say "sandbox root $JAM_ROOT ready (runtime/origin/tooling/logs)"
 
+# --- 3b. Shared Plans tree: supervisor-friction-1 (G3) -- the SwarmJam project dirs were
+# created by a single account's tool run and kept 2755 (setgid, NO group-write), so every
+# OTHER agent got EACCES on project-scope memory/task writes. Heal whatever exists; also
+# pre-create the tree correctly so future bindings never hit the trap.
+if [ -d "$JAM_ROOT/runtime/shared-plans" ]; then
+	sudo chmod -R g+rwX "$JAM_ROOT/runtime/shared-plans"
+	sudo find "$JAM_ROOT/runtime/shared-plans" -type d -exec sudo chmod g+s {} +
+	say "shared-plans healed (group-write + setgid throughout)"
+else
+	sudo install -d -g swarm-coders -m 2775 "$JAM_ROOT/runtime/shared-plans"
+	say "shared-plans pre-created group-writable"
+fi
+
 # --- 4. Local bare origin per agent design ruling Q2 (NO GitHub for agents) ---
 if [ ! -d "$JAM_ROOT/origin/jam.git" ]; then
 	sudo -u swarm-alpha git init --bare -b main "$JAM_ROOT/origin/jam.git"
