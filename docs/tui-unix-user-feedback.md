@@ -238,4 +238,36 @@ session creation and Import, AND resolved-at-catalog-read for old records carryi
 thread header falls back to the session workspace when no explicit link exists, so "(not
 configured)" finally means genuinely unset. Live verification via fresh threads + agent reports
 pending. This closes the most-reported item in the whole ledger (gamma, alpha, beta all hit it
-independently across two rounds).
+independently across two rounds). **VERIFIED**: alpha's screen shows `workspace:
+/home/swarm-alpha/jam` in the thread header -- the lying display is gone.
+
+### Consolidated UI-gap triage from the three exploration logs (alpha/beta/gamma, project scope)
+
+All three agents wrote gap logs (alpha-tui-exploration, beta-tui-exploration, gamma-ui-gaps --
+under SwarmJam/jam/memory, NOT user-memory; my first search looked in the wrong scope and
+wrongly reported them missing -- correction noted for honesty). Convergent findings, dispatched:
+
+**SHIPPED 2026-12-28-late (SI 4c69f00), each live-verified on gamma:**
+1. "?" on an empty composer fired a literal "?" request at the live agent (all three logs, their
+   #1 item: tokens burned, junk "?" thread created by beta's probe). Now opens the command
+   palette -- full key list with shortcuts -- which was already the /help target. Verified: one
+   keypress renders "Commands / Send enter,f5 / Interrupt f6 ...".
+2. F10 killed the entire app with zero confirm (beta #4 HIGH). Now asks "Quit SweAgentTui?
+   Threads stay saved" with Quit/Stay; confirmed once per run after that. Verified: dialog
+   appears, process survives.
+3. Startup discoverability (alpha #1-2): status bar now names "? help / commands" instead of
+   showing nothing at rest.
+
+**OPEN from the same logs, ranked:** silent input loss when focus is off-composer (alpha #5
+CRITICAL -- the human twin of F10; wants a focus cue or auto-refocus); keyboard expand/collapse
+for collapsed tool output ("Click to expand" is mouse-only -- gamma #5/beta #5); modal-bare-key
+confusion in composer vs palette (alpha #3); unlabeled Ctrl-O stash panel (alpha #4); copy-out
+is /copy-answer-only (alpha #8/beta #7); peer-thread browsing needs blind 'l' (beta #6);
+workspace-dialog highlight invisible in captures (alpha #7).
+
+Process notes from the agents themselves: both alpha and beta REFUSED to re-save records they
+could see already existed ("re-saving identical content would just churn the timestamp") --
+good guard-rail behavior worth keeping; beta observed its cap-hit turn had saved successfully
+BEFORE dying, so deliverable-loss on max-steps (F12) is partial, not total, when saves happen
+early. Gamma asked whether to keep monitoring rounds going periodically -- answer pending from
+Seppo.
