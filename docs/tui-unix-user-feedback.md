@@ -298,3 +298,21 @@ drifted off the composer now SELF-HEAL -- the frame refocuses the composer and f
 eats words silently. The "?"-palette hook also works unfocused now. Smoke-tested live (typed char
 lands, backspace clears); nightly repro cases (post-turn injection) become type-safe by
 construction.
+
+### Fleet menubar + experience questionnaire kit 2026-12-28-evening (Seppo directives)
+
+Menubar ENABLED fleet-wide: `menu_bar: true` merged into all three accounts' sweagenttui.json
+(with TUIs stopped so no in-memory prefs overwrite it; dismissed_help preserved), verified
+rendering on all three panes ("1 Thread 2 Prompt 3 Agent 4 View 5 Threads 6 App", alt+1..6
+opens sections). Provision script seeds it for fresh accounts and merges it into existing
+configs without touching anything else (SI ca6777c).
+
+Questionnaire kit at shared-plans/docs/questionnaires/ (group-writable): README with rules +
+four sheets totalling exactly 50 anchored questions -- usability U1-U14, transparency T1-T12,
+security S1-S10, exploration/curiosity/satisfaction E1-E14. Scale 1-5, 3 = neutral, reason
+required per rating; answers go to one record per sheet (<agent>-qsurvey-<sheet>, topics
+[survey]). Seppo's explicit clause delivered to the fleet: FULL freedom to create/edit/
+overwrite/delete any shared memory record without asking -- stale records get fixed, and any
+guard blockage is itself survey material. Gamma additionally tasked to aggregate once all
+answersets exist (gamma-survey-summary: themes by score, surprising lows, what numbers hide).
+All three lanes dispatched and processing at dispatch time; collection watch running.
