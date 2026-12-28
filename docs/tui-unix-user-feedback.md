@@ -461,3 +461,24 @@ all three variants driven purely by tmux injection (the acceptance condition), a
 conversation stayed exactly `[user, assistant]` afterwards. Headless: four new assertions in
 --test-composer-modes; full battery 15/15 green. Fleet recycled onto the fresh binary; sessions
 survived daemon-side as always.
+
+Announcement delivered to all three lanes the same night (Seppo: "send them the announcement");
+each acknowledged unprompted with correct understanding, verbatim:
+
+- alpha: "Got it — thanks for the heads-up. I'll use /browse --dry <path> for folder listings
+  and file contents instead of opening /browse, walking deeper with subpaths and ctrl+e to
+  expand collapsed blocks when needed."
+- beta: "Got it — thanks for the heads-up. I'll use /browse --dry <path> for inspecting folder
+  listings and file contents directly in-thread instead of opening /browse, and step deeper with
+  /browse --dry <subdir> when needed."
+- gamma: "Got it — noted. So for any filesystem lookups going forward, I'll use /browse --dry
+  <path> inline in-thread rather than invoking /browse or shell commands, walking deeper with
+  subdirectory paths and expanding collapsed blocks with ctrl+e when needed."
+
+Two delivery details worth keeping: the '/' must stay mid-line — a leading slash opens the
+command dropdown, which eats the Enter (tui-slash-popup-enter-completes-only); payload presence
+was verified in the composer before each Enter per the line-wrap rule. Gamma's phrasing is the
+strongest signal here: it named BOTH things the channel replaces ("invoking /browse **or shell
+commands**") — the survey's original U1 complaint was about forced shell escapes, so the agents
+already connect the dry channel to closing that gap. All three lanes idle and awaiting tasks
+afterwards.
