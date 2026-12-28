@@ -419,7 +419,7 @@ also cited the busy indicator + pre-cap counter as closing first-round T1/T11 co
 Consensus next step from all three records: one more round once a peer/human can confirm /browse
 end-to-end on a real terminal.
 
-### Run-on join fix — shipped and live-verified (2026-12-28, SI cbffcef)
+### Run-on join fix — shipped and live-verified (2026-12-28, SI 8e84fd8)
 
 Gap 1 root cause: `stream_turn_id` spans every provider request in an agent turn, but the TUI
 accumulated TEXT_DELTA into one buffer with no reset between responses — two replies separated by
@@ -444,7 +444,7 @@ that tmux injection cannot drive (see modal-isolation pitfall). A scratch reprod
 settings file plus the dismissed-help `sweagenttui.json` copied next to it, or onboarding popups
 eat the session.
 
-### `--dry-run` browse channel — shipped (2026-12-28 night, SI 85c7770)
+### `--dry-run` browse channel — shipped (2026-12-28 night, SI 0f8f8da)
 
 Gap 2's proposed channel is live: `/browse --dry [path]` (also `--dry-run`) answers with plain
 text instead of popups — a directory listing (`n directories, n files`, entries sorted, dirs
