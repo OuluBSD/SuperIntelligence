@@ -72,8 +72,11 @@ appear with phases/tasks rendering and the memory record viewer working (author/
 detail pane). GAP: personal-scope records under <bound-root>/user-memory have NO nav surface --
 project Memory counter shows the per-project dir (0), and the top-level "Personal memory" row is
 wired to the DEFAULT root only. Team claims written by agents are therefore unreachable in the app
-despite correct bindings. Fix candidates: org-level personal memory node, or steer agents to
-project-scoped records now that SwarmJam/jam exists as a registered project. OPEN.
+despite correct bindings. **FIXED 2026-12-28** (BazaarCore 0d1e6cf): bound orgs now list a
+"Memory" section over <bound-root>/user-memory (`#orgmem:<org>` slugs resolve through every
+memory path -- list/detail/add/edit/search); project-less bound orgs became visible too (the
+zero-project invisibility trap documented above). Self-test extended; all memory checks PASS;
+verified live: SwarmJam > Memory shows all five agent claims with author/topics/body.
 
 F9 — ManagerApp navigation-stack suspect: single Escape from the (empty) Packages view killed the
 app; earlier, Esc-Esc from a memory record also quit. Possibly legitimate (top-level Esc quits)
