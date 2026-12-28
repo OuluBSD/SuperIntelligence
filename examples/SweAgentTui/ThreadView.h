@@ -37,7 +37,9 @@ String InputBarText(bool running, bool answering, int64 phase_secs);
 // The composer's idle hint: the theme's ask_hint, else noctium's sentence. Shown dimmed in
 // the empty input pane and written into it by Right (kilo's placeholder).
 String ComposerIdleHint();
-String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress);
+// `max_steps` (the session's step budget, 0 = unknown/unlimited) renders req as "N/max" so a
+// running turn shows its cap approaching before it hits it (T11, Seppo 2026-12-28).
+String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress, int max_steps = 0);
 // Preferences "Show reasoning in input pane while running": the bar text followed by
 // the first line of the turn's latest reasoning (at most `max_cells` cells of it).
 String InputBarWithReasoning(const String& bar, const String& reasoning, int max_cells = 80);

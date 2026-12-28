@@ -115,11 +115,14 @@ String ComposerIdleHint()
 	return hint.IsEmpty() ? String("What can I help with?") : hint;
 }
 
-String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress)
+String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress, int max_steps)
 {
 	if(!running)
 		return String();
-	return "[time:" + AsString(max<int64>(0, turn_secs)) + "s req:" + AsString(progress.requests) +
+	String req = AsString(progress.requests);
+	if(max_steps > 0) // T11: each provider request is one step; the "/max" shows the approaching cap
+		req += "/" + AsString(max_steps);
+	return "[time:" + AsString(max<int64>(0, turn_secs)) + "s req:" + req +
 	       " tools:" + AsString(progress.tools) + "]";
 }
 
@@ -454,8 +457,9 @@ bool RunThreadViewTests()
 	ok &= ViewExpect(InputBarText(false, false, 0) == "What can I help with?" &&
 	             InputBarText(true, false, 0) == "Thinking(0s)..." && InputBarText(true, true, 2) == "Processing(2s)..." &&
 	             InputBarRight(true, 2, ConversationProgress(c, false)) == "[time:2s req:1 tools:1]" &&
-	             InputBarRight(false, 2, p).IsEmpty(),
-	             "input bar texts follow the captures");
+	             InputBarRight(true, 2, ConversationProgress(c, false), 20) == "[time:2s req:1/20 tools:1]" &&
+	             InputBarRight(false, 2, p).IsEmpty() && InputBarRight(false, 2, p, 20).IsEmpty(),
+	             "input bar texts follow the captures; T11: a step budget renders req as N/max");
 	{
 		SelectTheme("kilo"); // kilo's composer invites inside the edit, keeping the bar clear
 		bool hint = InputBarText(false, false, 0).IsEmpty() &&
@@ -486,8 +490,10 @@ bool RunThreadViewTests()
 		bool fake_key = note.Bar(bar, 1000 + 60 * 1000, true) == bar; // the next key on the fake replay clock
 		note.Clear();
 		ok &= ViewExpect(none && shown && expired && idle && fake_key && note.Bar(bar, 1000, true) == bar &&
-		                 String(BUSY_SEND_TEXT).GetCount() + InputBarRight(true, 420, p).GetCount() + 3 < 104,
-		                 "a refused send shows the busy note in the input bar while the turn runs, for 5 s");
+		                 String(BUSY_SEND_TEXT).GetCount() + InputBarRight(true, 420, p).GetCount() + 3 < 104 &&
+		                 String(BUSY_SEND_TEXT).GetCount() + InputBarRight(true, 420, p, 100).GetCount() + 3 < 104,
+		                 "a refused send shows the busy note in the input bar while the turn runs, for 5 s; "
+		                 "the capped req:N/max still fits the 104-column bar");
 	}
 	Size pane(104, 54);
 	auto at = [&](const PopupSpec& s) { Size b = PopupBoxCells(s); return Rect(Point((pane.cx - b.cx) / 2, (pane.cy - b.cy) / 2), b); };

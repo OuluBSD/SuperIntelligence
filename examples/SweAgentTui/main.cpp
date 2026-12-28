@@ -2358,7 +2358,7 @@ class SessionWindow : public TopWindow {
 			bar = String(' ', 3 + SCANNER_CELLS + 2) + "F6 interrupt  " + bar;
 		status_.Scanner(scanner ? ScannerTick() : -1);
 		status_.SetText(bar);
-		status_.Right(InputBarRight(running, now - start, progress));
+		status_.Right(InputBarRight(running, now - start, progress, info.max_steps));
 		// Static key hints were the wrong use of this slot (Seppo): the right end now carries the
 		// signal strip via UpdateNavigation; discovery lives in the palette ("?"/ctrl+p) and menu bar.
 		status_.Hint(shell_mode_ ? "esc" : "", shell_mode_ ? "exit shell mode" : "");
