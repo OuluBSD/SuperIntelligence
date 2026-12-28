@@ -107,6 +107,136 @@ found it. Cross-agent claim coordination via shared Plans root works unassisted.
 sessions show 39 gens (~630k / ~495k tokens) despite max_steps=20 settings — either the cap isn't
 enforced in one-shot flows or the agents loop productively; needs verification as finding #15.
 
+## G2 native-smoke day (2026-12-28)
+
+15. **RESOLVED — max_steps cap silently ignored after config load** (`Agent.cpp`). The jam runs
+    showed 39-40 generations despite `max_steps: 20` in every agent's settings.yaml. Root cause
+    traced end-to-end: `SweAgentCli` constructs `Agent agent(40)` (ctor sets BOTH the loop-bound
+    member AND `config.max_steps`); `AuthStore::LoadSettings` then does `config = sc.agent`,
+    replacing config wholesale with the YAML's 20 — but the while-loop bound reads the **member**,
+    which stayed at 40. Exactly double the configured cap; beta terminated on "Max steps reached"
+    at gen 40, confirming the wall existed, just at the wrong height. Same divergence would affect
+    any daemon-hosted agent whose runtime rewrites `config.max_steps` post-construction. Fix:
+    ExecuteTask resolves `step_limit = config.max_steps > 0 ? config.max_steps : member` — config
+    wins, ctor value stays as fallback; all existing constructions (demo Tests, TeamRunner,
+    AgentSessionRuntime) keep identical behavior since they write both fields together. Binary
+    rebuild deferred until alpha's run exited (relinking a mapped shared lib under a live process
+    risks SIGBUS). Verification: next one-shot must stop at 20 gens.
+
+16. **Cross-agent verification raced past a self-imposed deferral.** Beta's shared-Plans claim
+    record explicitly said "Verification of alpha pieces deferred to gamma round, as assigned" —
+    then beta pulled alpha's `feature/hud-stub`, built it in `/tmp/hud-smoke` and ran
+    `scripts/verify.sh` green against hud goldens anyway, mid-round. The break-it-fix-it culture
+    did its job unassisted, but the claim record was never updated when plans changed, so any
+    reader of shared memory gets a STALE picture. Improvement candidate: when an agent changes
+    course, update (or retire) its claim record — memory_save already supports overwrite-by-name;
+    the system prompt could say "your claims are other agents' map; correct them when you move".
+
+17. **Both G2 runs completed their artifacts long before the wall — then kept polishing until
+    forced to stop.** Beta's harness passed its own goldens around gen ~25 yet spent 15 more
+    generations re-checking; combined burn ≈1.15M tokens across the two runs with price fields at
+    zero (finding #13) so the budget report shows nothing. Two levers: assignment text needs an
+    explicit stop rule ("once X is committed+pushed, reply with the summary and call no further
+    tools"), and real prices (or a token-price estimator) should land in settings so overrun is
+    visible in reports, not only in catalogs.
+
+18b. **Group memberships don't reach already-running sessions.** `usermod -aG` updates the passwd
+    DB, but every process tree started before it (including the supervisor's own agent session!)
+    keeps the old group set — the events collector suddenly hit PermissionError on the group-owned
+    logs dir even though `id sblo` shows all three swarm groups. Workaround used: wrap commands in
+    `sg swarm-coders -c ...`. Provisioning note: after adding memberships, either restart the
+    supervising session or always operate through sg/newgrp.
+
+18. **First-ref-wins umask trap locked beta out of the shared origin** (provisioning bug, FIXED).
+    Beta finished its harness (verify.sh green vs hud goldens) but every push died with
+    "cannot lock ref 'refs/heads/feature/verify-harness': Unable to create ...". Cause: alpha's
+    earlier push had created `refs/heads/feature/` with umask 0755 (no group-write), so no other
+    account could create sibling refs — and `refs/heads` itself lacked g+w too, blocking even
+    main updates from beta. Compounding effect with #15/#17: the un-capped loop let beta retry
+    the structurally-impossible push across dozens of generations. Fix applied live:
+    `core.sharedRepository=group` + `chmod -R g+rwX` + setgid on all dirs under origin; beta's
+    dry-run push then succeeded. Folded into swarm-jam-g0-provision.sh (idempotent heal block).
+    Beta's stranded commit will be pushed by beta itself in a recovery one-shot — agency kept,
+    and the post-receive hook gets its first real fire.
+
+19. **One-shot agents can wedge forever on a runaway shell call** (`Agent.cpp`, FIXED). Alpha
+    finished its deliverable (pushed d71db91, wrote the completion report) but appended one more
+    shell call running `./bin/hud` — an ANIMATING demo ("runs until Ctrl-C"). Direct-Agent path
+    assigned `shell->timeout_seconds = config.tool_timeout_secs` raw; with settings' 0 meaning
+    "no timeout" the session sat deadlocked in nanosleep while hud looped. The daemon/TeamRunner
+    paths already normalize to a 45s fallback (`max(1, >0?:45)`); only the CLI one-shot path
+    lacked it — same post-construction-divergence family as #15. Both Agent.cpp sites now apply
+    the house 45s default. Unblocked live by sending the human-equivalent SIGINT to the child.
+    Culture-side note: alpha's own Makefile had a `make test` 5-frame smoke it never used —
+    agents should prefer bounded modes when demoing their own binaries.
+
+20. **Project-scope memory silently downgrades in unregistered workspaces.** Gamma's first
+    memory_save aimed at project scope and got "the workspace does not resolve to a registered
+    project", falling back to personal — coordination still works (shared Plans root puts
+    personal records where everyone can search them) but the claim map has no per-project walls.
+    Improvement idea (flagged, not done): register the jam repo/clone as a project in the Plans
+    store so agents' claims scope per-repo automatically; or soften the tool message to say
+    "falling back to personal" instead of making the agent guess.
+
+21. **Two agents independently wedged on the same infinite demo (#19 family), proven fixed after
+    rebuild.** Gamma, an hour into its review, ran alpha's `./bin/hud` bare -- the animating
+    binary again -- and sat deadlocked ~90 minutes until the supervisor spotted `SweAgentCli ->
+    bash -> hud` in the process tree and sent the human-equivalent SIGINT. It resumed, then ran
+    the SAME bare command again. Lesson for the fleet: bounded runs only (`-n N`, `timeout 10`)
+    -- now written into every continuation brief. Rebuilt the CLI with both Agent.cpp fixes and
+    proved them functionally with a throwaway settings override (SWEAGENT_SETTINGS, max_steps: 2,
+    tool_timeout_secs: 2): two `sleep 8` calls each returned "timed out after 2 seconds" and the
+    loop stopped at exactly step 2 -- total wall 5.7s where the old binary would have hung
+    forever under a 40-step wall. Gamma's step budget raised 20->30 for the review round (house
+    infrastructure decision: integration legitimately needs more steps than authoring; logged here
+    because it edits an agent-owned settings file). All three daemons restarted onto the new
+    binaries; swarm-jam-start-daemons.sh itself carried a `set -u` landmine (dead REPO_DIR
+    assignment killed it before spawning anything) -- removed.
+
+22. **Wall-before-publish is systematic, not accidental.** Beta AND gamma both finished their
+    substantive artifact (beta: harness verified green; gamma: full integration merged locally,
+    verify 2/2, harness fix published on g2-int) and then burned every remaining generation on
+    polish/re-checks until the step wall killed them ONE STEP BEFORE pushing. Two recovery
+    one-shots (6 and ~10 gens) published the stranded work. The rule now written into every
+    brief: PUBLISH FIRST -- push completed work before any further verification or polish, then
+    polish freely with whatever steps remain. With bounded runs and stop rules this class should
+    disappear; until then, recovery rounds are cheap insurance (~23k tokens each).
+
+23. **The first-writer umask trap recurs in EVERY shared-writable location** -- generalized from
+    #18. Same root cause hit three subsystems in one evening: git refs (alpha's feature dir locked
+    beta out), the shared Plans root (beta-owned user-memory dir rejected gamma's claim writes),
+    and the push event log (beta-created pushes.jsonl had no g+w, so gamma's main/g2-int pushes
+    fired the hook but died silently on append -- observable only because a manual probe reproduced
+    'Lupa evätty'). All healed live with group-write + setgid. Provisioning takeaway: after ANY
+    first real write by one agent, re-run the perms heal block; better, make the post-receive hook
+    append-tolerant (or per-pusher files) so observability never depends on who wrote first.
+    Data gap consequence: gamma's two G2 pushes are missing from pushes.jsonl history.
+
+## G2 outcome (2026-12-28, phase closed)
+
+Origin final state: main 5784120 (gamma's integrate merge of hud-stub + verify-harness via
+g2-int, plus near-horizon PREDICTIONS scorecard), feature branches d71db91 / 24f9420 / 1435667
+all live. Verify stands 2/2 green natively (sortie_stub + hud goldens). Gamma's honest scorecard:
+process predictions right in kind ("wrong ordering, right kinds" -- Makefile collision broke
+first exactly as predicted) but wrong on ordering; its biggest miss came from tooling friction,
+not engine tech -- the same lesson this mission exists to harvest.
+
+Telemetry (gens / total tokens):
+
+| run | gens | tokens | note |
+|-----|------|--------|------|
+| alpha G2 hud-stub | 40 | 787k | wedged once on bare ./bin/hud (#19), SIGINT-unblocked |
+| beta G2 harness | 40 | 514k | stranded branch via #18 push wall |
+| beta recovery | 6 | 23k | pushed + refreshed claim, stopped clean |
+| gamma review attempt 1 | 32* | 432k* | *terminated by supervisor at wedge #2 |
+| gamma review continuation | 30 | 419k | integration done, died pre-push (#22) |
+| gamma final-step recovery | ~10 | ~small | pushed everything, scored predictions |
+
+G1 baseline for comparison: 5 gens / 23k (alpha docs), 12 / 97k (gamma review+plan). Real code
+work costs an order of magnitude more than docs work under the old unbounded-loop settings; with
+the fixed caps (#15) and stop rules these numbers should compress hard in G3 -- treat the next
+phase's telemetry as the A/B proof.
+
 ### Observation plan going forward
 
 - Read every `logs/<agent>/daemon.*.log` after each agent work phase; grep FAILED/TODO/refusals.

@@ -447,7 +447,9 @@ bool Agent::RunLocalCommand(const String& command, bool preserve_cancel)
 		                                      : TakeDenialObservation();
 	else {
 		if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
-			shell->timeout_seconds = config.tool_timeout_secs;
+			// Same 45s fallback the runtime and TeamRunner apply: a raw 0 here means
+			// "no timeout", and one-shot agents then wedge forever on e.g. an animating demo.
+			shell->timeout_seconds = config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45;
 		tool->SetSessionContext(SessionContextForConfig(config));
 		observation = AsString(tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir
 		                                                                                : config.tool_dir,
@@ -542,7 +544,11 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		model = env_model;
 
 	Vector<Tool*> turn_tools = ActiveTools();
-	while(step < max_steps) {
+	// config.max_steps wins over the ctor member: config can be replaced wholesale
+	// after construction (AuthStore::LoadSettings assigns config = sc.agent), which
+	// silently left the member stale -- the loop cap ignored the saved setting.
+	int step_limit = config.max_steps > 0 ? config.max_steps : max_steps;
+	while(step < step_limit) {
 		if(cancel_requested) {
 			if(WhenError)
 				WhenError("Task cancelled by user");
@@ -682,7 +688,7 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			}
 			else {
 				if(ShellTool* shell = dynamic_cast<ShellTool*>(tool))
-					shell->timeout_seconds = config.tool_timeout_secs;
+					shell->timeout_seconds = config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45;
 				tool->SetSessionContext(SessionContextForConfig(config));
 				Value res = tool->ExecuteCancellable(args, config.tool_dir.IsEmpty() ? config.workspace_dir : config.tool_dir,
 				                                     &cancel_requested);

@@ -5,7 +5,7 @@
 # observation mission reads every one. Run from Seppo's account (wheel sudo).
 set -eu
 JAM_ROOT="/home/sblo/swarmjam"
-BIN="$REPO_DIR/bin/SweAgentBrokerHost"
+# G2 finding: this dead assignment killed the script under `set -u`; keep only the override.
 BIN="${SWEAGENT_BROKER_HOST:-$HOME/OuluBSD/SuperIntelligence/bin/SweAgentBrokerHost}"
 
 for a in swarm-alpha swarm-beta swarm-gamma; do

@@ -53,6 +53,13 @@ if [ ! -d "$JAM_ROOT/origin/jam.git" ]; then
 fi
 sudo chgrp -R swarm-coders "$JAM_ROOT/origin"
 sudo chmod -R g+rwX "$JAM_ROOT/origin"
+# G2 finding #18: whoever creates the FIRST refs/heads/<subdir> wins with umask 0755 and
+# locks every other account out of sibling refs ("cannot lock ref"). Standard shared-bare
+# remedy: core.sharedRepository=group + group-write everywhere + setgid so later subdirs
+# inherit the group and write bit. This block also heals repos provisioned before the fix.
+sudo -u swarm-alpha git -C "$JAM_ROOT/origin/jam.git" config core.sharedRepository group
+sudo chmod -R g+rwX "$JAM_ROOT/origin"
+sudo find "$JAM_ROOT/origin" -type d -exec chmod g+s {} +
 # G0 finding #1: git's dubious-ownership guard rejects clones from a shared bare origin
 # whose owner differs from the cloner. The standard fix for a legitimate shared repo is a
 # per-account safe.directory exception (exact path + wildcard so future repos just work).
