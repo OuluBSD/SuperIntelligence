@@ -3172,7 +3172,7 @@ class SessionWindow : public TopWindow {
 				if(!ws.IsEmpty())
 					signals << Format("ws:%s", ws);
 			}
-			signals << Format("broker:%s", runtime_->IsBrokerReady() ? "ok" : "LOST");
+			signals << (signals.IsEmpty() ? String() : String(" ")) << Format("broker:%s", runtime_->IsBrokerReady() ? "ok" : "LOST");
 		}
 		navigation_.Segments(ThreadViewFooterSegments(history, tokens_, signals), "SweAgent");
 	}
