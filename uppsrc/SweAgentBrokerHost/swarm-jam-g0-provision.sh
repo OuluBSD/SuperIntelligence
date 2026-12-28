@@ -108,6 +108,31 @@ if [ -r "$HOME/openrouter-apikey.txt" ]; then
 	done
 fi
 
+# --- 6c. G3 F2/F7: pre-dismiss the SweAgentTui first-run info boxes so a fresh account
+# arrives on a clean surface. Dismissal normally needs selecting "Don't show again"
+# (Enter alone only closes), which scripted drivers and tired humans both miss; the boxes
+# eat Enter/Esc meant for the composer while they are up. Seeds sweagenttui.json ONLY when
+# none exists yet -- an existing file carries real preferences and stays untouched.
+for a in "${AGENTS[@]}"; do
+	home=$(getent passwd "$a" | cut -d: -f6)
+	cfg="$home/.sweagent/sweagenttui.json"
+	sudo mkdir -p "$home/.sweagent"
+	# First-writer trap again (cf. finding #18): a root-run tool that created .sweagent
+	# leaves it root-owned and the account can never persist its TUI config into it.
+	sudo chown "$a:$a" "$home/.sweagent"
+	if [ ! -f "$cfg" ]; then
+		printf '%s\n' '{' '	"dismissed_help": [' \
+			'		"threads", "thread-view", "thread-started",' \
+			'		"running-commands", "workspace-intro"]' '}' \
+			| sudo -u "$a" tee "$cfg" >/dev/null
+		sudo chown "$a:$a" "$cfg"
+		sudo chmod 600 "$cfg"
+		say "first-run popups pre-dismissed for $a (F2/F7)"
+	else
+		say "sweagenttui.json already present for $a; left untouched"
+	fi
+done
+
 # --- 7. Ground rules file at the root (the agents read this first, humans too) ---
 cat <<'EOF' | sudo tee "$JAM_ROOT/README.md" >/dev/null
 # Swarm Jam sandbox root

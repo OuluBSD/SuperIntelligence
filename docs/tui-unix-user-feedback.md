@@ -65,6 +65,29 @@ BUT cleared the composer text (assignments had to be retyped). Driver rule learn
 stable BEFORE typing, then type+Enter once. Fix candidates: queue info boxes behind one
 acknowledgeable surface; make Esc-during-popup restore composer content. OPEN (F2 family grows).
 
+**F2/F7 root-cause pass 2026-12-28-late -- FIXED for the fleet.** Three findings from the code
+dive:
+1. Closing a box (Enter/OK/Esc) never persists anything; only selecting the "Don't show again"
+   ROW does (main.cpp ShowHelpOnce: choice==1 -> DismissHelp). All three accounts had dismissed
+   boxes all night yet `~/.sweagent/sweagenttui.json` was never written -- expected behavior,
+   but the affordance is invisible to keyboard drivers.
+2. The "Esc clears the composer" claim re-classified: NO code path clears it (PopupBox::Key on
+   Esc just Break(IDCANCEL)). What actually happened: characters typed WHILE a modal box is up
+   are dispatched to the popup's own key loop and dropped -- the composer was never holding
+   them. Same driver rule stands (dismiss until stable, THEN type), now with a named mechanism.
+3. A first-writer trap hid the persistence entirely: `.sweagent/` in all three agent homes was
+   ROOT-owned (a root-run tool created it first), so even a real "Don't show again" could not
+   write into it. Heal + seed added to swarm-jam-g0-provision.sh section 6c (dir chowned to the
+   account every run; sweagenttui.json seeded with all five help ids ONLY when absent, so real
+   preferences are never clobbered), applied live to alpha/beta/gamma tonight. Config path note:
+   `<passwd-home>/.sweagent/sweagenttui.json` sits beside settings.yaml -- NOT under
+   ~/.config/u++/ as assumed earlier. Human impact of the root-owned dir: HIGH silent failure
+   for anyone whose config dir was ever touched by a root tool. Acceptance test pending: fresh
+   SweAgentTui process per account shows no first-run boxes (to be observed at the next lane
+   restart -- the supervisor monitor launch doubles as the proof). Disposition: FIX SHIPPED
+   (provision script + live seeding); ledger entry F2 stays open only for the deeper UX item:
+   queuing multi-box first-runs behind one acknowledgeable surface.
+
 F8 — **ManagerApp integration proof, partial**: binding via `Manager config bind SwarmJam
 <shared-plans>` + a project skeleton (org visibility derives from store.Projects() -- NavModel.cpp
 -- a bound org with zero projects is INVISIBLE, exact trap documented here) made SwarmJam/jam
