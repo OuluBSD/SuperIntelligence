@@ -130,6 +130,14 @@ static String FakeTaskPrompt()
 	return "Run the fake tool\nand return its result.";
 }
 
+// F1/F6 header label: the explicitly linked folder when there is one, else the session's own
+// workspace directory (the runtime resolves it absolute) -- "(not configured)" now means
+// genuinely unset instead of lying about a working session.
+static String ThreadWorkspaceLabel(const AgentSessionInfo& info)
+{
+	return !info.linked_workspace.IsEmpty() ? info.linked_workspace : info.workspace_dir;
+}
+
 static String NewTestWorkspace()
 {
 	return AppendFileName(GetTempPath(), "sweagent_tui_" + SessionStore::GenerateId());
@@ -2518,7 +2526,7 @@ class SessionWindow : public TopWindow {
 			AgentSessionInfo info;
 			if(args.IsEmpty()) RenameThread();
 			else if(!runtime_->Rename(selected_id_, args, error)) ShowPopup(ThreadErrorSpec("Rename failed: " + error));
-			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+			else if(runtime_->GetInfo(selected_id_, info)) header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			return true;
 		}
 		case CMD_WORKSPACE: Workspace(); return true;
@@ -2982,7 +2990,7 @@ class SessionWindow : public TopWindow {
 		if(!runtime_->Move(id, folder, error)) { ShowPopup(ThreadErrorSpec("Move failed: " + error)); return; }
 		if(error.GetCount()) ShowPopup(ThreadErrorSpec(error)); // moved, an old copy was left behind
 		if(runtime_->GetInfo(id, info)) {
-			if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+			if(details_ && selected_id_ == id) header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			ShowToast("Moved to " + ThreadWorkspace(info));
 		}
 	}
@@ -3248,7 +3256,7 @@ private:
 		last_opened_ = info.id;
 		tokens_.Clear();
 		UpdateNavigation(false);
-		header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+		header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 		{
 			Conversation snapshot;
 			runtime_->GetConversation(info.id, snapshot);
@@ -3307,7 +3315,7 @@ private:
 		String error;
 		if(r.choice < 0 || TrimBoth(r.input) == info.name) return;
 		if(!runtime_->Rename(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Rename failed: " + error)); return; }
-		if(runtime_->GetInfo(info.id, info)) header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+		if(runtime_->GetInfo(info.id, info)) header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 	}
 	// '/tag' or the picker's ctrl+t: set or clear the thread's project tag (an empty input clears).
 	void TagThread(const String& id) {
@@ -3356,7 +3364,7 @@ private:
 			}
 		}
 		if(runtime_->GetInfo(id, info) && details_ && selected_id_ == id)
-			header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+			header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 	}
 	void Send() {
 		String error;
@@ -3411,7 +3419,7 @@ private:
 				EndJob(info.id);
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
-				header_.SetText(ThreadTitle(info.name, info.linked_workspace));
+				header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			}
 			CheckApprovals();
 		});

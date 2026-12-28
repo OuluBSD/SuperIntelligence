@@ -414,6 +414,10 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	info.project = sJsonStr(m, "project");
 	info.model_name = sJsonStr(m, "model_name");
 	info.workspace_dir = sJsonStr(m, "workspace_dir");
+	// F1/F6: older catalogs carry a relative "." straight from settings.yaml -- resolve it
+	// against the resolving process's cwd at read time so displays and scopes never see a bare dot.
+	if(!info.workspace_dir.IsEmpty())
+		info.workspace_dir = String(NormalizePath(ExpandHomePath(info.workspace_dir)));
 	info.linked_workspace = sJsonStr(m, "linked_workspace");
 	info.updated = sJsonInt(m, "updated");
 	info.modified = sJsonInt(m, "modified");
@@ -541,7 +545,9 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	AgentSessionInfo info;
 	info.id = SessionStore::GenerateId();
 	info.name = clean_name;
-	info.workspace_dir = workspace;
+	// Store the absolute path (F1/F6): a settings-carried "." otherwise lands in the catalog
+	// verbatim and every surface downstream has to guess what it meant.
+	info.workspace_dir = String(NormalizePath(workspace));
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
@@ -609,7 +615,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	AgentSessionInfo info;
 	info.id = legacy_id;
 	info.name = clean_name;
-	info.workspace_dir = workspace;
+	info.workspace_dir = String(NormalizePath(workspace)); // F1/F6: absolute, same as Create
 	info.provider_endpoint = config.provider_endpoint;
 	info.api_key_reference = config.api_key;
 	info.model_name = config.model_name;
