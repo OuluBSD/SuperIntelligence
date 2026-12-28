@@ -443,3 +443,21 @@ Operational note for future local repro of fleet conditions: lanes run `mode: yo
 that tmux injection cannot drive (see modal-isolation pitfall). A scratch reproduce needs a yolo
 settings file plus the dismissed-help `sweagenttui.json` copied next to it, or onboarding popups
 eat the session.
+
+### `--dry-run` browse channel — shipped (2026-12-28 night, SI 85c7770)
+
+Gap 2's proposed channel is live: `/browse --dry [path]` (also `--dry-run`) answers with plain
+text instead of popups — a directory listing (`n directories, n files`, entries sorted, dirs
+marked `/`, 300-entry cap per section) or a capped file dump (400 lines), and errors come back as
+text too ("not a folder or readable file: …"). It renders as a collapsible **Browse (dry)** block
+at the transcript end, so ctrl+e expands full contents from the prompt. One note per thread; each
+call replaces the previous, walking down like commands (`/browse --dry <subdir>`).
+
+Design: the note rides the TUI-side render only — appended to the conversation snapshot as a
+local message (role tool, `tool_call_id=browse-dry`, `local=true` excluded from BuildPrompt) and
+removed before progress checks. Nothing reaches the runtime, catalog, wire or model context;
+daemon and binaries other than SweAgentTui are untouched. Live-verified on a scratch instance:
+all three variants driven purely by tmux injection (the acceptance condition), and the persisted
+conversation stayed exactly `[user, assistant]` afterwards. Headless: four new assertions in
+--test-composer-modes; full battery 15/15 green. Fleet recycled onto the fresh binary; sessions
+survived daemon-side as always.
