@@ -1841,6 +1841,7 @@ class SessionWindow : public TopWindow {
 	BusyNote busy_note_;                          // the input bar's note after a refused send
 	VectorMap<String, HistoryBrowse> browse_;     // by session: Up/Down through its earlier prompts (Task51)
 	bool shell_mode_ = false;
+	bool quit_confirmed_ = false; // F10 asks once per run, not every time (CMD_QUIT guard)
 	// Memory record editing state (/memory -> ctrl+e): the composer temporarily holds the
 	// record text; ctrl+s saves through the guarded path, esc restores the stashed input.
 	String mem_edit_dir_, mem_edit_name_, mem_edit_draft_;
@@ -2358,7 +2359,9 @@ class SessionWindow : public TopWindow {
 		status_.Scanner(scanner ? ScannerTick() : -1);
 		status_.SetText(bar);
 		status_.Right(InputBarRight(running, now - start, progress));
-		status_.Hint(shell_mode_ ? "esc" : "", shell_mode_ ? "exit shell mode" : "");
+		// Alpha exploration #1-2 (startup discoverability): name the two discovery doors in the
+		// status bar -- "?" opens help/palette (new binding), ctrl+p was already the palette key.
+		status_.Hint(shell_mode_ ? "esc" : "?", shell_mode_ ? "exit shell mode" : "help / commands");
 	}
 	// ---- the kilo composer (themes with composer_panel) ----
 	void UpdateComposerFrame(const AgentSessionInfo& info) {
@@ -2586,7 +2589,23 @@ class SessionWindow : public TopWindow {
 			Layout();
 			ShowToast(prefs_.menu_bar ? "Menu bar shown -- alt+1..6 opens a menu" : "Menu bar hidden");
 			return true;
-		case CMD_QUIT: Break(); return true;
+		case CMD_QUIT: {
+			// Beta exploration log #4 (HIGH): one F10 killed the whole app with no confirm --
+			// mid-task that risks an accidental total exit. Threads survive in the catalog, but
+			// ask first; once a quit is confirmed the rest of this run exits without asking again.
+			if(!quit_confirmed_) {
+				PopupSpec s;
+				s.id = "quit-confirm";
+				s.message = "Quit SweAgentTui?\n\n"
+				            "Threads stay saved -- any of them can be reopened from the front page.";
+				s.rows << "Quit" << "Stay";
+				if(ShowPopup(s).choice != 0)
+					return true;
+				quit_confirmed_ = true;
+			}
+			Break();
+			return true;
+		}
 		}
 		return false;
 	}
@@ -3759,6 +3778,14 @@ public:
 			if(key == K_CTRL_S) { SaveMemEdit(); return true; }
 			if(key == K_ESCAPE) { CancelMemEdit(); return true; }
 			return false;
+		}
+		// Exploration logs (alpha/beta/gamma *-tui-exploration, all flag this first): "?" on an empty
+		// composer fired a literal "?" request at the live agent -- tokens burned, junk thread created.
+		// The conventional help key opens the command palette instead; a human who truly wants a
+		// question mark just has another character in the pane by the time it matters.
+		if(key == '?' && composer_.HasFocus() && TrimBoth(composer_.Get()).IsEmpty()) {
+			ShowPalette();
+			return true;
 		}
 		if(fake_ && !IsModifierKey(key)) s_fake_now += 60; // the GUI sends Ctrl and Shift as keys of their own
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
