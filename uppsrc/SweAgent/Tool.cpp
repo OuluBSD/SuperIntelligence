@@ -27,6 +27,15 @@ static ValueMap SweAgentNumberParam(const String& description) {
 	return p;
 }
 
+// Read tools take absolute paths as given; relative ones stay under the session workspace.
+// AppendFileName would splice "/abs/path" onto the workspace ("ws" + "/x" -> "ws/x"), which made
+// every outside-workspace read fail with a misleading "file not found: <as asked>" (survey U1).
+static String ResolveReadPath(const String& workspace_dir, const String& path) {
+	if(IsFullPath(path))
+		return path;
+	return workspace_dir.IsEmpty() ? path : AppendFileName(workspace_dir, path);
+}
+
 // -----------------------------------------------------------------------------
 // ShellTool
 // -----------------------------------------------------------------------------
@@ -197,7 +206,7 @@ String FileReadTool::GetDescription() const {
 
 ValueMap FileReadTool::GetParametersSchema() const {
 	ValueMap properties;
-	properties.Add("path", SweAgentStringParam("File path relative to workspace."));
+	properties.Add("path", SweAgentStringParam("File path: relative to the workspace, or absolute."));
 	properties.Add("offset", SweAgentNumberParam("Line to start reading from (1-indexed)."));
 	properties.Add("limit", SweAgentNumberParam("Maximum number of lines to return (default 2000)."));
 	ValueArray required;
@@ -212,13 +221,13 @@ Value FileReadTool::Execute(const ValueMap& args, const String& workspace_dir) c
 	if(path.IsEmpty())
 		return "Error: missing required parameter 'path'.";
 
-	String full_path = workspace_dir.IsEmpty() ? path : AppendFileName(workspace_dir, path);
+	String full_path = ResolveReadPath(workspace_dir, path);
 	if(!FileExists(full_path))
-		return "Error: file not found: " + path;
+		return "Error: file not found: " + full_path;
 
 	String content = LoadFile(full_path);
 	if(content.IsVoid())
-		return "Error: could not read file: " + path;
+		return "Error: could not read file: " + full_path;
 
 	Vector<String> lines = Split(content, '\n', false);
 	int offset = 1;
@@ -370,7 +379,7 @@ String ListDirTool::GetDescription() const {
 
 ValueMap ListDirTool::GetParametersSchema() const {
 	ValueMap properties;
-	properties.Add("path", SweAgentStringParam("Directory path to list (default: current directory)."));
+	properties.Add("path", SweAgentStringParam("Directory to list: relative to the workspace, or absolute (default: the workspace)."));
 	ValueArray required;
 	return SweAgentToolJsonSchema(properties, required);
 }
@@ -378,11 +387,11 @@ ValueMap ListDirTool::GetParametersSchema() const {
 Value ListDirTool::Execute(const ValueMap& args, const String& workspace_dir) const {
 	String path = args["path"];
 	if(path.IsEmpty())
-		path = ".";
+		path = workspace_dir.IsEmpty() ? "." : workspace_dir;
 
-	String full_path = workspace_dir.IsEmpty() ? path : AppendFileName(workspace_dir, path);
+	String full_path = ResolveReadPath(workspace_dir, path);
 	if(!DirectoryExists(full_path))
-		return "Error: directory not found: " + path;
+		return "Error: directory not found: " + full_path;
 
 	FindFile ff(AppendFileName(full_path, "*"));
 	Vector<String> entries;

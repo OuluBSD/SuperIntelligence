@@ -4478,6 +4478,10 @@ static bool RunTest44()
 		expected.Add("list_dir");
 		expected.Add("plans_tasks");      // native Plans tools joined the standard set
 		expected.Add("plans_task_set");
+		expected.Add("board_consult");    // Task 10 O2b: the context board joined
+		expected.Add("board_claim");
+		expected.Add("board_release");
+		expected.Add("swarm_message");    // Task 10 O2e: the swarm mailbox sender joined
 		expected.Add("memory_save");      // shared Plans memory scopes joined too
 		expected.Add("memory_search");
 		if(counts.GetCount() != 1 || counts[0] != expected.GetCount() || names.GetCount() != expected.GetCount())
@@ -4793,12 +4797,17 @@ static bool RunTest45()
 		expected_names.Add("list_dir");
 		expected_names.Add("plans_tasks");
 		expected_names.Add("plans_task_set");
+		expected_names.Add("board_consult"); // Task 10 O2b/O2e additions to the standard set
+		expected_names.Add("board_claim");
+		expected_names.Add("board_release");
+		expected_names.Add("swarm_message");
 		expected_names.Add("memory_save");
 		expected_names.Add("memory_search");
 		check(ready && provider.StreamCalls() == 0 && log.Snapshot().empty(),
 		      "default runtime continues using non-streaming provider calls");
-		check(tool_counts.GetCount() == 1 && tool_counts[0] == 9 && tool_names.GetCount() == 9,
-		      "default runtime still advertises all nine standard tools");
+		check(tool_counts.GetCount() == 1 && tool_counts[0] == expected_names.GetCount() &&
+		      tool_names.GetCount() == expected_names.GetCount(),
+		      "default runtime still advertises the full standard tool set");
 		for(int i = 0; i < min(tool_names.GetCount(), expected_names.GetCount()); i++)
 			check(tool_names[i] == expected_names[i], "default tool name/order remains compatible");
 		OpenAiCompatibleProvider adapter;
@@ -8774,12 +8783,100 @@ static bool RunTest68() {
 	return success;
 }
 
+// Task 69: read tools accept absolute paths (survey U1/E6 shell-escape family). AppendFileName
+// used to splice "/abs/x" onto the workspace, so every outside-workspace read died with a
+// misleading "file not found". Writes stay workspace-confined on purpose.
+static bool RunTest69()
+{
+	Cout() << "========================================================\n";
+	Cout() << "=== Task 69: Read Tools Absolute Path Resolution     ===\n";
+	Cout() << "========================================================\n";
+
+	String ws = AppendFileName(GetTempPath(), "sweagent_absread_test");
+	DeleteFolderDeep(ws);
+	RealizeDirectory(AppendFileName(ws, "sub"));
+	String note = AppendFileName(ws, "note.txt");
+	SaveFile(note, "alpha line\nbeta line\ngamma line\n");
+	String outside = AppendFileName(GetTempPath(), "sweagent_absread_outside.txt");
+	SaveFile(outside, "outside works\n");
+
+	FileReadTool read;
+	ListDirTool ls;
+	bool ok = true;
+	auto chk = [&](bool cond, const char *what) {
+		if(!cond) { Cerr() << "FAILED: " << what << "\n"; ok = false; }
+	};
+
+	// Relative paths stay inside the session workspace.
+	{
+		ValueMap args;
+		args.Add("path", Value(String("note.txt")));
+		String r = read.Execute(args, ws);
+		chk(TrimBoth(r) == "alpha line\nbeta line\ngamma line", "relative read stays in workspace");
+	}
+	// An absolute path is honored as given, even outside the workspace.
+	{
+		ValueMap args;
+		args.Add("path", Value(outside));
+		String r = read.Execute(args, ws);
+		chk(TrimBoth(r) == "outside works", "absolute read reaches outside the workspace");
+	}
+	// Pagination still works over an absolute path.
+	{
+		ValueMap args;
+		args.Add("path", Value(note));
+		args.Add("offset", Value(2));
+		args.Add("limit", Value(1));
+		String r = read.Execute(args, ws);
+		chk(r.Find("beta line") >= 0 && r.Find("alpha line") < 0, "offset pagination works on absolute paths");
+	}
+	// Errors name the path actually tried, so a wrong base is diagnosable.
+	{
+		ValueMap args;
+		args.Add("path", Value(String("/nonexistent/abs/file.txt")));
+		String r = read.Execute(args, ws);
+		chk(r == "Error: file not found: /nonexistent/abs/file.txt",
+		    "missing absolute read reports the resolved path");
+		ValueMap rel;
+		rel.Add("path", Value(String("nope.txt")));
+		String r2 = read.Execute(rel, ws);
+		chk(r2 == "Error: file not found: " + AppendFileName(ws, "nope.txt"),
+		    "missing relative read reports the workspace-resolved path");
+	}
+	// list_dir takes an absolute directory and still defaults to the workspace.
+	{
+		ValueMap args;
+		args.Add("path", Value(ws));
+		String r = ls.Execute(args, "/nowhere");
+		chk(r.Find("note.txt") >= 0 && r.Find("sub/") >= 0, "absolute list_dir lists the given directory");
+		String r2 = ls.Execute(ValueMap(), ws);
+		chk(r2.Find("note.txt") >= 0, "list_dir without a path lists the workspace");
+		ValueMap bad;
+		bad.Add("path", Value(String("/nonexistent/dir")));
+		String r3 = ls.Execute(bad, ws);
+		chk(r3 == "Error: directory not found: /nonexistent/dir",
+		    "missing absolute list_dir reports the resolved path");
+	}
+
+	FileDelete(note);
+	FileDelete(outside);
+	DeleteFolderDeep(ws);
+	Cout() << (ok ? "Task 69 PASSED (absolute reads, pagination, resolved-path errors, list_dir)\n"
+	              : "Task 69 FAILED\n");
+	return ok;
+}
+
 CONSOLE_APP_MAIN
 {
 	const Vector<String>& cmd = CommandLine();
 
 	if(cmd.GetCount() >= 2 && cmd[0] == "test") {
 		int test_id = ScanInt(cmd[1]);
+		if(test_id == 69) {
+			bool success = RunTest69();
+			SetExitCode(success ? 0 : 1);
+			return;
+		}
 		if(test_id == 68) {
 			bool success = RunTest68();
 			SetExitCode(success ? 0 : 1);
@@ -9104,6 +9201,7 @@ CONSOLE_APP_MAIN
 		if(!RunTest66()) all_ok = false;
 		if(!RunTest67()) all_ok = false;
 		if(!RunTest68()) all_ok = false;
+		if(!RunTest69()) all_ok = false;
 
 		OpenAiCompatibleProvider provider;
 		if(provider.LoadApiKey()) {
