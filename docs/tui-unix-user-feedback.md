@@ -1,0 +1,89 @@
+# SweAgentTui / ManagerApp feedback ledger (unix-user agents as the test fleet)
+
+Standing deliverable per Seppo 2026-12-28: agents work THROUGH SweAgentTui as unix users (tmux
+send-keys / capture-pane); every friction they hit gets recorded here with a human-usability
+verdict, then fixed fast. No "AI understands only" solutions — if a workaround is agent-only,
+the underlying UX still gets fixed or explicitly justified.
+
+Entry format: F# — symptom / evidence / agent workaround / human impact / disposition.
+
+## Pilot smoke 2026-12-28 (operator-driven, swarm-beta account, daemon-backed)
+
+Baseline proof FIRST: composer -> Enter -> thread -> broker daemon -> provider -> rendered
+answer ("PONG", 591ms, token counter live). The whole chain works under tmux automation with
+plain `send-keys -l` + Enter and `capture-pane` reads. Positive ergonomics noted: typed text
+reaches everything; Enter activates defaults.
+
+F1 — **Thread workspace shows "(not configured)"** even though the TUI was launched from
+`/home/swarm-beta/jam` and settings carry `workspace_dir: "."`. Relative workspace paths do not
+survive into threads. Workaround: launch with `SWEAGENT_WORKSPACE=<absolute>` (the designed
+caller-supplied override, AgentSessionRuntime.cpp). Human impact: HIGH — a person who opens the
+TUI inside their project reasonably expects threads to work there; silent fallback to nowhere
+means the agent edits files outside the repo. Fix candidate: resolve config/CWD workspace to an
+absolute path at thread creation, show the resolved path in the thread header either way.
+Disposition: OPEN (workaround shipped for G3; code fix next).
+
+F2 — **Three sequential onboarding popups on first use** (welcome -> shortcuts cheat sheet ->
+"Thread started"), each requiring its own keypress, and the dismissal key is inconsistent:
+Enter worked for two, only Escape cleared the third; Down+Enter picker navigation misbehaved
+(known Execute()-modal tmux-injection quirk). Human impact: MEDIUM — mildly annoying for people,
+but the inconsistency (sometimes Enter, sometimes Esc) will burn every scripted driver. Fix
+candidate: unify dismiss keys for these info boxes; pre-seed dismissed_help entries for
+provisioned accounts. Disposition: OPEN.
+
+F3 — **Response content hidden behind persistent overlay**: the assistant answer existed
+(tokens out:21) but was invisible until the popup was dismissed; a driver that does not know
+the Esc rule concludes "agent did not answer". Overlaps F2. Disposition: OPEN (same fix family).
+
+F4 — Environment note (not a bug): drive agent TUIs via per-agent tmux servers on world-write
+sockets under /tmp/jam-tui/, each pane pinned to its account with
+SWEAGENT_BROKER_SOCKET=runtime/<agent>/agent-runtime/sessions.sock; daemons already run
+shared-group mode. Workspace via SWEAGENT_WORKSPACE absolute path (see F1).
+
+## First TUI work lanes 2026-12-28 (three agents as unix users + ManagerApp proof attempt)
+
+All three review-lane assignments ran THROUGH SweAgentTui panes driven by send-keys/capture-pane:
+beta VERIFY 2/2 + claim saved; alpha VERIFY 2/2 (make test + verify.sh) + claim saved; gamma saw
+integrate-merge history + claim saved. Tool calls and results render inline in-thread (good
+transparency for human watchers too). Live status line ([time/req/tools counters], F6 interrupt
+hint) gives the driver observable state.
+
+F5 — **Daemon-hosted sessions silently lose the shared Plans root.** Agent claims saved as
+scope=personal landed in <passwd-home>/Plans/user-memory (per-account silos), NOT the team's
+shared-plans root: swarm-jam-start-daemons.sh never exported SWEAGENT_PLANS_ROOT to the daemon.
+Fix applied to the launcher (export added); requires daemon restart cycle to take effect. Human
+impact: HIGH-class silent failure -- coordination features appear to work ("Memory saved") while
+being invisible to everyone else. Disposition: FIX SHIPPED (script), verification pending restart.
+
+F6 — Thread header still reads "workspace: (not configured)" even with SWEAGENT_WORKSPACE set at
+launch; tools then ran somewhere useful anyway (absolute paths in commands), so the DISPLAY lies
+while behavior works. Same fix family as F1: resolve and show the effective workspace. OPEN.
+
+F7 — Popup stack eats input keys: four distinct first-send boxes appear sequentially and every
+Enter intended to SUBMIT a prompt was consumed dismissing boxes; worse, Escape dismissed boxes
+BUT cleared the composer text (assignments had to be retyped). Driver rule learned: dismiss until
+stable BEFORE typing, then type+Enter once. Fix candidates: queue info boxes behind one
+acknowledgeable surface; make Esc-during-popup restore composer content. OPEN (F2 family grows).
+
+F8 — **ManagerApp integration proof, partial**: binding via `Manager config bind SwarmJam
+<shared-plans>` + a project skeleton (org visibility derives from store.Projects() -- NavModel.cpp
+-- a bound org with zero projects is INVISIBLE, exact trap documented here) made SwarmJam/jam
+appear with phases/tasks rendering and the memory record viewer working (author/topics/policy
+detail pane). GAP: personal-scope records under <bound-root>/user-memory have NO nav surface --
+project Memory counter shows the per-project dir (0), and the top-level "Personal memory" row is
+wired to the DEFAULT root only. Team claims written by agents are therefore unreachable in the app
+despite correct bindings. Fix candidates: org-level personal memory node, or steer agents to
+project-scoped records now that SwarmJam/jam exists as a registered project. OPEN.
+
+F9 — ManagerApp navigation-stack suspect: single Escape from the (empty) Packages view killed the
+app; earlier, Esc-Esc from a memory record also quit. Possibly legitimate (top-level Esc quits)
+but the pop depth felt wrong from nested views. Needs one focused repro pass before filing as a
+BazaarCore bug. OPEN.
+
+Driver playbook (working recipe, keep here until it belongs in docs):
+tmux server per account on /tmp/jam-tui/<a>.sock (chmod 666); pane = sudo -u <a> with
+SWEAGENT_BROKER_SOCKET + SWEAGENT_WORKSPACE absolute; dismiss popups (Enter/Escape alternation)
+until capture shows none; THEN type assignment (send-keys -l) + single Enter; poll capture-pane
+every ~30s; read results via grep on scrollback (-S -60); F6 interrupts if needed. Alt+letter
+opens Manager menus (bare arrows do not move the menu bar; Down/Enter work on lists). Esc at top
+level quits -- navigate with deliberate presses, capture with -e to see highlights.

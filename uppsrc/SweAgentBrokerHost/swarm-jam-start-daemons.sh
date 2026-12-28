@@ -12,7 +12,10 @@ for a in swarm-alpha swarm-beta swarm-gamma; do
 	log="$JAM_ROOT/logs/$a/daemon.$(date +%s).log"
 	# Each daemon writes its catalog + socket into that agent's own runtime dir;
 	# SWEAGENT_BROKER_GROUP_ACCESS=1 makes the wire group-readable for supervision.
+	# G3 finding F5: without SWEAGENT_PLANS_ROOT the daemon-hosted sessions silently use
+	# <passwd-home>/Plans as the memory store -- cross-agent coordination breaks invisibly.
 	sudo -u "$a" env SWEAGENT_BROKER_GROUP_ACCESS=1 \
+		SWEAGENT_PLANS_ROOT="$JAM_ROOT/runtime/shared-plans" \
 		nohup "$BIN" "$JAM_ROOT/runtime/$a/sessions.json" --daemon >"$log" 2>&1 &
 	echo "daemon for $a -> log $log"
 done
