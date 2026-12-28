@@ -271,3 +271,30 @@ good guard-rail behavior worth keeping; beta observed its cap-hit turn had saved
 BEFORE dying, so deliverable-loss on max-steps (F12) is partial, not total, when saves happen
 early. Gamma asked whether to keep monitoring rounds going periodically -- answer pending from
 Seppo.
+
+### Status-bar redesign per Seppo 2026-12-28-late (SHIPPED, verified live)
+
+Seppo challenged the constant "? help / commands" hint I had added: should the bar show
+something MORE IMPORTANT than static shortcut keys? Agreed -- reverted the static hint and made
+the footer carry SIGNAL instead (SI 69affa5 + separator follow-up): thread-view bottom line now
+reads `ws:~/swarm-gamma/jam broker:ok [tokens:...]` -- effective workspace (home-shortened)
+plus daemon-link state, riding before the token counter in BOTH themes. Rationale mapped to
+tonight's worst failure families: F5 (silently wrong Plans root), F14 (jammed broker socket)
+and F11-class silent death all became invisible-in-UI states; a glanceable `broker:LOST` turns
+shell-archaeology into noticing. Fake replays stay golden-clean (signals only on real runs);
+thread-view/front-page/composer-modes/commands suites pass. Verified live on gamma after
+restart cycle. Queued from the same discussion: step-budget readout (needs the runtime to
+expose current/max steps -- F12's prevention pair) and last-error stickiness (toasts vanish).
+
+Menubar question answered by discovery: SweAgentTui ALREADY has one behind CMD_MENUBAR
+(palette -> "Toggle the menu bar", alt+1..6 grouped menus, persisted in config) -- recommendation
+to Seppo stays: keep palette ("?" now opens it focused-or-not) as the searchable full catalog;
+enable the existing menubar for the fleet if grouped browsing beats search. Not yet enabled on
+agent accounts; awaiting Seppo's call.
+
+Alpha #5 CRITICAL fixed in the same build (SI 69affa5): printable keys arriving while focus has
+drifted off the composer now SELF-HEAL -- the frame refocuses the composer and forwards the key
+(DispatchKey), so typing lands in the draft wherever focus went; post-turn focus drift no longer
+eats words silently. The "?"-palette hook also works unfocused now. Smoke-tested live (typed char
+lands, backspace clears); nightly repro cases (post-turn injection) become type-safe by
+construction.
