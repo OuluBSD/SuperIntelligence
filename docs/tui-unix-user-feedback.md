@@ -418,3 +418,28 @@ also cited the busy indicator + pre-cap counter as closing first-round T1/T11 co
 
 Consensus next step from all three records: one more round once a peer/human can confirm /browse
 end-to-end on a real terminal.
+
+### Run-on join fix — shipped and live-verified (2026-12-28, SI cbffcef)
+
+Gap 1 root cause: `stream_turn_id` spans every provider request in an agent turn, but the TUI
+accumulated TEXT_DELTA into one buffer with no reset between responses — two replies separated by
+a tool round fused with no separator ("...scoring them.Alright"). Fix: new `WhenResponseStart` hook
+on Agent → runtime emits a `RESPONSE_START` stream event before each non-leading provider request
+(leading marker swallowed so single-request streams stay byte-identical); the TUI keeps per-segment
+offsets (`stream_seg_starts_`), joins segments with "\n\n" on render, and reconciles mid-stream via
+`ReconcileSegmentedRemainder` against the message actually being streamed instead of the whole
+fused buffer. Coverage added: TOOL_ROUND mock mode + event-sequence regression in SweAgentDemo,
+segmented-reconcile viewport assertions; all suites green at commit time.
+
+Live verification (scratch instance, daemon transport, sblo yolo settings): two multi-response turns
+run end to end, including the exact fusion shape (one assistant message carrying BOTH text "Bridge
+out." and a shell tool call, followed by a separate continuation reply). Captures mid-stream and
+post-completion show zero run-on joins anywhere in frame, paragraphs cleanly separated, request
+counter advancing across the tool round (`req:2/20 tools:1`). Persisted conversation stays cleanly
+segmented per response. Fleet was already cycled onto the fixed binaries before this check.
+
+Operational note for future local repro of fleet conditions: lanes run `mode: yolo` in their
+`.sweagent/settings.yaml`; sblo's default is `mode: confirm`, which raises Execute approval modals
+that tmux injection cannot drive (see modal-isolation pitfall). A scratch reproduce needs a yolo
+settings file plus the dismissed-help `sweagenttui.json` copied next to it, or onboarding popups
+eat the session.
