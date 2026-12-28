@@ -104,7 +104,20 @@ verified live: SwarmJam > Memory shows all five agent claims with author/topics/
 F9 — ManagerApp navigation-stack suspect: single Escape from the (empty) Packages view killed the
 app; earlier, Esc-Esc from a memory record also quit. Possibly legitimate (top-level Esc quits)
 but the pop depth felt wrong from nested views. Needs one focused repro pass before filing as a
-BazaarCore bug. OPEN.
+BazaarCore bug. **FIXED 2026-12-28** (BazaarCore d1520d6): Escape was calling Break() from ANY
+depth -- reproduced cleanly (drill to org, single Esc, app dies). Esc now climbs one nav level
+(nav.Up()+Refresh when !AtRoot()); quitting stays an explicit action. Self-test + live verify
+pass. CLOSED.
+
+F10 — Driver observation, mechanism uncertain: a `tmux send-keys` injection aimed at gamma's
+thread while its turn was RUNNING vanished completely -- no message in the thread, composer
+left empty, no Busy note seen afterwards. Two candidate explanations: (a) tmux without -l ate
+/ reinterpreted some tokens of the long command string; (b) pane focus was on the transcript,
+not the composer, and chars typed into a non-editable pane are dropped silently. Either way a
+HUMAN typing mid-answer would lose words with only a focus highlight (if any) to show why.
+Driver rule reinforced: poll the status line for idle (Processing/Thinking absent) BEFORE any
+send-keys, and prefer `send-keys -l`. Candidate fix: a visible "input goes to: Input pane" cue,
+or auto-focus-the-composer when keys arrive while it is unfocused in a thread view. OPEN.
 
 Driver playbook (working recipe, keep here until it belongs in docs):
 tmux server per account on /tmp/jam-tui/<a>.sock (chmod 666); pane = sudo -u <a> with
