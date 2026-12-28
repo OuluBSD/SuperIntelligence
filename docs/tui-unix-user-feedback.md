@@ -477,8 +477,21 @@ each acknowledged unprompted with correct understanding, verbatim:
 
 Two delivery details worth keeping: the '/' must stay mid-line — a leading slash opens the
 command dropdown, which eats the Enter (tui-slash-popup-enter-completes-only); payload presence
-was verified in the composer before each Enter per the line-wrap rule. Gamma's phrasing is the
-strongest signal here: it named BOTH things the channel replaces ("invoking /browse **or shell
-commands**") — the survey's original U1 complaint was about forced shell escapes, so the agents
-already connect the dry channel to closing that gap. All three lanes idle and awaiting tasks
-afterwards.
+was verified in the composer before each Enter per the line-wrap rule. Round-3 dispatch refined
+that rule: the composer's growth cap shows only the payload TAIL, so verification must grep a
+distinctive ending fragment ("before Enter"), never a mid-string phrase the wrap can split or
+the cap can hide. Each lane got F4 first so its mission lands in a fresh thread, leaving the
+announcement record clean.
+
+Gamma's phrasing is the strongest signal here: it named BOTH things the channel replaces
+("invoking /browse **or shell commands**") — the survey's original U1 complaint was about forced
+shell escapes, so the agents already connect the dry channel to closing that gap. All three lanes
+idle and awaiting tasks afterwards.
+
+Round 3 dispatched the same night (Seppo: "send them the task list"), each lane in its own fresh
+thread: (1) exercise `/browse --dry` end to end over three real paths — own jam workspace, the
+shared questionnaires folder, SuperIntelligence docs — including one ctrl+e expansion, reporting
+truncation or awkwardness; (2) retest the run-on join fix with a tool-round-then-prose prompt;
+(3) keep hunting keyboard-only UI gaps. Results go to one record per lane, `<lane>-round3-2026-12-28`,
+topics [records, ui-gap], verdicts 1–5 with short reasons plus new gaps. The picker-ban rule rode
+along unchanged. All three threads were already working their listings when dispatch closed.
