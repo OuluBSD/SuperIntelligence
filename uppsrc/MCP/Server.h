@@ -26,10 +26,12 @@ protected:
     // Truthful method inventory for mcp.capabilities; hosts serving a different
     // surface (e.g. tools/list + tools/call only) must override this.
     virtual Vector<String> AdvertisedMethods();
+    // One request/response turn; hosts can drive it from a non-TCP transport
+    // (stdio clients feed lines here). Notifications get an empty return.
+    String Handle(const McpRequest& req);
 
 private:
     void Loop();
-    String Handle(const McpRequest& req);
     void HandleClients();
     bool ReadFramed(McpClient& c, Vector<String>& out_msgs);
     bool WritePending(McpClient& c);

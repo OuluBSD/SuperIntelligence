@@ -157,6 +157,20 @@ protected:
 		return McpServerCore::HandleExtended(req);
 	}
 
+public:
+	// One stdin-protocol turn for --stdio clients (newline-delimited JSON-RPC in,
+	// one line out). Notifications return the empty string.
+	String ServeLine(const String& line) {
+		McpRequest req;
+		if(!ParseRequest(line, req))
+			return MakeError(String(), PARSE_ERROR, "Parse error");
+		if(IsNotification(req)) {
+			Handle(req); // core logs it; no reply goes out on a notification
+			return String();
+		}
+		return Handle(req);
+	}
+
 private:
 	ManagerStore& store;
 	bool          read_only;
@@ -631,9 +645,8 @@ private:
 
 CONSOLE_APP_MAIN
 {
-	StdLogSetup(LOG_COUT | LOG_FILE);
-
 	int         port = 7327; // next to the IDE MCP core's 7326; distinct door, distinct process
+	bool        stdio_mode = false;
 	String      bind_ip;
 	bool        read_only = false;
 	String      root_override;
@@ -649,12 +662,19 @@ CONSOLE_APP_MAIN
 			read_only = true;
 		else if(a == "--root" && i + 1 < cmd.GetCount())
 			root_override = ExpandUserPath(cmd[++i]);
+		else if(a == "--stdio")
+			stdio_mode = true;
 		else {
-			Cerr() << "usage: SweAgentMCPHost [--port N] [--bind IP] [--read-only] [--root DIR]\n";
+			Cerr() << "usage: SweAgentMCPHost [--stdio] [--port N] [--bind IP] [--read-only] [--root DIR]\n";
 			SetExitCode(1);
 			return;
 		}
 	}
+
+	// Stdio clients own stdout for the JSON-RPC stream: never let console logging
+	// or banners touch it. All diagnostics go to stderr or stay in-memory.
+	if(!stdio_mode)
+		StdLogSetup(LOG_COUT | LOG_FILE);
 
 	ManagerStore store;
 	if(!root_override.IsEmpty()) {
@@ -671,6 +691,36 @@ CONSOLE_APP_MAIN
 		}
 		store.SetRootDir(root);
 		store.ApplyConfigBindings();
+	}
+
+	U5McpHost server(store, read_only);
+
+	if(stdio_mode) {
+		fprintf(stderr, "SweAgentMCPHost: stdio mode%s%s\n",
+		        read_only ? " [READ-ONLY DECLARED]" : "",
+		        ("; root " + store.RootDir()).ToStd().c_str());
+		fflush(stderr);
+		String line;
+		for(;;) {
+			line.Clear();
+			int ch;
+			bool eof = false;
+			while((ch = getchar()) != EOF) {
+				if(ch == '\n')
+					break;
+				line.Cat((char)ch);
+			}
+			if(ch == EOF && line.IsEmpty())
+				break; // clean EOF: client went away
+			if(line.IsEmpty())
+				continue;
+			String reply = server.ServeLine(line);
+			if(!reply.IsEmpty()) {
+				printf("%s\n", reply.ToStd().c_str());
+				fflush(stdout);
+			}
+		}
+		return;
 	}
 
 	Vector<byte> addr_bytes;
@@ -695,7 +745,6 @@ CONSOLE_APP_MAIN
 		return;
 	}
 
-	U5McpHost server(store, read_only);
 	if(!server.Start(port, bind_addr)) {
 		Cerr() << "SweAgentMCPHost: failed to listen on port " << port << "\n";
 		SetExitCode(1);
