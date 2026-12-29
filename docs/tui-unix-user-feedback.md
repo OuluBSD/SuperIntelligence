@@ -571,3 +571,42 @@ left one stray broker bound to the per-user default socket path (`~/.config/u++/
 — harmless to the fleet socket but worth killing by explicit PID so lanes stay one-daemon-one-TUI.
 (c) All three lanes cycled cleanly: sessions persisted through SIGTERM drain (message counts
 14/12/18 intact), transcripts verified over the wire, everything attached to fresh guarded daemons.
+
+## mgr-integration missions collected; expertise rooms seeded (2026-12-29)
+
+Seppo's new use case: force the unix-user agents through `~/bin/mgr` as their only memory interface —
+the surface every OTHER AI frontend (qwen, Claude Code, Codex) actually gets — plus a tutorial audit and
+a dual-frontend harness with qwen-code. Dispatched 2026-12-29 afternoon after the phased round-3 rerun
+stalled; all three lanes produced records despite two step-budget exhaustions (wrap-up directives closed
+both). Constraint carried in every payload: SweAgentTui internally links BazaarCore's Manager package, so
+improvements must extend the shared package or mgr's frontend — duplicated logic between BazaarCore and
+SuperIntelligence is a red line.
+
+Records (lane personal mgr scopes): `alpha-mgr-tutorial-2026-12-29` [mgr-tutorial],
+`beta-mgr-parity-2026-12-29` [mgr-gap], `gamma-mgr-qwen-2026-12-29` [mgr-qwen]. Headline findings:
+cold-start config root defaults to a non-git directory making every git op fail (B1, high); protected-
+record questionnaires are hostile to non-interactive callers — stdin hangs to shell timeout, penalty
+windows burn turns with no machine-readable escape (beta's whole budget); terse rc=1 errors waste agent
+turns (filed independently by beta and gamma); qwen resolves 0.30.5 on the lane account vs 0.34.0 in the
+operator tree, and needs manual credential plumbing while the TUI ships settings.yaml; gamma proposed an
+MCP server exposing board/mailbox/plans_tasks primitives to external frontends.
+
+The "search instability" reports were dissolved by a code-level dig: MemorySearch is a plain linear scan
+with no index — the misses were honest empties against the wrong store root (fresh-HOME mgr CLI vs SI-side
+org-bound routing), compounded by ONE real destructive bug found and fixed in BazaarCore **e8040aa** (local
+commit, push awaits Seppo's word): bare `memory topics <target> <name>` fell through to the set branch with
+an empty vector, and MemorySet's non-null pointer means replace — a pure listing silently WIPED stored
+topics, then demanded questionnaire stdin on protected records. Now a real listing path: prints without
+touching the record, no stdin demand, write message names the list. Verified hermetically via
+MANAGER_CONFIG_PATH; bin/Manager entrypoint rebuilt so ~/bin/mgr carries it immediately. The SI side was
+checked clean (MemoryTool passes topics only when the key exists, calling the same shared MemorySet).
+
+Expertise rooms seeded per Seppo's staging order, operator-written from the deduplicated harvest at
+`runtime/shared-plans/channels/`: ui-ergonomics (U1–U4), provider-reliability (P1–P3), toolchain-build
+(T1–T3), each with head.md briefing + reaction-line schema for the lanes. No lane dispatch was spent on
+file creation; reactions can ride any future turn or a dedicated pass on Seppo's word.
+
+Also logged this session: six of seven recent fleet turns exhausted the 40-step cap even on light missions
+(even wrap-ups needed two attempts) — the cap decision Seppo still owes (raise to ~100 / micro-parts / pause)
+now has hard evidence behind it. And the standing prose-degradation watch fired again ("fix your spaces",
+appended to a work directive) — recurrence noted in operator memory.
