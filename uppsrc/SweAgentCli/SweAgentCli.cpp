@@ -239,6 +239,7 @@ static void AddStandardTools(Agent& agent) {
 	agent.AddTool(new CronListTool);
 	agent.AddTool(new CronDeleteTool);
 	agent.AddTool(new SkillTool);
+	agent.AddTool(new EconFeedTool);
 	agent.AddTool(new WebSearchTool);
 	agent.AddTool(new LspTool("clangd", "."));
 	String mcp_cmd = GetEnv("SWEAGENT_MCP_COMMAND");

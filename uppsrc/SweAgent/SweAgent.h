@@ -21,6 +21,7 @@ NAMESPACE_UPP
 #include "CronScheduler.h"
 #include "ProfileStore.h"
 #include "Skills.h"
+#include "EconFeedTool.h"
 #include "MemoryTool.h"
 #include "ContextBoard.h"
 #include "BoardTool.h"

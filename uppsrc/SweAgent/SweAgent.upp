@@ -27,6 +27,8 @@ file
 	ProfileStore.cpp,
 	Skills.h,
 	Skills.cpp,
+	EconFeedTool.h,
+	EconFeedTool.cpp,
 	MemoryTool.h,
 	MemoryTool.cpp,
 	ContextBoard.h,

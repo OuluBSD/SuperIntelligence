@@ -1,0 +1,11 @@
+description "Headless checks of SweAgent EconFeedTool (Overlook mgr 6/13 F1 bridge foundation)\377";
+
+uses
+	Core,
+	SweAgent;
+
+file
+	EconFeedCheck.cpp;
+
+mainconfig
+	"" = "";
