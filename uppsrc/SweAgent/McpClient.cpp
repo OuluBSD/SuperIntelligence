@@ -40,7 +40,7 @@ static String McpAsText(const Value& v) {
 }
 
 #ifdef PLATFORM_POSIX
-McpClient::McpClient() {
+McpProcessClient::McpProcessClient() {
 	stdin_fd = -1;
 	stdout_fd = -1;
 	pid = -1;
@@ -48,22 +48,22 @@ McpClient::McpClient() {
 	initialized = false;
 }
 
-McpClient::~McpClient() {
+McpProcessClient::~McpProcessClient() {
 	Stop();
 }
 
-bool McpClient::IsRunning() const {
+bool McpProcessClient::IsRunning() const {
 	if(pid <= 0)
 		return false;
 	int status = 0;
 	return waitpid(pid, &status, WNOHANG) == 0;
 }
 
-String McpClient::GetError() const {
+String McpProcessClient::GetError() const {
 	return error;
 }
 
-bool McpClient::Start(const String& command) {
+bool McpProcessClient::Start(const String& command) {
 	if(IsRunning())
 		return true;
 	Stop();
@@ -82,14 +82,14 @@ bool McpClient::Start(const String& command) {
 			current.Cat(c);
 	}
 	if(tokens.IsEmpty()) {
-		error = "McpClient: empty command";
+		error = "McpProcessClient: empty command";
 		return false;
 	}
 
 	int in_pipe[2];
 	int out_pipe[2];
 	if(pipe(in_pipe) != 0 || pipe(out_pipe) != 0) {
-		error = "McpClient: pipe() failed";
+		error = "McpProcessClient: pipe() failed";
 		return false;
 	}
 
@@ -97,7 +97,7 @@ bool McpClient::Start(const String& command) {
 	if(child < 0) {
 		close(in_pipe[0]); close(in_pipe[1]);
 		close(out_pipe[0]); close(out_pipe[1]);
-		error = "McpClient: fork() failed";
+		error = "McpProcessClient: fork() failed";
 		return false;
 	}
 	if(child == 0) {
@@ -133,7 +133,7 @@ bool McpClient::Start(const String& command) {
 	return true;
 }
 
-void McpClient::Stop() {
+void McpProcessClient::Stop() {
 	if(pid > 0) {
 		if(IsRunning()) {
 			kill(pid, SIGTERM);
@@ -166,7 +166,7 @@ void McpClient::Stop() {
 	protocol_version.Clear();
 }
 
-bool McpClient::WaitReadable(int fd, int timeout_ms) {
+bool McpProcessClient::WaitReadable(int fd, int timeout_ms) {
 	if(fd < 0 || timeout_ms < 0)
 		return false;
 	pollfd pfd;
@@ -176,7 +176,7 @@ bool McpClient::WaitReadable(int fd, int timeout_ms) {
 	return poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & (POLLIN | POLLHUP));
 }
 
-bool McpClient::HarvestBuffer(int deadline_msecs) {
+bool McpProcessClient::HarvestBuffer(int deadline_msecs) {
 	char buf[8192];
 	while(stdout_fd >= 0) {
 		int64 now = msecs();
@@ -187,18 +187,18 @@ bool McpClient::HarvestBuffer(int deadline_msecs) {
 		if(n > 0)
 			read_buffer.Cat(buf, (int)n);
 		else if(n == 0) {
-			error = "McpClient: server closed the output stream";
+			error = "McpProcessClient: server closed the output stream";
 			return false;
 		}
 		else if(errno != EAGAIN && errno != EWOULDBLOCK) {
-			error = "McpClient: read error";
+			error = "McpProcessClient: read error";
 			return false;
 		}
 	}
 	return true;
 }
 
-bool McpClient::ReadLine(String& line_out, int deadline_msecs) {
+bool McpProcessClient::ReadLine(String& line_out, int deadline_msecs) {
 	for(;;) {
 		HarvestBuffer(deadline_msecs);
 		int eol = read_buffer.Find('\n');
@@ -219,19 +219,19 @@ bool McpClient::ReadLine(String& line_out, int deadline_msecs) {
 		if(n > 0)
 			read_buffer.Cat(buf, (int)n);
 		else if(n == 0) {
-			error = "McpClient: server closed the output stream";
+			error = "McpProcessClient: server closed the output stream";
 			return false;
 		}
 		else if(errno != EAGAIN && errno != EWOULDBLOCK) {
-			error = "McpClient: read error";
+			error = "McpProcessClient: read error";
 			return false;
 		}
 	}
 }
 
-bool McpClient::WriteLine(const String& payload) {
+bool McpProcessClient::WriteLine(const String& payload) {
 	if(stdin_fd < 0) {
-		error = "McpClient: server not running";
+		error = "McpProcessClient: server not running";
 		return false;
 	}
 	String frame = payload + "\n";
@@ -247,16 +247,16 @@ bool McpClient::WriteLine(const String& payload) {
 				continue;
 		}
 		else {
-			error = "McpClient: write error";
+			error = "McpProcessClient: write error";
 			return false;
 		}
 	}
 	return true;
 }
 
-Value McpClient::Request(const String& method, const Value& params, int timeout_ms) {
+Value McpProcessClient::Request(const String& method, const Value& params, int timeout_ms) {
 	if(!IsRunning()) {
-		error = "McpClient: server not running";
+		error = "McpProcessClient: server not running";
 		return Value();
 	}
 	int id = next_id++;
@@ -285,16 +285,16 @@ Value McpClient::Request(const String& method, const Value& params, int timeout_
 			continue;
 		Value err = m["error"];
 		if(!err.IsVoid()) {
-			error = "McpClient: server error on '" + method + "': " + AsJSON(err);
+			error = "McpProcessClient: server error on '" + method + "': " + AsJSON(err);
 			return Value();
 		}
 		return m["result"];
 	}
-	error = "McpClient: request '" + method + "' timed out";
+	error = "McpProcessClient: request '" + method + "' timed out";
 	return Value();
 }
 
-void McpClient::Notify(const String& method, const Value& params) {
+void McpProcessClient::Notify(const String& method, const Value& params) {
 	if(!IsRunning())
 		return;
 	ValueMap msg;
@@ -304,9 +304,9 @@ void McpClient::Notify(const String& method, const Value& params) {
 	WriteLine(AsJSON(Value(msg)));
 }
 
-bool McpClient::Initialize(const String& client_name, int timeout_ms) {
+bool McpProcessClient::Initialize(const String& client_name, int timeout_ms) {
 	if(!IsRunning()) {
-		error = "McpClient: server not running";
+		error = "McpProcessClient: server not running";
 		return false;
 	}
 	ValueMap capabilities;
@@ -329,7 +329,7 @@ bool McpClient::Initialize(const String& client_name, int timeout_ms) {
 	return true;
 }
 
-Vector<Value> McpClient::DrainNotifications() {
+Vector<Value> McpProcessClient::DrainNotifications() {
 	int64 deadline = msecs() + 50;
 	HarvestBuffer((int)deadline);
 	for(;;) {
@@ -350,7 +350,7 @@ Vector<Value> McpClient::DrainNotifications() {
 	return out;
 }
 
-Vector<String> McpClient::ListTools(int timeout_ms) {
+Vector<String> McpProcessClient::ListTools(int timeout_ms) {
 	Vector<String> names;
 	ValueMap params;
 	Value result = Request("tools/list", Value(params), timeout_ms);
@@ -367,7 +367,7 @@ Vector<String> McpClient::ListTools(int timeout_ms) {
 	return names;
 }
 
-Value McpClient::CallTool(const String& tool_name, const Value& args, int timeout_ms) {
+Value McpProcessClient::CallTool(const String& tool_name, const Value& args, int timeout_ms) {
 	ValueMap params;
 	params.Add("name", tool_name);
 	params.Add("arguments", args);
@@ -382,7 +382,7 @@ Value McpClient::CallTool(const String& tool_name, const Value& args, int timeou
 // explanatory error, so callers degrade instead of failing to link.
 // ---------------------------------------------------------------------------
 
-McpClient::McpClient() {
+McpProcessClient::McpProcessClient() {
 	stdin_fd = -1;
 	stdout_fd = -1;
 	pid = -1;
@@ -390,23 +390,23 @@ McpClient::McpClient() {
 	initialized = false;
 }
 
-McpClient::~McpClient() {
+McpProcessClient::~McpProcessClient() {
 }
 
-bool McpClient::IsRunning() const {
+bool McpProcessClient::IsRunning() const {
 	return false;
 }
 
-String McpClient::GetError() const {
+String McpProcessClient::GetError() const {
 	return error;
 }
 
-bool McpClient::Start(const String& command) {
-	error = "McpClient: MCP server support is not available on this platform";
+bool McpProcessClient::Start(const String& command) {
+	error = "McpProcessClient: MCP server support is not available on this platform";
 	return false;
 }
 
-void McpClient::Stop() {
+void McpProcessClient::Stop() {
 	stdin_fd = -1;
 	stdout_fd = -1;
 	pid = -1;
@@ -416,48 +416,48 @@ void McpClient::Stop() {
 	protocol_version.Clear();
 }
 
-bool McpClient::WaitReadable(int fd, int timeout_ms) {
+bool McpProcessClient::WaitReadable(int fd, int timeout_ms) {
 	return false;
 }
 
-bool McpClient::HarvestBuffer(int deadline_msecs) {
+bool McpProcessClient::HarvestBuffer(int deadline_msecs) {
 	return true;
 }
 
-bool McpClient::ReadLine(String& line_out, int deadline_msecs) {
-	error = "McpClient: server not running";
+bool McpProcessClient::ReadLine(String& line_out, int deadline_msecs) {
+	error = "McpProcessClient: server not running";
 	return false;
 }
 
-bool McpClient::WriteLine(const String& payload) {
-	error = "McpClient: server not running";
+bool McpProcessClient::WriteLine(const String& payload) {
+	error = "McpProcessClient: server not running";
 	return false;
 }
 
-Value McpClient::Request(const String& method, const Value& params, int timeout_ms) {
-	error = "McpClient: server not running";
+Value McpProcessClient::Request(const String& method, const Value& params, int timeout_ms) {
+	error = "McpProcessClient: server not running";
 	return Value();
 }
 
-void McpClient::Notify(const String& method, const Value& params) {
+void McpProcessClient::Notify(const String& method, const Value& params) {
 }
 
-bool McpClient::Initialize(const String& client_name, int timeout_ms) {
-	error = "McpClient: server not running";
+bool McpProcessClient::Initialize(const String& client_name, int timeout_ms) {
+	error = "McpProcessClient: server not running";
 	return false;
 }
 
-Vector<Value> McpClient::DrainNotifications() {
+Vector<Value> McpProcessClient::DrainNotifications() {
 	return Vector<Value>();
 }
 
-Vector<String> McpClient::ListTools(int timeout_ms) {
-	error = "McpClient: server not running";
+Vector<String> McpProcessClient::ListTools(int timeout_ms) {
+	error = "McpProcessClient: server not running";
 	return Vector<String>();
 }
 
-Value McpClient::CallTool(const String& tool_name, const Value& args, int timeout_ms) {
-	error = "McpClient: server not running";
+Value McpProcessClient::CallTool(const String& tool_name, const Value& args, int timeout_ms) {
+	error = "McpProcessClient: server not running";
 	return Value();
 }
 

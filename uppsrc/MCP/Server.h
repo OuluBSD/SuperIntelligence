@@ -13,7 +13,9 @@ struct McpClient {
 class McpServerCore {
 public:
     typedef McpServerCore CLASSNAME;
-    bool Start(int port = 7326);
+    // bind_addr: network-order IPv4 for the listen address; NULL = INADDR_ANY
+    // (historic behavior). Swarm hosts pass htonl(INADDR_LOOPBACK) by default.
+    bool Start(int port = 7326, void* bind_addr = NULL);
     void Stop();
     bool IsRunning() const { return running; }
     int  Port() const { return listen_port; }
@@ -21,6 +23,9 @@ public:
 protected:
     // Extension point: override to handle methods beyond core ones
     virtual String HandleExtended(const McpRequest& req) { return MakeError(req.id, METHOD_NOT_FOUND, "Method not found"); }
+    // Truthful method inventory for mcp.capabilities; hosts serving a different
+    // surface (e.g. tools/list + tools/call only) must override this.
+    virtual Vector<String> AdvertisedMethods();
 
 private:
     void Loop();
@@ -35,6 +40,7 @@ private:
     Atomic  stop {0};
     bool    running = false;
     int     listen_port = 0;
+    void*   bind_addr = NULL;
     RWMutex clients_lock;
     Array<McpClient> clients;
     int     next_client_id = 1;

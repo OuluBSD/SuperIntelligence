@@ -1,0 +1,13 @@
+description "U5 MCP host exposing Manager memory primitives and broker mailbox over MCP (transport A, accepted 2026-12-29)";
+
+uses
+        Core,
+        MCP,
+        Manager,
+        SweAgent;
+
+file
+        main.cpp;
+
+mainconfig
+        "" = "";

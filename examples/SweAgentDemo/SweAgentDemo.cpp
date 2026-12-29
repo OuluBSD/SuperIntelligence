@@ -3043,7 +3043,7 @@ static bool RunTest33()
 		"        send({'jsonrpc':'2.0','id':rid,'error':{'code':-32601,'message':'unknown method'}})\n");
 
 	String cmd = "python3 " + script_path;
-	McpClient client;
+	McpProcessClient client;
 	if(!client.Start(cmd)) {
 		Cerr() << "FAILED: MCP client start failed: " << client.GetError() << "\n";
 		return false;
