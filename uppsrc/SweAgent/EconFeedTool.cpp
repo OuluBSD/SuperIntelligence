@@ -233,9 +233,9 @@ String EconFeedTool::GetDescription() const {
 	return "Query the local economic-calendar / market-news feed (JSONL bridge fed by "
 	       "the Overlook Aria-scraped calendar pipeline). Actions: 'recent' = events in "
 	       "[now-hours, now]; 'upcoming' = [now, now+hours]; 'search' = whole-feed "
-	       "substring match on title/currency via 'query'. Filters: currency "
-	       "(case-insensitive exact code), min_impact (0 none..3 high), limit "
-	       "(default 20, clamp 1-200). Read-only.";
+	       "substring match on title/currency via 'query'. Filters: kind "
+	       "('calendar' or 'news'), currency (case-insensitive exact code), "
+	       "min_impact (0 none..3 high), limit (default 20, clamp 1-200). Read-only.";
 }
 
 static ValueMap EconParam(const char* type, const char* description) {
@@ -248,6 +248,7 @@ static ValueMap EconParam(const char* type, const char* description) {
 ValueMap EconFeedTool::GetParametersSchema() const {
 	ValueMap properties;
 	properties.Add("action", EconParam("string", "'recent' (default), 'upcoming' or 'search'"));
+	properties.Add("kind", EconParam("string", "restrict to 'calendar' or 'news' ('' = both)"));
 	properties.Add("hours", EconParam("number", "window size in hours for recent/upcoming (default 24)"));
 	properties.Add("query", EconParam("string", "search substring matched case-insensitively against title and currency (action=search)"));
 	properties.Add("currency", EconParam("string", "exact currency filter, case-insensitive ('' = all)"));
@@ -272,6 +273,10 @@ Value EconFeedTool::Execute(const ValueMap& args, const String& workspace_dir) c
 	     is_search = action == "search";
 	if(!is_recent && !is_upcoming && !is_search)
 		return "Error: action must be 'recent', 'upcoming' or 'search' (got '" + action + "')";
+
+	String kind_filter = EconLower(EconStrip(EconGs(args, "kind")));
+	if(!kind_filter.IsEmpty() && kind_filter != "calendar" && kind_filter != "news")
+		return "Error: kind must be 'calendar' or 'news' (got '" + kind_filter + "')";
 
 	int hours = EconGi(args, "hours", 24);
 	if(hours < 0)
@@ -311,6 +316,8 @@ Value EconFeedTool::Execute(const ValueMap& args, const String& workspace_dir) c
 	for(int i = 0; i < load.events.GetCount(); i++) {
 		const EconEvent& e = load.events[i];
 		if(!is_search && (e.ts < lo || e.ts > hi))
+			continue;
+		if(!kind_filter.IsEmpty() && EconLower(e.kind) != kind_filter)
 			continue;
 		if(!currency.IsEmpty()) {
 			String lc = EconLower(e.currency);

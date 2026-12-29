@@ -166,6 +166,23 @@ int main() {
 	}
 	{
 		ValueMap a = BaseArgs(f);
+		a.Add("action", String("search"));
+		a.Add("query", String("bailey"));
+		a.Add("kind", String("calendar"));
+		String out = RunTool(a, f.dir);
+		Check(Has(out, "(no events)"), "F12 kind-calendar-excludes-news");
+		a.Set("kind", String("news"));
+		out = RunTool(a, f.dir);
+		Check(Has(out, "BoE Bailey") && !Has(out, "ECB rate"), "F12b kind-news-only");
+	}
+	{
+		ValueMap a = BaseArgs(f);
+		a.Add("kind", String("tarot"));
+		String out = RunTool(a, f.dir);
+		Check(Has(out, "Error: kind must be"), "F13 bad-kind-refusal");
+	}
+	{
+		ValueMap a = BaseArgs(f);
 		a.Add("min_impact", String("2"));
 		String out = RunTool(a, f.dir);
 		Check(Has(out, "ECB rate") && !Has(out, "Bailey") && !Has(out, "old EURUSD"),
@@ -221,7 +238,7 @@ int main() {
 		ValueMap schema = t.GetParametersSchema();
 		Value props = schema["properties"];
 		bool all_keys = IsValueMap(props)
-		    && !IsNull(props["action"]) && !IsNull(props["hours"])
+		    && !IsNull(props["action"]) && !IsNull(props["kind"]) && !IsNull(props["hours"])
 		    && !IsNull(props["query"]) && !IsNull(props["currency"])
 		    && !IsNull(props["min_impact"]) && !IsNull(props["limit"])
 		    && !IsNull(props["path"]) && !IsNull(props["now_epoch"]);
