@@ -17,6 +17,13 @@ public:
 	bool Decide(const String& tool, AgentToolDecision decision);
 	bool IsApprovedForSession(const String& tool) const { return approved_tools.Find(tool) >= 0; }
 	void Clear()                                        { approved_tools.Clear(); }
+	// Seeds the remembered decisions from a restored session (AgentSessionInfo::approved_tools),
+	// so a tool approved "for the session" keeps not asking after a daemon restart or resume.
+	void Adopt(const Vector<String>& tools) {
+		for(const String& t : tools)
+			if(!t.IsEmpty() && approved_tools.Find(t) < 0)
+				approved_tools.Add(t);
+	}
 
 	// What the call would do, for a prompt: the shell command, or the file path of a file tool.
 	static String Summary(const ValueMap& args);

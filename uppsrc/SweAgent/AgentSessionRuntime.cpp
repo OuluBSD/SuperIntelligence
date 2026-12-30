@@ -233,6 +233,8 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->recovered = recovered;
 	session->paused.store(info.status == "paused" || info.status == "needs review");
 	session->needs_review.store(info.needs_review);
+	// A tool approved "for this session" stops asking again across resume and daemon restarts.
+	session->approval_policy.Adopt(info.approved_tools);
 	Agent& agent = session->agent;
 	agent.config.session_id = info.id;
 	agent.config.workspace_dir = info.workspace_dir;
@@ -1503,6 +1505,16 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		raw->approval = AgentToolApproval();
 		run = raw->approval_policy.Decide(call.name, final_decision < 0 ? AgentToolDecision::DENY
 		                                                                : (AgentToolDecision)final_decision);
+		bool known = false;
+		for(const String& t : raw->info.approved_tools)
+			if(t == call.name) { known = true; break; }
+		if(run && final_decision == (int)AgentToolDecision::APPROVE_FOR_SESSION && !known) {
+			// Persist the remembered decision with the session so a resume or a daemon
+			// restart does not resurrect the prompt for a tool already allowed here.
+			raw->info.approved_tools.Add(call.name);
+			raw->info.updated = Now();
+			SaveCatalogLocked();
+		}
 	}
 	Notify(request.session_id);
 	// The resolution carries the decision for watchers (ManagerApp's view, replay logs); an

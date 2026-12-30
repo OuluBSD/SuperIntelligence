@@ -2811,6 +2811,32 @@ class SessionWindow : public TopWindow {
 				UpdateSelectedStatus();
 			return true;
 		}
+		case CMD_SHELL_APPROVALS: {
+			// Kilo-style switch from ctrl+p: flip the GLOBAL default (settings.yaml), not just
+			// the open thread -- new threads inherit it, and idle threads adopt it at once
+			// (same reach as Configure()'s Security item). Running threads keep their mode.
+			AgentConfig cfg;
+			String error;
+			AuthStore::LoadSettings(cfg, error);
+			String next = TrimBoth(cfg.mode) == "yolo" ? String("confirm") : String("yolo");
+			cfg.mode = next;
+			if(!AuthStore::SaveSettings(cfg, error)) {
+				status_.SetText("Shell approvals change failed: " + error);
+				return true;
+			}
+			config_.mode = next;
+			for(const AgentSessionInfo& s : runtime_->List()) {
+				if(s.status != "running" && s.status != "queued") {
+					String serr;
+					runtime_->SetApprovalMode(s.id, next, serr);
+				}
+			}
+			RefreshFrontModeLine();
+			UpdateSelectedStatus();
+			status_.SetText(next == "confirm" ? String("Shell approvals ON by default -- new threads ask")
+			                                  : String("Shell approvals OFF by default (YOLO)"));
+			return true;
+		}
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_MEMORY: ShowMemory(); return true;
@@ -4630,7 +4656,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -4643,8 +4669,8 @@ static bool RunComposerModeTests()
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
 	ok &= Check(rows.GetCount() == 10 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
 	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[8].StartsWith("\xe2\x94\x83 /yolo") &&
-	            rows[9].StartsWith("\xe2\x94\x83 /memory"),
-	            "the slash popup: ten rows right above the input bar (/memory two below /tag)");
+	            rows[9].StartsWith("\xe2\x94\x83 /approvals"),
+	            "the slash popup: ten rows right above the input bar (/approvals after /yolo)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&

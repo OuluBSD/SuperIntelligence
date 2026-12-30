@@ -135,6 +135,7 @@ class ScriptProvider : public LlmProvider {
 public:
 	Vector<ChatMessage> script;
 	std::atomic<int> calls{0};
+	void Reset() { calls = 0; } // a restored runtime gets a fresh provider like a new process
 	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&, ChatMessage& r) override {
 		int i = calls++;
 		if(i >= script.GetCount())
@@ -411,8 +412,10 @@ bool RunToolTests()
 	providers.Add("Deny").script << ShellCall("d1", "printf x > denied.txt") << Text("ok, not run");
 	providers.Add("Esc").script << ShellCall("e1", "printf x > esc.txt") << Text("ok, not run");
 	providers.Add("Once").script << ShellCall("o1", "printf approved") << Text("ran");
-	providers.Add("Session").script << ShellCall("s1", "printf 1 > s1.txt") << ShellCall("s2", "printf 2 > s2.txt") << Text("both");
+	providers.Add("Session").script << ShellCall("s1", "printf 1 > s1.txt") << ShellCall("s2", "printf 2 > s2.txt")
+	                                << ShellCall("s3", "printf 3 > s3.txt") << Text("all three");
 	providers.Add("Yolo").script << ShellCall("y1", "printf y > yolo.txt") << Text("ran");
+	String kept_sid; // the remember-approval session, checked again after a runtime restart below
 	{
 		AgentSessionRuntime runtime(AppendFileName(home, "catalog.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
 			return &providers.Get(info.name);
@@ -444,6 +447,10 @@ bool RunToolTests()
 		             AskToolApproval(runtime, id, "Session", answers.Runner()) && WaitStatus(runtime, id, "ready") &&
 		             FileExists(AppendFileName(work, "s1.txt")) && FileExists(AppendFileName(work, "s2.txt")) &&
 		             answers.shown.GetCount() == shown + 1, "don't ask again: the second shell call runs without a popup");
+		AgentSessionInfo remembered;
+		ok &= ToolExpect(runtime.GetInfo(id, remembered) && FindIndex(remembered.approved_tools, String("shell")) >= 0,
+		             "the remembered approval is stored with the session (survives resume/restart)");
+		kept_sid = id;
 		AgentConfig yolo = config;
 		yolo.mode = "yolo"; // Security: Require approvals [off]
 		std::atomic<int> requests{0};
@@ -451,6 +458,34 @@ bool RunToolTests()
 		ok &= ToolExpect(runtime.Create("Yolo", yolo, id, error) && runtime.Send(id, "run", error) &&
 		             WaitStatus(runtime, id, "ready") && FileExists(AppendFileName(work, "yolo.txt")) && requests == 0,
 		             "yolo: the command runs without asking");
+		runtime.Shutdown();
+	}
+	{
+		// A fresh runtime over the same catalog (daemon restart, resume after reboot): the
+		// remembered approval must suppress the prompt without anyone deciding again.
+		AgentSessionRuntime runtime(AppendFileName(home, "catalog.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String error;
+		providers.Get("Session").Reset();
+		AgentSessionInfo rinfo;
+		bool got = runtime.GetInfo(kept_sid, rinfo);
+		// A restored session comes back stopped/paused like any recovered thread; sending
+		// into it means "resume and run" (the TUI's rule), so wake it before the check.
+		if(got && rinfo.status != "running" && rinfo.status != "queued") {
+			String rerr;
+			runtime.Resume(kept_sid, true, rerr);
+		}
+		// If the gate forgot the decision it would park on a fresh approval instead of
+		// reaching "ready", so the status alone proves silence.
+		ok &= ToolExpect(got && runtime.Send(kept_sid, "run once more", error) && WaitStatus(runtime, kept_sid, "ready") &&
+		             FileExists(AppendFileName(work, "s3.txt")),
+		             Format("restart: the remembered tool runs silently from the restored session (status was %s)",
+		                    got ? AsString(rinfo.status) : "?"));
+		AgentSessionInfo restored;
+		ok &= ToolExpect(runtime.GetInfo(kept_sid, restored) &&
+		             FindIndex(restored.approved_tools, String("shell")) >= 0,
+		             "restart: the restored session still carries its remembered approvals");
 		runtime.Shutdown();
 	}
 

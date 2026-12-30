@@ -109,6 +109,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
+	// Tools the user approved with "don't ask again in this thread" (APPROVE_FOR_SESSION), kept
+	// here so the decision survives resume and daemon restarts -- the gate seeds its policy from
+	// it on every load; missing in older catalogs = empty.
+	Vector<String> approved_tools;
 	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
 	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
 	String agent_mode = "code";
@@ -131,6 +135,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
 	  pin_order(o.pin_order),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
+	  approved_tools(clone(o.approved_tools)),
 	  agent_mode(o.agent_mode), project(o.project), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
@@ -157,6 +162,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
+		approved_tools = clone(o.approved_tools);
 		agent_mode = o.agent_mode;
 		project = o.project;
 		view = clone(o.view);
@@ -188,6 +194,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
+		    ("approved_tools", approved_tools)
 		    ("agent_mode", agent_mode)
 		    ("project", project)
 		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
