@@ -1752,7 +1752,7 @@ static String FindSweAgentBrokerHost()
 	return String();
 }
 
-static void SpawnSweAgentBrokerDaemon()
+static void SpawnSweAgentBrokerDaemon(const String& catalog)
 {
 	String host = FindSweAgentBrokerHost();
 	if(host.IsEmpty())
@@ -1770,7 +1770,16 @@ static void SpawnSweAgentBrokerDaemon()
 		if(null_fd > STDERR_FILENO)
 			::close(null_fd);
 	}
-	::execl(~host, "SweAgentBrokerHost", "--daemon", nullptr);
+	// The catalog path rides along: without it the daemon resolves its OWN exe folder chain
+	// (~/.config/u++/SweAgentBrokerHost/) and binds a socket no launching TUI ever probes --
+	// the TUI then burns its whole respawn window and falls back to embedded while an orphan
+	// daemon listens in the wrong place (found during the 2026-12-30 slow-startup report).
+	// Same catalog => same agent-runtime/sessions.sock derivation, and the daemon loads the
+	// very session list the launcher shows. Empty catalog keeps the host's own default.
+	if(catalog.IsEmpty())
+		::execl(~host, "SweAgentBrokerHost", "--daemon", nullptr);
+	String host_c = host, catalog_c = catalog;
+	::execl(~host_c, "SweAgentBrokerHost", ~catalog_c, "--daemon", nullptr);
 	::_exit(127);
 }
 #endif
@@ -4175,7 +4184,7 @@ public:
 			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
 			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
 			if(AgentSessionRuntime::ProbeDaemon() <= 0) {
-				SpawnSweAgentBrokerDaemon();
+				SpawnSweAgentBrokerDaemon(catalog);
 				for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
 					Sleep(250);
 			}
