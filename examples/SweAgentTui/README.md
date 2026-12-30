@@ -373,3 +373,20 @@ The `+GUI` build paints the same roles at the same places as the TUI. Where the 
 - The fake replay clock ignores pure modifier keys (`IsModifierKey`), which the GUI sends as keys of their own, so a GUI walk shows the same times as the TUI.
 
 Checks: `--test-picker` (slot mapping, `screen_bg`), `--test-sessions` (modifier keys), and an on-screen walk of both builds on a private Xvnc display (`~/tmp/sweagent-build-logs/task71/walk-gui.sh`).
+
+## Serial tty bridge (2026-12-30)
+
+A thread can carry a serial console as its `tty` tool: a unix socket
+(`/home/sblo/freebsd-serial.sock`) or a character device (`/dev/ttyUSB0`, raw 8N1 at
+115200). The agent writes with `send` and gets back whatever the console produced during
+the `wait_ms` window (default 1500) as the tool result; calls are approval-gated like
+shell. Bytes arriving between two calls are buffered daemon-side (`TtyChannel`), never lost.
+
+- Launch: `sweagenttui --tty <endpoint>` attaches to the `--session` thread and seeds new
+  threads; the catalog remembers the endpoint per thread afterwards.
+- While running: ctrl+p -> "TTY attach" (or `/tty [endpoint]`); clearing the path detaches.
+  After attaching, a popup reminds the command that reaches the same tty by hand from
+  another terminal: `socat UNIX-CONNECT:<sock> STDIO` for sockets, `screen <dev> 115200`
+  (or picocom/minicom) for devices.
+- Wire level: `AgentSessionRuntime::SetTty` and the `set_tty` broker verb; the runtime owns
+  one channel per attached session and reconnects on the next call if the peer restarts.

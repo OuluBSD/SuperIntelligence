@@ -13,6 +13,8 @@ file
 	Types.h,
 	Config.h,
 	Config.cpp,
+	TtyChannel.h,
+	TtyChannel.cpp,
 	Tool.h,
 	Tool.cpp,
 	Todo.h,

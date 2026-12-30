@@ -91,6 +91,11 @@ PopupSpec WorkspaceLinkedSpec(const String& linked);
 PopupSpec RenameThreadSpec(const String& current);
 // The project tag box of a thread: pre-filled with its current tag, empty clears it.
 PopupSpec TagThreadSpec(const String& name, const String& current);
+// The tty attach box: an input pre-filled with the thread's current endpoint; empty clears it.
+PopupSpec TtyAttachSpec(const String& name, const String& current);
+// After a successful attach: how to use the same tty by hand from another terminal (Seppo's
+// reminder rule) -- socat UNIX-CONNECT for sockets, screen/picocom for serial devices.
+PopupSpec TtyReminderSpec(const String& endpoint);
 PopupSpec ThreadErrorSpec(const String& text);
 
 bool RunThreadViewTests();

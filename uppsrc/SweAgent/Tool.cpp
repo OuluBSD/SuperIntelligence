@@ -37,6 +37,56 @@ static String ResolveReadPath(const String& workspace_dir, const String& path) {
 }
 
 // -----------------------------------------------------------------------------
+// TtyTool
+// -----------------------------------------------------------------------------
+Vector<String> TtyTool::GetAliases() const {
+	Vector<String> a;
+	a.Add("serial");
+	a.Add("console");
+	return a;
+}
+
+String TtyTool::GetDescription() const {
+	return "Read from and write to the serial console (tty) attached to this thread -- a unix socket "
+	       "or a serial device. Send text verbatim (include \\n when the console needs Enter), then "
+	       "the output received during the wait window comes back as the result. Read-only polls: "
+	       "omit \"send\". The attachment is managed by the user (ctrl+p -> TTY attach); while no "
+	       "tty is attached every call reports that.";
+}
+
+ValueMap TtyTool::GetParametersSchema() const {
+	ValueMap properties;
+	properties.Add("send", SweAgentStringParam("Text to write to the tty, verbatim; include \\n if Enter is needed."));
+	properties.Add("wait_ms", SweAgentNumberParam("Milliseconds to wait for console output before returning (default 1500, max 15000)."));
+	ValueArray required;
+	return SweAgentToolJsonSchema(properties, required);
+}
+
+Value TtyTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+	if(!channel || channel->GetEndpoint().IsEmpty())
+		return String("Error: no tty is attached to this thread. Attach one with ctrl+p -> \"TTY attach\" "
+		              "(or launch SweAgentTui with --tty <endpoint>).");
+	String send = AsString(args["send"]);
+	// Absent-or-null must not depend on one null idiom: anything unparsable keeps the default.
+	int wait_ms = 1500;
+	Value wait_arg = args["wait_ms"];
+	if(!wait_arg.Is<void>()) {
+		int parsed = ScanInt(AsString(wait_arg));
+		if(parsed > 0)
+			wait_ms = Clamp(parsed, 0, 15000);
+	}
+	String error;
+	if(!send.IsEmpty() && !channel->Write(send, error))
+		return "Error: tty write failed: " + error;
+	String out = channel->Drain(wait_ms);
+	if(out.IsEmpty())
+		out = "(no tty output)";
+	if(send.IsEmpty())
+		out = "tty output: " + out; // a poll reads better labeled than bare
+	return out;
+}
+
+// -----------------------------------------------------------------------------
 // ShellTool
 // -----------------------------------------------------------------------------
 Vector<String> ShellTool::GetAliases() const {

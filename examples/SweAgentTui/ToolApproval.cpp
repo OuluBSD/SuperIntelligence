@@ -3,6 +3,11 @@
 #ifdef PLATFORM_POSIX
 #include <arpa/inet.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <unistd.h>
+#include <cstring>
 #endif
 #include <thread>
 
@@ -166,6 +171,21 @@ ChatMessage Text(const String& text)
 	ChatMessage m;
 	m.role = MessageRole::ASSISTANT;
 	m.content = text;
+	return m;
+}
+
+// A "tty" tool call of the scripted provider: write `send` to the attached console, then read
+// the wait window's output back as the tool result.
+ChatMessage TtyCall(const String& id, const String& send)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall& tc = m.tool_calls.Add();
+	tc.id = id;
+	tc.name = "tty";
+	ValueMap args;
+	args.Add("send", send);
+	tc.arguments = AsJSON(Value(args));
 	return m;
 }
 
@@ -348,6 +368,71 @@ struct Answers {
 	}
 };
 
+#ifdef PLATFORM_POSIX
+// A unix-domain echo console for the tty tests: every byte read from an accepted connection
+// goes straight back to it, so a written "AT" comes back as the tool result.
+struct UnixEchoServer {
+	String path;
+	int listen_fd = -1;
+	std::thread thread;
+	std::atomic<bool> stop{false};
+	bool Start(const String& p) {
+		path = p;
+		::unlink(p);
+		listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+		if(listen_fd < 0)
+			return false;
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		::strncpy(addr.sun_path, ~path, sizeof(addr.sun_path) - 1);
+		if(::bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
+		   ::listen(listen_fd, 4) < 0) {
+			::close(listen_fd);
+			listen_fd = -1;
+			return false;
+		}
+		thread = std::thread([this] { Loop(); });
+		return true;
+	}
+	void Loop() {
+		while(!stop.load()) {
+			struct pollfd pfd = { listen_fd, POLLIN, 0 };
+			if(::poll(&pfd, 1, 100) <= 0)
+				continue;
+			int c = ::accept(listen_fd, nullptr, nullptr);
+			if(c < 0)
+				continue;
+			char buf[512];
+			for(;;) {
+				ssize_t n = ::read(c, buf, sizeof(buf));
+				if(n <= 0)
+					break;
+				ssize_t off = 0;
+				while(off < n) {
+					ssize_t w = ::write(c, buf + off, (size_t)(n - off));
+					if(w <= 0)
+						break;
+					off += w;
+				}
+			}
+			::close(c);
+		}
+	}
+	void Stop() {
+		stop = true;
+		if(thread.joinable())
+			thread.join();
+		if(listen_fd >= 0) {
+			::close(listen_fd);
+			listen_fd = -1;
+		}
+		if(!path.IsEmpty())
+			::unlink(~path);
+	}
+};
+#endif
+
 }
 
 bool RunToolTests()
@@ -488,6 +573,71 @@ bool RunToolTests()
 		             "restart: the restored session still carries its remembered approvals");
 		runtime.Shutdown();
 	}
+
+#ifdef PLATFORM_POSIX
+	{
+		// The tty bridge (Seppo, 2026-12-30): channel-level round trip first, then the whole
+		// path through Create/Send/approval with a scripted "tty" call against an echo console.
+		String sock = AppendFileName(home, "tty-echo.sock");
+		TtyChannel direct;
+		String terr;
+		UnixEchoServer echo;
+		ok &= ToolExpect(echo.Start(sock), "the echo console listens on a unix socket");
+		ok &= ToolExpect(direct.Open(sock, terr), Format("the channel connects (%s)", ~terr));
+		bool wrote = direct.Write("ping\n", terr);
+		String echoed = direct.Drain(1500);
+		ok &= ToolExpect(wrote && echoed.Find("ping") >= 0,
+		                 Format("the write reaches the console and the echo comes back (%s)", ClipToolResult(echoed, 2)));
+		direct.Close();
+		ok &= ToolExpect(direct.GetEndpoint().IsEmpty(), "closing detaches the channel");
+
+		AgentConfig tty_config = config;
+		tty_config.tty_endpoint = sock;
+		ArrayMap<String, ScriptProvider> tty_providers;
+		tty_providers.Add("Tty").script << TtyCall("t1", "AT\r") << Text("console ok");
+		AgentSessionRuntime tty_runtime(AppendFileName(home, "tty-catalog.json"),
+		                            [&](const AgentSessionInfo& info) -> LlmProvider* {
+			                            return &tty_providers.Get(info.name);
+		                            }, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String tid,terror2;
+		Answers answers;
+		answers.choices << 0;
+		ok &= ToolExpect(tty_runtime.Create("Tty", tty_config, tid, terror2),
+		             "tty: the session creates with its endpoint attached");
+		AgentSessionInfo tinfo;
+		tty_runtime.GetInfo(tid, tinfo);
+		ok &= ToolExpect(tinfo.tty_endpoint == sock, "the created session carries the endpoint");
+		ok &= ToolExpect(tty_runtime.Send(tid, "say AT", terror2) && WaitApproval(tty_runtime, tid),
+		             "tty: the call waits for approval like shell does");
+		ok &= ToolExpect(AskToolApproval(tty_runtime, tid, "Tty", answers.Runner()) &&
+		             answers.shown.GetCount() == 1 && answers.shown[0].message.Find("tty") >= 0,
+		             "tty: the approval popup names the tool");
+		ok &= ToolExpect(WaitStatus(tty_runtime, tid, "ready") &&
+		             LastOf(tty_runtime, tid, "tool").Find("AT") >= 0 &&
+		             LastOf(tty_runtime, tid, "assistant") == "console ok",
+		             "tty: the echoed command is the tool result and the turn finishes");
+		ok &= ToolExpect(tty_runtime.SetTty(tid, String(), terror2), "tty: SetTty(\"\") detaches");
+		tty_runtime.GetInfo(tid, tinfo);
+		ok &= ToolExpect(tinfo.tty_endpoint.IsEmpty(), "tty: the catalog shows the attachment cleared");
+		tty_providers.Get("Tty").Reset();
+		tty_providers.Get("Tty").script.Clear();
+		tty_providers.Get("Tty").script << TtyCall("t2", "AT") << Text("not reached");
+		// Yolo for this phase: the detached call must reach the tool (and its "not attached"
+		// report) without parking on an approval nobody would answer in this probe.
+		ok &= ToolExpect(tty_runtime.SetApprovalMode(tid, "yolo", terror2), "tty: yolo for the detached re-send");
+		ok &= ToolExpect(tty_runtime.Send(tid, "again", terror2) && WaitStatus(tty_runtime, tid, "ready") &&
+		             LastOf(tty_runtime, tid, "tool").Find("no tty is attached") >= 0,
+		             "tty: after detaching the tool reports the missing attachment instead of failing obscurely");
+		// A character device opens too: /dev/null takes writes and never answers.
+		TtyChannel dev;
+		ok &= ToolExpect(dev.Open("/dev/null", terr), "/dev/null opens as a character device");
+		dev.Write("x", terr);
+		ok &= ToolExpect(dev.Drain(300).Find("no tty output") >= 0, "a silent device reports no output");
+		dev.Close();
+		echo.Stop();
+		tty_runtime.Shutdown();
+	}
+#endif
 
 	// The real OpenAiCompatibleProvider against a local fake endpoint.
 	FakeOpenAiServer server;

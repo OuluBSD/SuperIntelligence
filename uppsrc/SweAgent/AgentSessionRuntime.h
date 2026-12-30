@@ -119,6 +119,9 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	// The user's project tag for the thread (SetProject); one per thread, empty = none; missing in
 	// older catalogs = empty. A UI can filter its session lists by it ("#name" in the sessions picker).
 	String project;
+	// The serial console bridged into this thread as the "tty" tool (SetTty): a unix socket
+	// path or a char device; empty = none; missing in older catalogs = empty.
+	String tty_endpoint;
 	// View state of a UI, kept with the session so a reopened thread looks as it did: the
 	// SweAgentTui styled transcript stores Thought and turn durations, block open states and
 	// message times here (keys and values are the UI's). Never sent to the model; missing in
@@ -136,7 +139,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  pin_order(o.pin_order),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
 	  approved_tools(clone(o.approved_tools)),
-	  agent_mode(o.agent_mode), project(o.project), view(clone(o.view)) {}
+	  agent_mode(o.agent_mode), project(o.project), tty_endpoint(o.tty_endpoint), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -165,6 +168,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		approved_tools = clone(o.approved_tools);
 		agent_mode = o.agent_mode;
 		project = o.project;
+		tty_endpoint = o.tty_endpoint;
 		view = clone(o.view);
 		return *this;
 	}
@@ -197,6 +201,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("approved_tools", approved_tools)
 		    ("agent_mode", agent_mode)
 		    ("project", project)
+		    ("tty_endpoint", tty_endpoint)
 		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
 	}
 };
@@ -375,6 +380,13 @@ public:
 	// sets updated and modified (Last Modified), as a rename does; the same value changes nothing.
 	// Safe while the session runs: only the catalog entry changes, not the conversation or tools.
 	bool SetProject(const String& id, const String& project, String& error);
+	// Attaches (or detaches, with an empty endpoint) the session's serial console: a unix socket
+	// path or a character device, expanded like a workspace path and required to exist. The next
+	// tool dispatches see it through AgentConfig::tty_endpoint; the "tty" tool appears with the
+	// first turn. Allowed while the session runs -- the channel swap is mutex-guarded and one
+	// in-flight call may still reach the old endpoint. A new value sets updated; the same value
+	// changes nothing. Connection failure leaves the previous state untouched.
+	bool SetTty(const String& id, const String& endpoint, String& error);
 	// Links the session to a folder (for example a git repository): its tools run
 	// there from the next turn on. The conversation stays where it is stored
 	// (workspace_dir). An empty path removes the link. Only an idle session (not

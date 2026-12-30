@@ -2,6 +2,10 @@
 #include "ThreadList.h"
 #include "StartFlow.h"
 
+#ifdef PLATFORM_POSIX
+#include <sys/stat.h>
+#endif
+
 namespace Upp {
 
 const char *THREAD_VIEW_HELP = "thread-view";
@@ -342,6 +346,40 @@ PopupSpec TagThreadSpec(const String& name, const String& current)
 	s.id = "tag-thread";
 	s.message = "Project tag for \"" + name + "\" (empty clears it, ESC cancels):";
 	s.initial = current;
+	return s;
+}
+
+PopupSpec TtyAttachSpec(const String& name, const String& current)
+{
+	// The serial console of a thread (Seppo, 2026-12-30): an input box pre-filled with its
+	// endpoint; an empty one detaches, as the project tag's does.
+	PopupSpec s = MoveFolderSpec();
+	s.id = "tty-attach";
+	s.message = "Serial tty for \"" + name + "\" -- unix socket or device path (empty clears it, ESC cancels):";
+	s.initial = current;
+	return s;
+}
+
+PopupSpec TtyReminderSpec(const String& endpoint)
+{
+	// Seppo's rule for the feature: after attaching, remind the exact command that reaches the
+	// same tty by hand from another terminal -- socat for sockets, screen/picocom for devices.
+	String howto;
+#ifdef PLATFORM_POSIX
+	struct stat st;
+	if(::stat(~endpoint, &st) == 0 && S_ISSOCK(st.st_mode))
+		howto = Format("    socat UNIX-CONNECT:%s STDIO", ~endpoint);
+	else
+		howto = Format("    screen %s 115200   (or picocom / minicom)", ~endpoint);
+#else
+	howto = "    socat UNIX-CONNECT:" + endpoint + " STDIO";
+#endif
+	PopupSpec s;
+	s.id = "tty-reminder";
+	s.message = "The agent can now read and write this tty (its \"tty\" tool).\n"
+	            "To use the same tty yourself from another terminal:\n\n" + howto + "\n\n"
+	            "Disconnect it any time with ctrl+p -> TTY attach (clear the path).";
+	s.rows << "OK";
 	return s;
 }
 

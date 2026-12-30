@@ -1716,6 +1716,10 @@ class SessionWindow;
 // operation over the RPC verbs. --embedded / SWEAGENT_NO_DAEMON=1 forces exactly today's
 // in-process behavior, which stays the reference implementation for every replay suite.
 static bool s_embedded_forced = false;
+// --tty <endpoint> (Seppo, 2026-12-30): the serial console named on the command line. It joins
+// new threads through config_ and attaches to the thread --session opens; afterwards the
+// catalog remembers it per thread (runtime SetTty), so reopening needs no flag again.
+static String s_cli_tty;
 
 #ifdef PLATFORM_LINUX
 // SweAgentBrokerHost ships beside the launcher symlinks in bin/, while /proc/self/exe (via
@@ -2837,6 +2841,7 @@ class SessionWindow : public TopWindow {
 			                                  : String("Shell approvals OFF by default (YOLO)"));
 			return true;
 		}
+		case CMD_TTY_ATTACH: TtyAttach(args); return true;
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_MEMORY: ShowMemory(); return true;
@@ -3796,6 +3801,15 @@ private:
 				if(workspace && details_ && selected_id_ == id) Workspace();
 			});
 		}
+		// --tty <endpoint> at launch (Seppo, 2026-12-30): attach the serial console the command
+		// names to the thread it opens; from then on the catalog remembers it per thread.
+		if(!s_cli_tty.IsEmpty()) {
+			String tty_error;
+			if(runtime_->SetTty(info.id, s_cli_tty, tty_error))
+				ShowToast(String("TTY attached: ") + info.tty_endpoint);
+			else
+				ShowToast(String("--tty failed: ") + tty_error);
+		}
 	}
 	void RenameThread() {
 		AgentSessionInfo info;
@@ -3816,6 +3830,40 @@ private:
 		if(!runtime_->SetProject(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Tag failed: " + error)); return; }
 		if(details_ && selected_id_ == info.id)
 			ShowToast(TrimBoth(r.input).IsEmpty() ? String("Tag cleared") : String("Tagged ") + TrimBoth(r.input));
+	}
+	// ctrl+p -> "TTY attach" or /tty [endpoint] (Seppo, 2026-12-30): bridge a serial console
+	// into the thread as its "tty" tool; an empty input detaches. After attaching, the reminder
+	// popup carries the socat/screen command for reaching the same tty by hand.
+	void TtyAttach(const String& arg) {
+		AgentSessionInfo info;
+		if(selected_id_.IsEmpty() || !runtime_->GetInfo(selected_id_, info)) {
+			ShowToast(String("Open a thread first"));
+			return;
+		}
+		String error;
+		if(!arg.IsEmpty()) {
+			if(!runtime_->SetTty(info.id, arg, error)) {
+				ShowPopup(ThreadErrorSpec("TTY attach failed: " + error));
+				return;
+			}
+		}
+		else {
+			PopupResult r = ShowPopup(TtyAttachSpec(info.name, info.tty_endpoint));
+			if(r.choice < 0 || TrimBoth(r.input) == info.tty_endpoint)
+				return; // ESC or unchanged
+			if(!runtime_->SetTty(info.id, r.input, error)) {
+				ShowPopup(ThreadErrorSpec("TTY attach failed: " + error));
+				return;
+			}
+		}
+		runtime_->GetInfo(info.id, info);
+		if(info.tty_endpoint.IsEmpty())
+			ShowToast(String("TTY cleared from ") + info.name);
+		else {
+			ShowPopup(TtyReminderSpec(info.tty_endpoint));
+			ShowToast(String("TTY attached: ") + info.tty_endpoint);
+		}
+		UpdateSelectedStatus();
 	}
 	bool LinkWorkspace(const String& id, const String& folder) {
 		String error;
@@ -4200,6 +4248,7 @@ public:
 		UpdateMenuBar();
 		if(fake_) SetModelCatalogNetwork(false); // replays read only the fake models file
 		if(!fake_) AuthStore::LoadSettings(config_, error);
+		if(!s_cli_tty.IsEmpty()) config_.tty_endpoint = s_cli_tty; // --tty seeds every new thread
 		if(!work.IsEmpty()) config_.workspace_dir = work;
 		else if(config_.workspace_dir.IsEmpty() || config_.workspace_dir == ".") config_.workspace_dir = GetCurrentDirectory();
 		if(fake_) { config_.model_name = "fake/model"; config_.provider_endpoint = "http://127.0.0.1/fake"; }
@@ -4879,6 +4928,18 @@ GUI_APP_MAIN
 		SetExitCode(2);
 		return;
 	}
+	// --tty <endpoint> (Seppo, 2026-12-30): a serial console -- unix socket or /dev/tty* device --
+	// attached to new threads and to the thread --session opens. The catalog remembers it per
+	// thread afterwards; ctrl+p -> "TTY attach" changes or clears it while running.
+	int tty_arg = FindArgument(arguments, "--tty");
+	String cli_tty = tty_arg >= 0 && tty_arg + 1 < arguments.GetCount() ? arguments[tty_arg + 1] : String();
+	if(tty_arg >= 0 && cli_tty.IsEmpty()) {
+		Cerr() << "SweAgentTui: --tty requires an endpoint path\n";
+		SetExitCode(2);
+		return;
+	}
+	if(!cli_tty.IsEmpty())
+		s_cli_tty = String(NormalizePath(ExpandHomePath(cli_tty)));
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.

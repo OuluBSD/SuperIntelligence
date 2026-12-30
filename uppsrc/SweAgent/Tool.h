@@ -49,6 +49,22 @@ public:
 };
 typedef ShellTool BashTool;
 
+// Serial/console bridge (Seppo, 2026-12-30): reads from and writes to the session's attached
+// tty -- a UNIX socket ("/home/sblo/freebsd-serial.sock") or a character device (/dev/tty*).
+// The TtyChannel belongs to the runtime session (one per AgentSessionInfo::tty_endpoint);
+// until an endpoint is attached (ctrl+p -> "TTY attach", /tty, or --tty at launch) calls get
+// a plain "not attached" result instead of failing obscurely. Approval-gated like shell.
+class TtyTool : public Tool {
+public:
+	TtyChannel* channel = nullptr; // owned by the runtime session; set at registration
+	virtual String GetName() const override { return "tty"; }
+	virtual Vector<String> GetAliases() const override;
+	virtual bool NeedsApproval() const override { return true; }
+	virtual String GetDescription() const override;
+	virtual ValueMap GetParametersSchema() const override;
+	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+};
+
 // OpenRouter file_read tool (alias: view)
 class FileReadTool : public Tool {
 public:

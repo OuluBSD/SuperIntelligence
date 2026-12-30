@@ -58,6 +58,9 @@ struct AgentSessionRuntime::RuntimeSession {
 	// A compaction or a user's shell command waiting for the worker; guarded by the runtime's mutex_.
 	std::atomic<int> job{0};      // JOB_NONE, JOB_COMPACT, JOB_SHELL
 	String job_text;              // the shell command, or the compaction instructions
+	// The session's serial console bridge (info.tty_endpoint); shared with its TtyTool, so
+	// disabling never leaves the tool dangling. Null when no tty is attached.
+	std::shared_ptr<TtyChannel> tty;
 
 	RuntimeSession() : agent(20) {}
 };
@@ -250,6 +253,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt = PromptStore::Load(info.workspace_dir);
 	agent.config.project_tag = info.project;
+	agent.config.tty_endpoint = info.tty_endpoint;
 	if(!agent.config.api_key.IsEmpty() && !agent.config.api_key.StartsWith("${"))
 		return nullptr;
 
@@ -295,6 +299,18 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);
 		agent.AddTool(new MemorySearchTool);
+		// The serial console bridge joins with its attachment (Seppo, 2026-12-30). A channel
+		// that cannot connect yet (server still down at daemon load) stays registered: the
+		// tool reports the state and Write reconnects when the peer comes back.
+		if(!info.tty_endpoint.IsEmpty()) {
+			session->tty = std::make_shared<TtyChannel>();
+			String tty_error;
+			if(!session->tty->Open(info.tty_endpoint, tty_error))
+				LOG("AgentSessionRuntime: tty " << info.tty_endpoint << " not connected: " << tty_error);
+			TtyTool* tty_tool = new TtyTool;
+			tty_tool->channel = session->tty.get();
+			agent.AddTool(tty_tool);
+		}
 	}
 
 	if(SessionStore::Exists(info.workspace_dir, info.id)) {
@@ -405,6 +421,14 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	return session;
 }
 
+// The canonical form of a tty endpoint as the user typed it: trimmed, "~" expanded and
+// normalized like every other path the runtime stores. Empty stays empty (detached).
+static String sNormalizeTtyEndpoint(const String& raw)
+{
+	String clean = TrimBoth(raw);
+	return clean.IsEmpty() ? String() : String(NormalizePath(ExpandHomePath(clean)));
+}
+
 // Tolerant inverse of sAddSessionJson for the remote backend: an older daemon build that
 // predates a field simply leaves it at the struct default instead of failing the reply.
 static String sJsonStr(const ValueMap& m, const char* key, const String& fallback = String())
@@ -460,6 +484,7 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	info.accessed = sJsonInt(m, "accessed");
 	info.max_steps = sJsonInt(m, "max_steps"); // <= 0 = unlimited; absent key keeps that default
 	info.shell_timeout_secs = sJsonInt(m, "shell_timeout_secs", 45);
+	info.tty_endpoint = sJsonStr(m, "tty_endpoint");
 	info.pending_messages.Clear();
 	if(IsValueArray(m["pending"])) {
 		ValueArray pending = m["pending"];
@@ -593,6 +618,7 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
+	info.tty_endpoint = sNormalizeTtyEndpoint(config.tty_endpoint);
 	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -661,6 +687,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
+	info.tty_endpoint = sNormalizeTtyEndpoint(config.tty_endpoint);
 	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
@@ -1894,6 +1921,73 @@ bool AgentSessionRuntime::SetProject(const String& id, const String& project, St
 	return true;
 }
 
+bool AgentSessionRuntime::SetTty(const String& id, const String& endpoint, String& error)
+{
+	String clean = sNormalizeTtyEndpoint(endpoint);
+	if(remote_) {
+		return RemoteKeyVal("set_tty", id, "endpoint", endpoint, error);
+	}
+	if(!clean.IsEmpty()) {
+		for(wchar c : clean.ToWString())
+			if(c < 32 || c == 127) {
+				error = "a tty endpoint cannot contain control characters";
+				return false;
+			}
+		if(!FileExists(clean)) {
+			error = "tty endpoint not found (is its server running?): " + clean;
+			return false;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.tty_endpoint == clean)
+			return true; // nothing to change
+		String old_endpoint = session->info.tty_endpoint;
+		int64 old_updated = session->info.updated;
+		session->info.tty_endpoint = clean;
+		session->agent.config.tty_endpoint = clean;
+		if(clean.IsEmpty()) {
+			// Detach: stop the bridge but keep the channel object -- the registered TtyTool
+			// holds a raw pointer to it and simply reports "not attached" from here on.
+			if(session->tty)
+				session->tty->Close();
+		}
+		else {
+			if(!session->tty)
+				session->tty = std::make_shared<TtyChannel>();
+			String tty_error;
+			if(!session->tty->Open(clean, tty_error)) {
+				// Roll the channel back to the previous attachment so config and channel agree.
+				String ignored;
+				session->tty->Open(old_endpoint, ignored);
+				session->info.tty_endpoint = old_endpoint;
+				session->agent.config.tty_endpoint = old_endpoint;
+				error = "cannot connect to " + clean + ": " + tty_error;
+				return false;
+			}
+		}
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.tty_endpoint = old_endpoint;
+			session->agent.config.tty_endpoint = old_endpoint;
+			session->info.updated = old_updated;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
 bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
 {
 	String folder;
@@ -2778,6 +2872,7 @@ static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
 	m.Add("accessed", Value((int)info.accessed));
 	m.Add("max_steps", Value(info.max_steps));
 	m.Add("shell_timeout_secs", Value(info.shell_timeout_secs));
+	m.Add("tty_endpoint", Value(info.tty_endpoint));
 	ValueArray pending;
 	for(const AgentPendingMessage& message : info.pending_messages) {
 		ValueMap entry;
@@ -2939,6 +3034,9 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 	}
 	else if(command == "tag") {
 		ok = runtime.SetProject(AsString(args["id"]), TrimBoth(AsString(args["tag"])), error);
+	}
+	else if(command == "set_tty") {
+		ok = runtime.SetTty(AsString(args["id"]), TrimBoth(AsString(args["endpoint"])), error);
 	}
 	else if(command == "link_workspace") {
 		ok = runtime.LinkWorkspace(AsString(args["id"]), TrimBoth(AsString(args["path"])), error);
