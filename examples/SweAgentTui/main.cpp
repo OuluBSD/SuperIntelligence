@@ -4194,7 +4194,12 @@ public:
 			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
 			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
 			if(AgentSessionRuntime::ProbeDaemon() <= 0) {
-				SpawnSweAgentBrokerDaemon(catalog);
+				// A live launch leaves `catalog` empty -- the runtime resolves the default
+				// itself -- so mirror that resolution here or the daemon spawns without a
+				// catalog and binds a socket beside ITS OWN config dir instead (cold-start
+				// probe, 2026-12-30: 6.7 s fall-back-to-embedded).
+				String spawn_catalog = catalog.IsEmpty() ? String(ConfigFile("neutral_agent_sessions.json")) : catalog;
+				SpawnSweAgentBrokerDaemon(spawn_catalog);
 				for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
 					Sleep(250);
 			}
