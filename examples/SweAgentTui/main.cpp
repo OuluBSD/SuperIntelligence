@@ -699,6 +699,97 @@ static bool RunFakeSessionTests()
 	return ok;
 }
 
+// F6 interrupt then steer, and the resume-after-quit wall behind it (Seppo's 2026-12-30 unix-user
+// report): a user-typed pending message carries its own approval and must deliver on plain resume,
+// while an external peer message stays held for explicit approval exactly as before.
+static bool RunSteerRecoveryTests()
+{
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	String catalog = AppendFileName(workspace, "catalog.json");
+	SessionReplayProvider steer_provider("Steer answer"), peer_provider("Peer answer");
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.model_name = "fake/model";
+	config.provider_endpoint = "http://127.0.0.1/fake";
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return info.name == "Steer" ? &steer_provider : &peer_provider;
+	};
+	String steer_id, peer_id, error;
+	bool ok = true;
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		ok &= Check(runtime.Create("Steer", config, steer_id, error) &&
+		            runtime.Create("Peer", config, peer_id, error), "steer-recovery: both sessions created");
+		ok &= Check(runtime.Send(steer_id, "first prompt", error) && runtime.Send(peer_id, "peer prompt", error),
+		            "steer-recovery: baseline prompts accepted");
+		AgentSessionInfo info;
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" &&
+			   runtime.GetInfo(peer_id, info) && info.status == "ready") break;
+			Sleep(5);
+		}
+		ok &= Check(runtime.Pause(steer_id, error) && runtime.Pause(peer_id, error),
+		            "steer-recovery: F6-equivalent pause succeeds on both");
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "paused" &&
+			   runtime.GetInfo(peer_id, info) && info.status == "paused") break;
+			Sleep(5);
+		}
+		ok &= Check(info.status == "paused", "steer-recovery: sessions rest paused after interrupt");
+	}
+	{
+		// Leg 1: the reported dead end. A fresh runtime over the same catalog is the
+		// quit-and-relaunch recovery; a user steer typed into it must NOT raise needs_review,
+		// and Resume(approve_pending=false) must deliver it.
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		ok &= Check(runtime.GetInfo(steer_id, info) && info.status == "paused",
+		            "steer-recovery: recovered session rests paused");
+		ok &= Check(runtime.Send(steer_id, "steer while stopped", error), "steer-recovery: steer accepted");
+		ok &= Check(runtime.GetInfo(steer_id, info) && !info.needs_review,
+		            "steer-recovery: a user-typed steer is its own approval after recovery");
+		ok &= Check(runtime.Resume(steer_id, false, error),
+		            "steer-recovery: plain resume delivers the steer (the old wall is gone)");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" && info.pending_messages.IsEmpty()) break;
+			Sleep(5);
+		}
+		Conversation c;
+		ok &= Check(info.status == "ready" && info.pending_messages.IsEmpty() &&
+		            runtime.GetConversation(steer_id, c) && HasConversationText(c, "Steer answer"),
+		            "steer-recovery: the steered turn ran to ready");
+	}
+	{
+		// Leg 2: the guard rail still holds. A peer-agent message into a recovered session is
+		// kept for explicit approval; approve_pending=false refuses, true delivers it.
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		bool waits = false;
+		ok &= Check(runtime.SendFrom(peer_id, steer_id, "peer note", waits, error),
+		            "steer-recovery: peer message queues into the recovered session");
+		ok &= Check(runtime.GetInfo(steer_id, info) && info.needs_review && info.status == "needs review" &&
+		            info.pending_messages.GetCount() == 1 && info.pending_messages.Top().sender == peer_id,
+		            "steer-recovery: an external sender stays held for review");
+		ok &= Check(!runtime.Resume(steer_id, false, error),
+		            "steer-recovery: plain resume refuses while an external message awaits approval");
+		ok &= Check(runtime.Resume(steer_id, true, error),
+		            "steer-recovery: explicit approval delivers the held peer message");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" && info.pending_messages.IsEmpty()) break;
+			Sleep(5);
+		}
+		ok &= Check(info.status == "ready" && info.pending_messages.IsEmpty(),
+		            "steer-recovery: the approved message drains into a completed turn");
+	}
+	DeleteFolderDeep(workspace);
+	return ok;
+}
+
 // DocEdit's one-pixel left border covers a whole terminal cell in TUI.
 // Restore each visible visual line's first character after the base paint.
 // Transcript paragraph styles (TranscriptStyle, TranscriptRole) are in Transcript.h.
@@ -1932,6 +2023,14 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, Time> user_seen_;           // fake clock: when a user message was first shown
 	TimeCallback anim_;                           // the working scanner (live; the fake clock drives replays)
 	int scanner_ticks_ = 0;
+	// Idle-CPU pacing (measured 2026-12-30 on g5/ppc64be): both live timers used to ask the runtime
+	// for session status EVERY tick -- in attach mode that meant ~9 broker JSON-RPC round trips per
+	// second, forever, burning a third of a core on a slow CPU. Stream/session events already push
+	// the truth while anything is happening, so probes are now event-priority and back off hard
+	// while nothing does (steady-state idle: one GetInfo per <=30 s instead of 9 per second).
+	VectorMap<String, int> session_activity_ms_;
+	dword busy_probe_next_ms_ = 0;
+	int   busy_probe_misses_ = 0;
 	String last_opened_;                          // the last thread opened (for the exit summary)
 	// Kilo composer (themes with composer_panel): the panel, '/' commands, '!' shell mode,
 	// /compact; toasts; copy on select. --kilo-composer-replay: its fake provider.
@@ -3448,6 +3547,34 @@ class SessionWindow : public TopWindow {
 		return details_ && runtime_ && runtime_->GetInfo(selected_id_, info) &&
 		       (info.status == "running" || info.status == "queued");
 	}
+	// Event-first busy detection for the periodic timers. MarkSessionActivity stamps every piece of
+	// pushed truth (status change, stream delta); while a stamp is fresh the session is treated as
+	// active with ZERO runtime calls. Otherwise one paced probe stands in for the per-tick storm,
+	// backing off exponentially across misses so a settled idle view costs almost nothing.
+	void MarkSessionActivity(const String& id) {
+		session_activity_ms_.GetAdd(id) = msecs();
+		busy_probe_misses_ = 0;
+	}
+	bool SessionEventFresh(const String& id) const {
+		int i = session_activity_ms_.Find(id);
+		if(i < 0)
+			return false;
+		int age = int(msecs() - session_activity_ms_[i]);
+		return age >= 0 && age < 3000;
+	}
+	bool SessionProbablyBusy() {
+		dword now = msecs();
+		if(int(now - busy_probe_next_ms_) < 0)
+			return false;
+		int shift = busy_probe_misses_ > 4 ? 4 : busy_probe_misses_;
+		int pace = 2000 << shift;
+		if(pace > 30000)
+			pace = 30000;
+		busy_probe_next_ms_ = now + pace;
+		bool busy = IsSessionBusy();
+		busy_probe_misses_ = busy ? 0 : busy_probe_misses_ + 1;
+		return busy;
+	}
 	// What leaving an open conversation owes it: the draft, the view position and the access
 	// time. The old thread list did this in ShowList(); the two states that remain owe it the
 	// same when they take over from a conversation.
@@ -3555,6 +3682,7 @@ private:
 		LoadView(info);
 		front_ = false; front_panel_.Hide(); // opening a thread leaves the front page behind
 		selected_id_ = info.id; details_ = true;
+		MarkSessionActivity(info.id); // a freshly opened view must animate/tick even before the first event
 		last_opened_ = info.id;
 		tokens_.Clear();
 		UpdateNavigation(false);
@@ -3671,10 +3799,13 @@ private:
 	void Send() {
 		String error;
 		AgentSessionInfo info;
-		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info) &&
-		   (info.status == "running" || info.status == "queued")) {
-			RejectBusy(BUSY_SEND_TEXT);
-			return;
+		String pre_status; // where the session was BEFORE this send decides whether it must be resumed
+		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info)) {
+			pre_status = info.status;
+			if(info.status == "running" || info.status == "queued") {
+				RejectBusy(BUSY_SEND_TEXT);
+				return;
+			}
 		}
 		String missing = fake_ || selected_id_.IsEmpty() ? String() : MissingKeyText(info);
 		if(!missing.IsEmpty()) { ShowPopup(ThreadErrorSpec(missing)); return; } // the draft stays
@@ -3688,6 +3819,22 @@ private:
 		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, text, error)) {
 			status_.SetText("Send failed: " + error); return;
 		}
+		// Sending into a stopped session means "resume me and steer", not "quietly queue"
+		// (F6 interrupt then type: without this the paused worker never wakes and the steer
+		// silently never runs). User-authored pendings approve themselves after recovery; a
+		// still-held external feeder message keeps the gate closed and the reason lands in
+		// the status bar instead of failing silently.
+		if(pre_status == "paused" || pre_status == "needs review" || pre_status == "stopping") {
+			AgentSessionInfo post;
+			bool all_user = true;
+			String rerr;
+			if(runtime_->GetInfo(selected_id_, post)) {
+				for(const AgentPendingMessage& m : post.pending_messages)
+					all_user &= m.sender == "user";
+			}
+			if(!runtime_->Resume(selected_id_, all_user, rerr))
+				status_.SetText("Steer queued but resume failed: " + rerr);
+		}
 		Recall().AddPrompt(selected_id_, text, false);
 		ResetHistory();
 		composer_.Set(String());
@@ -3700,6 +3847,7 @@ private:
 		auto guard = alive_;
 		PostCallback([this, guard, info] {
 			if(!guard->load()) return;
+			MarkSessionActivity(info.id);
 			if(info.status == "running") {
 				if(!saw_running_.Get(info.id, false)) {
 					turn_clock_.GetAdd(info.id) = ClockMs();
@@ -3777,6 +3925,7 @@ private:
 		auto guard = alive_;
 		PostCallback([this, guard, session_id, turn_id, sequence, kind, delta, error] {
 			if(!guard->load() || !runtime_) return;
+			MarkSessionActivity(session_id);
 			bool reasoning = kind == AgentSessionStreamKind::REASONING_DELTA;
 			bool boundary = kind == AgentSessionStreamKind::RESPONSE_START;
 			if(kind == AgentSessionStreamKind::TEXT_DELTA || reasoning || boundary) {
@@ -4061,7 +4210,8 @@ public:
 		// The working scanner moves with a UI timer; replays step it with the fake clock.
 		if(ActiveTheme().scanner)
 			anim_.Set(-120, [this] {
-				if(fake_ || popup_open_ || !details_ || !IsSessionBusy()) return;
+				if(fake_ || popup_open_ || !details_) return;
+				if(!(SessionEventFresh(selected_id_) || SessionProbablyBusy())) return;
 				scanner_ticks_++;
 				status_.Scanner(scanner_ticks_);
 			});
@@ -4069,7 +4219,8 @@ public:
 		// counts seconds. The front page has nothing to tick.
 		tick_.Set(-1000, [this] {
 			if(popup_open_) return;
-			if(details_ && !diagnostics_) UpdateSelectedStatus();
+			if(details_ && !diagnostics_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()))
+				UpdateSelectedStatus();
 		});
 	}
 	bool HandleKey(dword key) {
@@ -4521,6 +4672,18 @@ static int FindArgument(const Vector<String>& arguments, const String& wanted)
 GUI_APP_MAIN
 {
 	const Vector<String>& arguments = CommandLine();
+	// Idle-CPU (g5 measurement 2026-12-30): U++'s TUI layer writes a full-screen snapshot to disk
+	// every second by default -- measurable CPU plus the Dec-24 tuidump disk-fill hazard class.
+	// SweAgentTui opts out unless asked: --tui-dump / --tui-dump-interval on the command line or
+	// UPP_TUI_DUMP=1 in the environment still turn it on (the core's own arg scan re-enables after).
+	if(GetEnv("UPP_TUI_DUMP").IsEmpty()) {
+		bool explicit_dump = false;
+		for(int i = 0; i < arguments.GetCount(); i++)
+			if(arguments[i] == "--tui-dump" || arguments[i].StartsWith("--tui-dump-"))
+				explicit_dump = true;
+		if(!explicit_dump)
+			SetEnv("UPP_TUI_DUMP", "0");
+	}
 	// --embedded / SWEAGENT_NO_DAEMON=1: force the pre-daemon in-process behavior (task 9 D2).
 	if(FindArgument(arguments, "--embedded") >= 0 || !GetEnv("SWEAGENT_NO_DAEMON").IsEmpty())
 		s_embedded_forced = true;
@@ -4584,6 +4747,7 @@ GUI_APP_MAIN
 		bool ok = RunThreadListTests();
 		ok &= RunFakeSessionTests();
 		ok &= RunViewStateTests();
+		ok &= RunSteerRecoveryTests();
 		if(ok) Cout() << "SESSION_TEST_PASS\n";
 		SetExitCode(ok ? 0 : 1);
 		return;

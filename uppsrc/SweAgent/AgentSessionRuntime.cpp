@@ -483,6 +483,8 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	}
 }
 
+static bool SenderRequiresReview(const String& sender); // defined below with the disposition policy
+
 bool AgentSessionRuntime::Load()
 {
 	if(remote_)
@@ -503,10 +505,18 @@ bool AgentSessionRuntime::Load()
 		AgentSessionInfo info = saved_info;
 		if(info.id.IsEmpty() || info.workspace_dir.IsEmpty() || !DirectoryExists(info.workspace_dir))
 			continue;
-		for(AgentPendingMessage& message : info.pending_messages)
-			message.needs_review = true;
-		info.status = info.pending_messages.IsEmpty() ? "paused" : "needs review";
-		info.needs_review = !info.pending_messages.IsEmpty();
+		// Review-after-recovery exists for messages from EXTERNAL feeders, whose content a
+		// human never saw before the process died. A pending message the user typed themselves
+		// is its own approval and must deliver on plain resume -- flagging it too turned an
+		// F6-steer across a quit into a dead end (the TUI has no approve-pending UI). Recomputed
+		// from the sender rather than trusted from disk: catalogs written under the old
+		// force-everything policy carry needs_review=true on user messages and get healed here.
+		info.needs_review = false;
+		for(AgentPendingMessage& message : info.pending_messages) {
+			message.needs_review = SenderRequiresReview(message.sender) || message.rate_limited;
+			info.needs_review |= message.needs_review;
+		}
+		info.status = info.needs_review ? "needs review" : "paused";
 		std::unique_ptr<RuntimeSession> session = MakeSession(info, true);
 		if(session)
 			loaded.push_back(std::move(session));
@@ -736,9 +746,16 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 	pending.text = text;
 	pending.created = Now();
 	pending.rate_limited = rate_limited;
-	pending.needs_review = recipient.recovered || SenderRequiresReview(sender);
+	// A user-typed message during recovery carries its own approval (Seppo 2026-12-30 steer
+	// report); external senders -- peer agents into a recovered session, squawk always -- stay
+	// held for review.
+	pending.needs_review = sender != "user" && (recipient.recovered || SenderRequiresReview(sender));
 	recipient.info.pending_messages.Add(pending);
 	recipient.info.needs_review |= pending.needs_review;
+	// The Resume gate reads the atomic, not info.needs_review: keep both in step here or a
+	// queued external message sails straight through a plain resume (found by the steer-recovery
+	// suite, 2026-12-30).
+	recipient.needs_review.store(recipient.info.needs_review);
 	recipient.info.status = recipient.info.needs_review ? "needs review" :
 	                        rate_limited ? "rate limited" :
 	                        recipient.paused.load() ? "paused" :
@@ -754,6 +771,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 		recipient.info.needs_review = false;
 		for(const AgentPendingMessage& item : recipient.info.pending_messages)
 			recipient.info.needs_review |= item.needs_review || item.rate_limited;
+		recipient.needs_review.store(recipient.info.needs_review);
 		SaveCatalogLocked();
 		error = "failed to queue message";
 		return false;
