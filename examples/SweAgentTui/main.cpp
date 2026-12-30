@@ -1730,7 +1730,26 @@ static String FindSweAgentBrokerHost()
 	if(FileExists(candidate))
 		return candidate;
 	candidate = AppendFileName(AppendFileName(dir, ".."), "SweAgentBrokerHost");
-	return FileExists(candidate) ? candidate : String();
+	if(FileExists(candidate))
+		return candidate;
+	// The kernel resolves /proc/self/exe into the per-config cache folder, and sibling config
+	// folders (Gui.Shared.Tui vs Shared) do NOT sit next to each other -- so neither candidate
+	// above exists under uppbuilder's cache layout and auto-spawn silently never fired (found
+	// during the 2026-12-30 daemon cycle: every lane fell back to embedded). The invocation
+	// path itself still names bin/, where the TUI symlink and the host ship together.
+	String cmdline = LoadFile("/proc/self/cmdline");
+	if(!cmdline.IsVoid()) {
+		int z = 0;
+		while(z < cmdline.GetCount() && cmdline[z])
+			z++;
+		String argv0 = NormalizePath(cmdline.Left(z));
+		if(argv0.Find('/') >= 0) {
+			candidate = AppendFileName(GetFileFolder(argv0), "SweAgentBrokerHost");
+			if(FileExists(candidate))
+				return candidate;
+		}
+	}
+	return String();
 }
 
 static void SpawnSweAgentBrokerDaemon()
