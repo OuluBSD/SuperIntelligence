@@ -3640,7 +3640,12 @@ public:
 	// text like a typed Ctrl-D would (Send keeps its own checks, so a missing key still pops up).
 	void StartThreadFromMessage(const String& text) {
 		String id, error;
-		if(!runtime_->Create(FrontPageThreadName(text), config_, id, error)) {
+		bool created = runtime_->Create(FrontPageThreadName(text), config_, id, error);
+		if(!created) {
+			EnsureBrokerDaemon();   // recover from a daemon that died since attach, then retry once
+			created = runtime_->Create(FrontPageThreadName(text), config_, id, error);
+		}
+		if(!created) {
 			message_ = CreateError(error); UpdateFrontFooter(); // the front page keeps the error in its footer
 			return;
 		}
@@ -3824,6 +3829,20 @@ private:
 		if(runtime_->GetInfo(id, info) && details_ && selected_id_ == id)
 			header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 	}
+	// The detached daemon can die mid-session (crash, OOM kill, manual cleanup); without a
+	// respawn here every later Create/Send dead-ends with "agent message broker is not
+	// running" until relaunch (105 report, 2026-12-30). Remote verbs are stateless per
+	// request, so once the fresh daemon bound the same catalog path they work again.
+	String broker_spawn_catalog_;
+	void EnsureBrokerDaemon() {
+#ifdef PLATFORM_LINUX
+		if(fake_ || s_embedded_forced || !runtime_ || !runtime_->IsRemote()) return;
+		if(AgentSessionRuntime::ProbeDaemon() > 0) return;
+		SpawnSweAgentBrokerDaemon(broker_spawn_catalog_);
+		for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
+			Sleep(250);
+#endif
+	}
 	void Send() {
 		String error;
 		AgentSessionInfo info;
@@ -3844,9 +3863,12 @@ private:
 			ShowHelpOnce(THREAD_STARTED_HELP, ThreadStartedSpec());
 		}
 		String text = ~composer_;
-		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, text, error)) {
-			status_.SetText("Send failed: " + error); return;
+		bool sent = !selected_id_.IsEmpty() && runtime_->Send(selected_id_, text, error);
+		if(!sent) {
+			EnsureBrokerDaemon();   // a broker that died since attach gets a fresh daemon…
+			sent = !selected_id_.IsEmpty() && runtime_->Send(selected_id_, text, error);
 		}
+		if(!sent) { status_.SetText("Send failed: " + error); return; }
 		// Sending into a stopped session means "resume me and steer", not "quietly queue"
 		// (F6 interrupt then type: without this the paused worker never wakes and the steer
 		// silently never runs). User-authored pendings approve themselves after recovery; a
@@ -4193,13 +4215,14 @@ public:
 		if(attach_requested) {
 			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
 			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
+			// A live launch leaves `catalog` empty -- the runtime resolves the default
+			// itself -- so mirror that resolution here or the daemon spawns without a
+			// catalog and binds a socket beside ITS OWN config dir instead (cold-start
+			// probe, 2026-12-30: 6.7 s fall-back-to-embedded). Saved for mid-session
+			// respawns too (EnsureBrokerDaemon), not just this first probe.
+			broker_spawn_catalog_ = catalog.IsEmpty() ? String(ConfigFile("neutral_agent_sessions.json")) : catalog;
 			if(AgentSessionRuntime::ProbeDaemon() <= 0) {
-				// A live launch leaves `catalog` empty -- the runtime resolves the default
-				// itself -- so mirror that resolution here or the daemon spawns without a
-				// catalog and binds a socket beside ITS OWN config dir instead (cold-start
-				// probe, 2026-12-30: 6.7 s fall-back-to-embedded).
-				String spawn_catalog = catalog.IsEmpty() ? String(ConfigFile("neutral_agent_sessions.json")) : catalog;
-				SpawnSweAgentBrokerDaemon(spawn_catalog);
+				SpawnSweAgentBrokerDaemon(broker_spawn_catalog_);
 				for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
 					Sleep(250);
 			}
