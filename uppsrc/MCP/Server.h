@@ -28,7 +28,9 @@ protected:
     virtual Vector<String> AdvertisedMethods();
     // One request/response turn; hosts can drive it from a non-TCP transport
     // (stdio clients feed lines here). Notifications get an empty return.
-    String Handle(const McpRequest& req);
+    // Virtual so subclass doors can wrap turns with their own policy layer
+    // (U5 LAN profile R9: token checks before method execution).
+    virtual String Handle(const McpRequest& req);
 
 private:
     void Loop();

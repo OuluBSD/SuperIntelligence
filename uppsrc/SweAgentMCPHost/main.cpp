@@ -29,9 +29,52 @@
 #include <Manager/Manager.h>
 #include <SweAgent/SweAgent.h>
 
+#ifdef PLATFORM_POSIX
+	#include <sys/stat.h>
+#endif
+
 using namespace Upp;
 
 static const char *U5_DOOR_TAG = "SweAgentMCP";
+
+// ---------------------------------------------------------------- LAN auth (R9/R11)
+// Token file: one "<token> <identity>" pair per line; # comments and blank lines skipped.
+// v1 stores plaintext with mandatory 0600 ownership/permission enforcement -- hashed-at-rest
+// awaits a digest primitive decision (flagged in docs/u5-mcp-host.md and the RATIFIED profile).
+// An authenticated caller's server-assigned identity ("lane:<identity>", Seppo Q3 format) rides
+// into author stamps; client-declared authors are ignored under token mode (forgery blocked).
+
+static thread_local String g_u5_identity; // empty = unauthenticated/local door
+
+struct U5TokenStore {
+	bool     active = false;   // token mode engaged at all?
+	ValueMap by_token;         // token -> lane identity name (stored as Value strings)
+};
+
+static bool FileIsOwnerOnly(const String& path) {
+#ifdef PLATFORM_POSIX
+	struct stat st;
+	if(stat(path, &st) != 0)
+		return false;
+	return (st.st_mode & 0777) == 0600;
+#else
+	return true; // non-POSIX dev hosts: permission check is POSIX-only for now
+#endif
+}
+
+static void AuditEvent(const String& kind, const ValueMap& extra) {
+	String dir = AppendFileName(GetHomeDirectory(), "swarmjam/logs");
+	RealizeDirectory(dir);
+	ValueMap ev;
+	ev.Add("ts", MemoryNowEpoch());
+	ev.Add("kind", kind);
+	ev.Add("door", U5_DOOR_TAG);
+	for(int i = 0; i < extra.GetCount(); i++)
+		ev.Add(extra.GetKey(i), extra.GetValue(i));
+	FileAppend f(AppendFileName(dir, "u5-audit.jsonl"));
+	f << AsJSON(ev) << "\n";
+	f.Close();
+}
 
 // ---------------------------------------------------------------- small helpers
 
@@ -133,8 +176,38 @@ static ValueMap ObjSchema(ValueMap props, const Vector<String>& required) {
 
 class U5McpHost : public McpServerCore {
 public:
-	U5McpHost(ManagerStore& store, bool read_only)
-		: store(store), read_only(read_only) {}
+	U5McpHost(ManagerStore& store, bool read_only, U5TokenStore tokens)
+		: store(store), read_only(read_only), tokens(tokens) {}
+
+	virtual String Handle(const McpRequest& req) override {
+		// R9: resolve the caller identity BEFORE any method executes. In token mode a
+		// valid _u5_token binds this thread to its lane identity; reads/discovery stay
+		// open (R1 cold-start), mutating tools refuse without one (enforced per-handler
+		// where mutability is known). Identity never leaks past this request turn.
+		g_u5_identity.Clear();
+		ValueMap pmap = IsValueMap(req.params) ? ValueMap(req.params) : ValueMap();
+		String tok = ArgString(pmap, "_u5_token");
+		if(tok.IsEmpty() && IsValueMap(pmap.Get("arguments", Value())))
+			tok = ArgString(ValueMap(pmap.Get("arguments", Value())), "_u5_token");
+		if(tokens.active && !tok.IsEmpty()) {
+			bool authed = false;
+			for(int i = 0; i < tokens.by_token.GetCount() && !authed; i++) {
+				String cand_key = String(tokens.by_token.GetKey(i));
+				if(cand_key == tok) {
+					g_u5_identity = "lane:" + String(tokens.by_token.GetValue(i));
+					authed = true;
+				}
+			}
+			if(!authed) {
+				ValueMap extra;
+				extra.Add("token_hint", Format("%s...(%d chars)", tok.Mid(0, 4), tok.GetLength()));
+				AuditEvent("AUTH_FAILED", extra);
+			}
+		}
+		String reply = McpServerCore::Handle(req);
+		g_u5_identity.Clear();
+		return reply;
+	}
 
 protected:
 	virtual Vector<String> AdvertisedMethods() override {
@@ -174,7 +247,22 @@ public:
 private:
 	ManagerStore& store;
 	bool          read_only;
+	U5TokenStore  tokens;
 	Vector<String> topics_scratch; // storage behind the optional topics replacement arg
+
+	// Mutating tools refuse without an authenticated identity when token mode is on (R9).
+	// Returns true when the call must stop with AUTH_REQUIRED already recorded.
+	bool RefuseIfUnauth(const char* tool, ValueMap& out) {
+		if(tokens.active && g_u5_identity.IsEmpty()) {
+			ValueMap extra;
+			extra.Add("tool", tool);
+			AuditEvent("AUTH_REQUIRED_REFUSED", extra);
+			out = FailPayload("AUTH_REQUIRED",
+			                  Format("%s requires '_u5_token' while this door runs in token mode (R9); discovery and reads stay open (R1)", tool));
+			return true;
+		}
+		return false;
+	}
 
 	// ----- discovery (R1)
 
@@ -304,7 +392,15 @@ private:
 		}
 		out.Add("org_bindings", obs);
 		out.Add("port", Port());
-		out.Add("identity_binding", "not implemented -- the author stamp is a door convention; a client-supplied author is recorded but unverifiable until uid/session-keyed stamps land");
+		out.Add("auth_mode", tokens.active ? Format("tokens:%d-identities", tokens.by_token.GetCount()) : String("none-local-door"));
+		if(tokens.active) {
+			out.Add("auth_note", "pass '_u5_token' in tools/call params (top level or inside 'arguments') to bind a lane identity; "
+			                     "mutating tools refuse without one, reads and discovery stay open");
+		}
+		out.Add("audit_log", AppendFileName(AppendFileName(GetHomeDirectory(), "swarmjam/logs"), "u5-audit.jsonl"));
+		out.Add("identity_binding", tokens.active
+		        ? "token-bound lanes write server-assigned lane:<identity> stamps (R11); uid/session-keyed stamps still future work"
+		        : "not implemented -- the author stamp is a door convention; a client-supplied author is recorded but unverifiable until uid/session-keyed stamps land");
 		out.Add("mailbox_note", "v1 scope: stamped send + session list. The broker exposes no inbox-read verb; received messages ride the recipient's transcript.");
 		return true;
 	}
@@ -465,6 +561,8 @@ private:
 	}
 
 	bool DoMemorySave(const ValueMap& args, ValueMap& out) {
+		if(RefuseIfUnauth("memory.save", out))
+			return false;
 		if(read_only) {
 			out = FailPayload("READ_ONLY_DECLINED",
 			                  "this server declared read-only mode; memory.save is refused (R8)");
@@ -478,11 +576,21 @@ private:
 		if(dir.IsEmpty())
 			return false;
 
-		// Author contract v1: door tag unless the client declares an author. Declared
-		// authors are stored but UNVERIFIED until identity binding lands -- flagged in
-		// every response so provenance consumers know what they got.
-		String author = HasArgString(args, "author") ? ArgString(args, "author") : String(U5_DOOR_TAG);
+		// Author contract (R11): under token mode the stamp DERIVES from the
+		// authenticated lane identity and any client-declared author is ignored.
+		// On local doors without tokens, behaviour is unchanged: door tag unless a
+		// declared author is given -- but such stamps stay UNVERIFIED until
+		// uid/session-keyed binding lands.
+		bool authed = !g_u5_identity.IsEmpty();
+		String author;
+		if(authed) {
+			author = g_u5_identity;
+		}
+		else {
+			author = HasArgString(args, "author") ? ArgString(args, "author") : String(U5_DOOR_TAG);
+		}
 		bool declared_author = HasArgString(args, "author");
+		bool ignored_declared = authed && declared_author;
 
 		Vector<String> answers = ArgStrings(args, "answers");
 		const Vector<String>* topics = NULL;
@@ -499,8 +607,11 @@ private:
 			out.Add("created", w.created);
 			out.Add("root", dir);
 			out.Add("author_stamped", author);
-			out.Add("author_verified", false); // identity binding pending; see host.info
+			out.Add("identity_source", authed ? "token" : "door-convention");
+			out.Add("author_verified", authed); // token-derived stamps bind per R11; door-convention ones do not
 			out.Add("declared_author", declared_author);
+			if(ignored_declared)
+				out.Add("note", "client-declared author ignored under token mode (R11 anti-forgery)");
 			if(MemoryGet(dir, ArgString(args, "name"), rec)) {
 				ValueMap rm;
 				FillRecord(rm, rec);
@@ -545,6 +656,8 @@ private:
 	}
 
 	bool DoMemoryDelete(const ValueMap& args, ValueMap& out) {
+		if(RefuseIfUnauth("memory.delete", out))
+			return false;
 		if(read_only) {
 			out = FailPayload("READ_ONLY_DECLINED",
 			                  "this server declared read-only mode; memory.delete is refused (R8)");
@@ -573,6 +686,8 @@ private:
 	}
 
 	bool DoMailboxSend(const ValueMap& args, ValueMap& out) {
+		if(RefuseIfUnauth("mailbox.send", out))
+			return false;
 		if(read_only) {
 			out = FailPayload("READ_ONLY_DECLINED",
 			                  "this server declared read-only mode; mailbox.send is refused (R8)");
@@ -584,8 +699,9 @@ private:
 			out = FailPayload("BAD_ARGS", "mailbox.send requires 'recipient' and 'text'");
 			return false;
 		}
-		String sender = HasArgString(args, "sender") ? ArgString(args, "sender")
-		                                         : GetEnv("SWEAGENT_SESSION_ID");
+		String sender = HasArgString(args, "sender") ? ArgString(args, "sender") : GetEnv("SWEAGENT_SESSION_ID");
+		if(sender.IsEmpty() && !g_u5_identity.IsEmpty())
+			sender = g_u5_identity; // authenticated identity is an honest stamp source (R4)
 		if(sender.IsEmpty()) {
 			out = FailPayload("MISSING_SENDER",
 			                  "no sender: pass \"sender\" or run with SWEAGENT_SESSION_ID set (stamped messages need an identity)");
@@ -650,6 +766,8 @@ CONSOLE_APP_MAIN
 	String      bind_ip;
 	bool        read_only = false;
 	String      root_override;
+	String      token_file;
+	bool        allow_unauth = false;
 
 	const Vector<String>& cmd = CommandLine(); // U++ excludes the program name
 	for(int i = 0; i < cmd.GetCount(); i++) {
@@ -662,10 +780,56 @@ CONSOLE_APP_MAIN
 			read_only = true;
 		else if(a == "--root" && i + 1 < cmd.GetCount())
 			root_override = ExpandUserPath(cmd[++i]);
+		else if(a == "--tokens" && i + 1 < cmd.GetCount())
+			token_file = ExpandUserPath(cmd[++i]);
+		else if(a == "--allow-unauthenticated")
+			allow_unauth = true;
 		else if(a == "--stdio")
 			stdio_mode = true;
 		else {
-			Cerr() << "usage: SweAgentMCPHost [--stdio] [--port N] [--bind IP] [--read-only] [--root DIR]\n";
+			Cerr() << "usage: SweAgentMCPHost [--stdio] [--port N] [--bind IP] [--read-only] [--root DIR] [--tokens FILE] [--allow-unauthenticated]\n";
+			SetExitCode(1);
+			return;
+		}
+	}
+
+	// Token file (RATIFIED LAN profile Q1: static operator-issued per-lane tokens).
+	U5TokenStore tokens;
+	if(!token_file.IsEmpty()) {
+		if(!FileIsOwnerOnly(token_file)) {
+			Cerr() << "SweAgentMCPHost: refusing token file " << token_file << " -- it must be chmod 600 (owner-only)\n";
+			SetExitCode(1);
+			return;
+		}
+		if(!FileExists(token_file)) {
+			Cerr() << "SweAgentMCPHost: cannot read token file " << token_file << "\n";
+			SetExitCode(1);
+			return;
+		}
+		String content = LoadFile(token_file);
+		Vector<String> lines = Split(content, '\n');
+		for(int i = 0; i < lines.GetCount(); i++) {
+			String line = TrimBoth(lines[i]);
+			if(line.IsEmpty() || line[0] == '#')
+				continue;
+			int sp = line.Find(' ');
+			if(sp <= 0) {
+				Cerr() << "SweAgentMCPHost: bad token line in " << token_file << ": '" << line << "' (want '<token> <identity>')\n";
+				SetExitCode(1);
+				return;
+			}
+			String tok = TrimBoth(line.Left(sp));
+			String id  = TrimBoth(line.Mid(sp + 1));
+			if(tok.IsEmpty() || id.IsEmpty() || id.Find(' ') >= 0) {
+				Cerr() << "SweAgentMCPHost: bad token line in " << token_file << ": '" << line << "' (want '<token> <identity>')\n";
+				SetExitCode(1);
+				return;
+			}
+			tokens.by_token.Add(tok, Value(id));
+		}
+		tokens.active = true;
+		if(tokens.by_token.GetCount() == 0) {
+			Cerr() << "SweAgentMCPHost: token file " << token_file << " contains no identities\n";
 			SetExitCode(1);
 			return;
 		}
@@ -693,7 +857,28 @@ CONSOLE_APP_MAIN
 		store.ApplyConfigBindings();
 	}
 
-	U5McpHost server(store, read_only);
+	U5McpHost server(store, read_only, tokens);
+
+	// R9/R10 startup guard: a non-loopback bind without token mode is a firewall decision,
+	// not a flag flip. --allow-unauthenticated is the explicit lab escape and gets audited.
+	bool loopback_bind = bind_ip.IsEmpty() || bind_ip == "127.0.0.1";
+	if(!loopback_bind && !stdio_mode) {
+		if(!tokens.active && !allow_unauth) {
+			Cerr() << "SweAgentMCPHost: refusing to bind " << bind_ip
+			        << " without --tokens (RATIFIED LAN profile R9/R10: network exposure requires"
+			        << " per-client identity; use 127.0.0.1 default, pass --tokens FILE,"
+			        << " or the explicit --allow-unauthenticated lab flag)\n";
+			SetExitCode(1);
+			return;
+		}
+		if(!tokens.active && allow_unauth) {
+			ValueMap extra;
+			extra.Add("bind", bind_ip);
+			AuditEvent("UNAUTHENTICATED_EXPOSURE", extra);
+			Cerr() << "WARNING: UNAUTHENTICATED exposure on " << bind_ip
+			        << " -- every write attempt will be auditable but nothing stops forgery\n";
+		}
+	}
 
 	if(stdio_mode) {
 		fprintf(stderr, "SweAgentMCPHost: stdio mode%s%s\n",
@@ -752,6 +937,15 @@ CONSOLE_APP_MAIN
 	}
 
 	fprintf(stderr, "SweAgentMCPHost: listening on %s, port %d\n", bind_desc.ToStd().c_str(), port);
+	{
+		ValueMap extra;
+		extra.Add("bind", bind_ip.IsEmpty() ? String("127.0.0.1") : bind_ip);
+		extra.Add("port", port);
+		extra.Add("root", store.RootDir());
+		extra.Add("read_only", read_only);
+		extra.Add("auth_mode", tokens.active ? Format("tokens:%d-identities", tokens.by_token.GetCount()) : String(allow_unauth ? "unauthenticated-explicit" : "none-local-door"));
+		AuditEvent("DOOR_STARTED", extra);
+	}
 	fprintf(stderr, "SweAgentMCPHost: store root %s%s\n", store.RootDir().ToStd().c_str(),
 	        read_only ? " [READ-ONLY DECLARED]" : "");
 	fprintf(stderr, "SweAgentMCPHost: tools: host.info memory.{list,get,topics,search,save,delete} mailbox.{send,list}\n");
