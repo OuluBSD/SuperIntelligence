@@ -3893,8 +3893,18 @@ private:
 				if(saw_running_.Get(info.id, false)) RecordTurnEnd(info.id, info.status == "paused");
 				saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false;
 			}
-			if(info.status == "ready" || info.status == "error" || info.status == "paused")
+			if(info.status == "ready" || info.status == "error" || info.status == "paused") {
 				EndJob(info.id);
+				// A terminal state ends the working animation for good: without this the last
+				// raw frame freezes in the status bar forever (Seppo 2026-12-30: the scanner
+				// stayed up after the process finished or was interrupted with F6). Cleared for
+				// every session, not just the selected one, so switching threads cannot leave a
+				// stale frame behind either.
+				if(scanner_ticks_) {
+					scanner_ticks_ = 0;
+					status_.Scanner(-1);
+				}
+			}
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
 				header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
