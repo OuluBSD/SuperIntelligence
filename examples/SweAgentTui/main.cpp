@@ -2799,6 +2799,7 @@ class SessionWindow : public TopWindow {
 				StartThreadFromMessage(prompt);
 				return true;
 			}
+			if(QuestionIntercept()) return true; // a parked question answers before any busy gate
 			if(IsSessionBusy()) { RejectBusy(BUSY_SEND_TEXT); return true; }
 			// The composer-panel themes keep kilo's rule exactly (Seppo, 2026-12-25): Enter
 			// submits and an empty prompt stays -- nothing to arm, quitting is f10. Noctium
@@ -3971,36 +3972,43 @@ private:
 			Sleep(250);
 #endif
 	}
+	// A waiting questionnaire swallows the draft as its answer (Seppo 2026-12-30): the
+	// session reads "running" while it parks on the question, so EVERY send entry must
+	// consult this before any busy gate -- CMD_SEND rejected on IsSessionBusy() first and
+	// the Enter never reached Send(), stranding the deferred answer as "draft preserved"
+	// forever (live find on 105, 2026-12-31). An empty Enter pops the questionnaire itself.
+	bool QuestionIntercept() {
+		if(!details_ || selected_id_.IsEmpty())
+			return false;
+		AgentQuestion question;
+		if(!runtime_->GetPendingQuestion(selected_id_, question))
+			return false;
+		String text = TrimBoth(~composer_);
+		if(text.IsEmpty()) {
+			AgentSessionInfo qinfo;
+			runtime_->GetInfo(selected_id_, qinfo);
+			if(AskQuestionnaire(*runtime_, selected_id_, qinfo.name,
+			                    [this](const PopupSpec& spec) { return ShowPopup(spec); }))
+				question_deferred_.Clear();
+			return true;
+		}
+		String error;
+		if(runtime_->AnswerQuestion(selected_id_, text, error)) {
+			question_deferred_.Clear();
+			Recall().AddPrompt(selected_id_, text, false);
+			composer_.Set(String());
+			TextCtrl::EditPos empty_pos;
+			composer_.SetEditPos(empty_pos);
+			status_.SetText("Question answered -- the agent continues");
+			return true;
+		}
+		// Answering failed (the question ended meanwhile): fall through to the normal send.
+		return false;
+	}
 	void Send() {
 		String error;
-		// A waiting questionnaire swallows the draft as its answer (Seppo 2026-12-30): the
-		// session reads "running" while it parks on the question, so this rides before the
-		// busy gate below. An empty Enter pops the questionnaire right away instead.
-		if(details_ && !selected_id_.IsEmpty()) {
-			AgentQuestion question;
-			if(runtime_->GetPendingQuestion(selected_id_, question)) {
-				String text = TrimBoth(~composer_);
-				if(text.IsEmpty()) {
-					// An empty Enter opens the questionnaire itself; Esc keeps it deferred.
-					AgentSessionInfo qinfo;
-					runtime_->GetInfo(selected_id_, qinfo);
-					if(AskQuestionnaire(*runtime_, selected_id_, qinfo.name,
-					                    [this](const PopupSpec& spec) { return ShowPopup(spec); }))
-						question_deferred_.Clear();
-					return;
-				}
-				if(runtime_->AnswerQuestion(selected_id_, text, error)) {
-					question_deferred_.Clear();
-					Recall().AddPrompt(selected_id_, text, false);
-					composer_.Set(String());
-					TextCtrl::EditPos empty_pos;
-					composer_.SetEditPos(empty_pos);
-					status_.SetText("Question answered -- the agent continues");
-					return;
-				}
-				// Answering failed (the question ended meanwhile): fall through to the normal send.
-			}
-		}
+		if(QuestionIntercept())
+			return;
 		AgentSessionInfo info;
 		String pre_status; // where the session was BEFORE this send decides whether it must be resumed
 		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info)) {
