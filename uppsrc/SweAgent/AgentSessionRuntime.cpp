@@ -3240,7 +3240,12 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 	}
 	String reply;
 	char buffer[2048];
-	while(reply.GetCount() <= 128 * 1024) {
+	// Transcript replies carry the whole conversation graph, so their size grows with the
+	// session history -- a 128K cap truncated big transcripts into unparseable JSON and
+	// GetConversation failed even though the broker answered fine. 64M only guards against
+	// a runaway writer; the newline (or EOF) ends every real reply.
+	const int max_reply = 64 * 1024 * 1024;
+	while(reply.GetCount() <= max_reply) {
 		ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
 		if(count <= 0)
 			break;
@@ -3299,7 +3304,9 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 	}
 	String reply;
 	char buffer[2048];
-	while(reply.GetCount() <= 128 * 1024) {
+	// See the POSIX block above: transcript replies scale with session history.
+	const int max_reply = 64 * 1024 * 1024;
+	while(reply.GetCount() <= max_reply) {
 		int count = ::recv(sock, buffer, sizeof(buffer), 0);
 		if(count <= 0)
 			break;
