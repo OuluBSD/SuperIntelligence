@@ -119,6 +119,63 @@ String ComposerIdleHint()
 	return hint.IsEmpty() ? String("What can I help with?") : hint;
 }
 
+String SuggestedReplyFromText(const String& text)
+{
+	// Only the tail carries the closing directive; scanning it keeps long answers cheap.
+	const String tail = text.GetCount() > 1200 ? text.Right(1200) : text;
+	String lower = ToLower(tail);
+	static const char *const VERBS[] = { "reply", "respond", "answer", "say", "type", "send", "write" };
+	String best;
+	int best_at = -1; // the newest parsable directive wins
+	for(const char *verb : VERBS) {
+		int at = 0;
+		while((at = lower.Find(verb, at)) >= 0) {
+			at += strlen(verb);
+			// Padding between verb and quote: spaces, punctuation and markdown noise only --
+			// but never the quote itself, which is where the suggestion starts.
+			int i = at;
+			auto skip_pad = [&]() {
+				while(i < lower.GetCount()) {
+					char c = lower[i];
+					if(IsAlNum(c) || c == '_' || c == '"' || c == '\'' || c == '`')
+						break;
+					i++;
+				}
+			};
+			skip_pad();
+			// One connective ("with", "back") may sit in between; anything else voids the hit.
+			if(i < lower.GetCount() && (IsAlNum(lower[i]) || lower[i] == '_')) {
+				int w0 = i;
+				while(i < lower.GetCount() && (IsAlNum(lower[i]) || lower[i] == '_'))
+					i++;
+				String word = lower.Mid(w0, i - w0);
+				if(word != "with" && word != "back")
+					continue;
+				skip_pad();
+			}
+			if(i >= lower.GetCount())
+				continue;
+			char q = lower[i];
+			if(q != '"' && q != '\'' && q != '`')
+				continue;
+			int close = tail.Find(q, i + 1);
+			if(close < 0)
+				continue;
+			String inner = TrimBoth(tail.Mid(i + 1, close - i - 1));
+			bool multiline = false;
+			for(int k = 0; k < inner.GetCount(); k++)
+				if(inner[k] == '\n') { multiline = true; break; }
+			if(inner.IsEmpty() || multiline || inner.GetCount() > 80)
+				continue;
+			if(at > best_at) {
+				best_at = at;
+				best = inner;
+			}
+		}
+	}
+	return best;
+}
+
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress, int max_steps)
 {
 	if(!running)
@@ -509,6 +566,17 @@ bool RunThreadViewTests()
 		SelectTheme("noctium");
 		ok &= ViewExpect(hint && ComposerIdleHint() == "What can I help with?",
 		                 "the theme's ask_hint is the composer's idle hint; kilo's bar stays empty");
+	}
+	{
+		// The ghost-hint suggestion (Seppo 2026-12-30): the newest quoted reply directive in
+		// the answer tail becomes the invite an answered thread shows; anything else stays empty.
+		bool s1 = SuggestedReplyFromText("Everything is committed. Please reply \"LGTM\" so I can push.") == "LGTM";
+		bool s2 = SuggestedReplyFromText("When you are ready, type `continue` to resume the mission.") == "continue";
+		bool s3 = SuggestedReplyFromText("First say \"A\" now; later, reply 'B' when done.") == "B"; // newest wins
+		bool s4 = SuggestedReplyFromText("I fixed the scanner; nothing needed from you.") == "";
+		bool s5 = SuggestedReplyFromText("Answer with:\n- yes\n- no") == ""; // lists are not directives
+		ok &= ViewExpect(s1 && s2 && s3 && s4 && s5,
+		                 "the reply suggestion pulls the newest quoted directive out of the answer tail");
 	}
 	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
 	p = ConversationProgress(c, true);

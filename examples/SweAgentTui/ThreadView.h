@@ -37,6 +37,11 @@ String InputBarText(bool running, bool answering, int64 phase_secs);
 // The composer's idle hint: the theme's ask_hint, else noctium's sentence. Shown dimmed in
 // the empty input pane and written into it by Right (kilo's placeholder).
 String ComposerIdleHint();
+// The operator-reply suggestion for a finished conversation (Seppo 2026-12-30): the last
+// explicit quoted reply directive in the text ('reply "LGTM"', 'type `continue`'), so the
+// ghost hint can carry what the human would answer next; Right accepts it into the edit.
+// Empty when the text holds no such directive -- an answered thread then shows no hint.
+String SuggestedReplyFromText(const String& text);
 // `max_steps` (the session's step budget, 0 = unknown/unlimited) renders req as "N/max" so a
 // running turn shows its cap approaching before it hits it (T11, Seppo 2026-12-28).
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress, int max_steps = 0);

@@ -823,6 +823,7 @@ public:
 	// The hint shown dimmed while the pane is empty; empty removes it. Right (the composer's
 	// chord in SessionWindow) writes it into the edit as real text.
 	void GhostHint(const String& hint) { if(ghost_ != hint) { ghost_ = hint; Refresh(); } }
+	String Ghost() const { return ghost_; }
 	// The transcript paper role (Null keeps the terminal default paper).
 	void PaperRole(const ThemeRole& role) { paper_role_ = &role; }
 	// The toggle key of the block at or above the cursor row, for the toggle key.
@@ -2596,16 +2597,36 @@ class SessionWindow : public TopWindow {
 		}
 	}
 	String tokens_;
+	// The ghost-hint cache (Seppo 2026-12-30): the reply suggestion extracted from the assistant
+	// message `suggest_source_`; recomputed only when the newest answer changes. -1 = none yet.
+	int    suggest_source_ = -1;
+	String suggest_;
 	// The input bar: noctium's idle and busy texts, or the replay diagnostics.
 	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String()) {
 		UpdateComposerFrame(info);
 		if(diagnostics_) { composer_.GhostHint(String()); status_.SetText(SessionStatus(info) + suffix); return; }
 		bool running = info.status == "running" || info.status == "queued";
-		// The invite lives inside the empty edit while the thread rests (kilo's placeholder).
-		composer_.GhostHint(!running && !shell_mode_ && ActiveTheme().composer_panel ? ComposerIdleHint() : String());
 		TurnProgress progress;
 		Conversation snapshot;
 		if(runtime_->GetConversation(info.id, snapshot)) progress = ConversationProgress(snapshot, running);
+		// Seppo 2026-12-30: the theme's invite belongs to empty threads only. Once the conversation
+		// has an answer, the ghost carries the operator-reply suggestion pulled from its tail; a
+		// thread without one shows no hint at all rather than the static invite.
+		String hint;
+		if(!running && !shell_mode_ && ActiveTheme().composer_panel) {
+			int last = -1;
+			const Vector<int>& path = snapshot.GetPath();
+			for(int i = path.GetCount() - 1; i >= 0; i--) {
+				const ConversationMessage& m = snapshot.Get(path[i]);
+				if(m.role == "assistant" && !m.local && !TrimBoth(m.content).IsEmpty()) { last = path[i]; break; }
+			}
+			if(last != suggest_source_) {
+				suggest_source_ = last;
+				suggest_ = last < 0 ? String() : SuggestedReplyFromText(snapshot.Get(last).content);
+			}
+			hint = last < 0 && path.IsEmpty() ? ComposerIdleHint() : suggest_;
+		}
+		composer_.GhostHint(hint);
 		int64 now = Now();
 		int64 start = turn_start_.Get(info.id, now);
 		if(running && progress.answering && answer_start_.Find(info.id) < 0) answer_start_.Add(info.id, now);
@@ -3991,6 +4012,12 @@ private:
 			}
 			if(info.status == "ready" || info.status == "error" || info.status == "paused") {
 				EndJob(info.id);
+				// The terminal event must not read as fresh activity afterwards: MarkSessionActivity
+				// above stamped it, and a fresh stamp keeps both periodic timers drawing for 3 s --
+				// the animation re-showed the scanner right after the clear below and froze the
+				// last frame for good once freshness ran out (Seppo 2026-12-30, second report).
+				int ai = session_activity_ms_.Find(info.id);
+				if(ai >= 0) session_activity_ms_.Remove(ai);
 				// A terminal state ends the working animation for good: without this the last
 				// raw frame freezes in the status bar forever (Seppo 2026-12-30: the scanner
 				// stayed up after the process finished or was interrupted with F6). Cleared for
@@ -4352,7 +4379,15 @@ public:
 		if(ActiveTheme().scanner)
 			anim_.Set(-120, [this] {
 				if(fake_ || popup_open_ || !details_) return;
-				if(!(SessionEventFresh(selected_id_) || SessionProbablyBusy())) return;
+				if(!(SessionEventFresh(selected_id_) || SessionProbablyBusy())) {
+					// Belt for the OnChanged stamp drop: if a terminal event is ever missed the
+					// gates close with the frame still up -- hide it once instead of freezing it.
+					if(scanner_ticks_) {
+						scanner_ticks_ = 0;
+						status_.Scanner(-1);
+					}
+					return;
+				}
 				scanner_ticks_++;
 				status_.Scanner(scanner_ticks_);
 			});
@@ -4452,9 +4487,13 @@ public:
 				SyncComposerHeight();
 				return true;
 			}
-			// The idle hint doubles as kilo's placeholder: Right writes it into the empty edit.
+			// Whatever ghost is showing -- the theme's invite on an empty thread, the reply
+			// suggestion after one (Seppo 2026-12-30) -- Right writes it into the empty edit;
+			// Enter then sends what was accepted.
 			if(key == K_RIGHT && !shell_mode_ && String(~composer_).IsEmpty()) {
-				String hint = ComposerIdleHint();
+				String hint = composer_.Ghost();
+				if(hint.IsEmpty())
+					return true; // nothing visible to accept
 				composer_.Insert(0, hint);
 				composer_.SetCursor(hint.GetCount());
 				return true;
@@ -4705,7 +4744,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
