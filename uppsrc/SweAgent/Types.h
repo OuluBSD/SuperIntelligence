@@ -8,7 +8,10 @@ struct AgentConfig : Moveable<AgentConfig> {
 	String api_key;
 	String model_name;
 	Vector<String> fallback_models;
-	int max_steps = 20;
+	// Per-turn cap in model/tool rounds. <= 0 means unlimited (qwen-code parity): a turn runs
+	// until the model stops calling tools or the user cancels. Swarm/team runners keep finite
+	// budgets by setting an explicit positive value.
+	int max_steps = 0;
 	int timeout_secs = 120;
 	int tool_timeout_secs = 0;
 	bool use_environment_model = true;

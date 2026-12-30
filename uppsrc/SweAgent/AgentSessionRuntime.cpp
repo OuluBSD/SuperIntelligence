@@ -458,7 +458,7 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	info.last_error = sJsonStr(m, "last_error");
 	info.usage_report = sJsonStr(m, "usage_report");
 	info.accessed = sJsonInt(m, "accessed");
-	info.max_steps = sJsonInt(m, "max_steps", 20);
+	info.max_steps = sJsonInt(m, "max_steps"); // <= 0 = unlimited; absent key keeps that default
 	info.shell_timeout_secs = sJsonInt(m, "shell_timeout_secs", 45);
 	info.pending_messages.Clear();
 	if(IsValueArray(m["pending"])) {
@@ -518,6 +518,11 @@ bool AgentSessionRuntime::Load()
 			message.needs_review = SenderRequiresReview(message.sender) || message.rate_limited;
 			info.needs_review |= message.needs_review;
 		}
+		// Legacy catalogs persisted the old default cap of 20 per turn; 20 was never a deliberate
+		// choice anywhere (demos/swarm use other explicit budgets), so heal those sessions to the
+		// unlimited default instead of erroring mid-task again after the rebuild.
+		if(info.max_steps == 20)
+			info.max_steps = 0;
 		info.status = info.needs_review ? "needs review" : "paused";
 		std::unique_ptr<RuntimeSession> session = MakeSession(info, true);
 		if(session)
@@ -588,7 +593,7 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
-	info.max_steps = max(1, config.max_steps);
+	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
 	info.created = info.updated = info.modified = info.accessed = Now();
@@ -656,7 +661,7 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
-	info.max_steps = max(1, config.max_steps);
+	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
 	info.created = info.updated = info.modified = info.accessed = Now();

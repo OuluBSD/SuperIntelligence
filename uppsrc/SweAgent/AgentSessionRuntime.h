@@ -93,7 +93,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String usage_report;
 	String last_error;
 	Vector<AgentPendingMessage> pending_messages;
-	int max_steps = 20;
+	int max_steps = 0; // per-turn cap; <= 0 = unlimited (see AgentConfig::max_steps)
 	int shell_timeout_secs = 45;
 	int64 created = 0;
 	int64 updated = 0;  // any catalog change, including status changes
