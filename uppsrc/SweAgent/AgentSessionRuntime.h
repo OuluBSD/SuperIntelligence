@@ -257,6 +257,17 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 	int64 created = 0;
 };
 
+// A question a running session raised through its ask_question tool, waiting for the
+// operator's answer (Seppo 2026-12-30): the TUI shows it as a questionnaire popup instead
+// of the model writing choice lists into its reply. One question waits per session.
+struct AgentQuestion : Moveable<AgentQuestion> {
+	String session_id;
+	String request_id;
+	String text;             // the question as the model phrased it
+	String options;          // selectable answers, one per line; empty = free-form only
+	int64 created = 0;
+};
+
 // TEXT_AND_REASONING_DELTAS also streams the visible reasoning (REASONING_DELTA events, in the same
 // per-turn sequence as the text deltas).
 enum class AgentSessionTextStreamPolicy { NON_STREAMING, TEXT_DELTAS, TEXT_AND_REASONING_DELTAS };
@@ -355,6 +366,10 @@ public:
 	// of the same tool in this session until the runtime ends (not stored in the catalog).
 	bool DecideToolApproval(const String& id, const String& request_id, AgentToolDecision decision,
 	                        String& error);
+	// The question this session waits on from its ask_question tool, if any.
+	bool GetPendingQuestion(const String& id, AgentQuestion& question) const;
+	// Delivers the operator's answer to the waiting question (option value or free text).
+	bool AnswerQuestion(const String& id, const String& answer, String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
 	// Catalog order. include_archived = false hides archived sessions.
@@ -523,6 +538,7 @@ private:
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
 	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
+	String RaiseQuestion(RuntimeSession* session, const String& text, const Vector<String>& options);
 	bool QueueJob(const String& id, int job, const String& text, String& error);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);

@@ -65,6 +65,22 @@ public:
 	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
 };
 
+// The operator questionnaire (Seppo 2026-12-30): the model asks through this tool instead of
+// writing choice lists into its reply. on_ask is installed by the session runtime at
+// registration -- it publishes the question to the operator channel and blocks until an answer
+// arrives (or the session stops), returning that answer verbatim as the observation. Empty = no
+// operator channel attached; every call then reports that. Not approval-gated: answering IS
+// the interaction.
+class AskQuestionTool : public Tool {
+public:
+	Function<String(const String& text, const Vector<String>& options)> on_ask;
+	virtual String GetName() const override { return "ask_question"; }
+	virtual Vector<String> GetAliases() const override;
+	virtual String GetDescription() const override;
+	virtual ValueMap GetParametersSchema() const override;
+	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+};
+
 // OpenRouter file_read tool (alias: view)
 class FileReadTool : public Tool {
 public:

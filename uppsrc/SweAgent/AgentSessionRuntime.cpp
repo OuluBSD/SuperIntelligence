@@ -61,6 +61,13 @@ struct AgentSessionRuntime::RuntimeSession {
 	// The session's serial console bridge (info.tty_endpoint); shared with its TtyTool, so
 	// disabling never leaves the tool dangling. Null when no tty is attached.
 	std::shared_ptr<TtyChannel> tty;
+	// A question raised through the session's ask_question tool, waiting for the operator's
+	// answer (Seppo 2026-12-30); guarded by the runtime's mutex_, woken by question_wake.
+	std::condition_variable question_wake;
+	bool question_waiting = false;
+	int question_state = 0; // 0 = waiting, 1 = answered, anything else = voided
+	String question_answer;
+	AgentQuestion question;
 
 	RuntimeSession() : agent(20) {}
 };
@@ -299,6 +306,15 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);
 		agent.AddTool(new MemorySearchTool);
+		// The operator questionnaire joins the standard set (Seppo 2026-12-30): questions reach
+		// the human as a selectable popup instead of prose choice lists in the reply. The raiser
+		// publishes on this session's record and blocks its worker until an answer or a stop.
+		AskQuestionTool* ask = new AskQuestionTool;
+		RuntimeSession* ask_session = session.get();
+		ask->on_ask = [this, ask_session](const String& q_text, const Vector<String>& q_options) {
+			return RaiseQuestion(ask_session, q_text, q_options);
+		};
+		agent.AddTool(ask);
 		// The serial console bridge joins with its attachment (Seppo, 2026-12-30). A channel
 		// that cannot connect yet (server still down at daemon load) stays registered: the
 		// tool reports the state and Write reconnects when the peer comes back.
@@ -1036,6 +1052,7 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 		std::lock_guard<std::mutex> lock(mutex_); // a waiting tool call sees the cancel (denied)
 	}
 	session->approval_wake.notify_all();
+	session->question_wake.notify_all(); // the waiting questionnaire sees the cancel too
 	session->wake.notify_one();
 	Notify(id);
 	return true;
@@ -1431,6 +1448,67 @@ bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& req
 	return true;
 }
 
+bool AgentSessionRuntime::GetPendingQuestion(const String& id, AgentQuestion& question) const
+{
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("question")));
+		request.Add("id", Value(id));
+		ValueMap response;
+		if(!RemoteCall(request, response, error))
+			return false;
+		if(!sJsonBool(response, "pending"))
+			return false;
+		if(!IsValueMap(response["question"]))
+			return false;
+		ValueMap entry(response["question"]);
+		question.request_id = sJsonStr(entry, "request_id");
+		question.text = sJsonStr(entry, "text");
+		question.options = sJsonStr(entry, "options"); // one answer per line, as published
+		question.created = sJsonInt(entry, "created");
+		// The replies omit the redundant session id; callers key their UIs by it.
+		question.session_id = id;
+		return true;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session || !session->question_waiting || session->question_state != 0)
+		return false;
+	question = session->question;
+	return true;
+}
+
+bool AgentSessionRuntime::AnswerQuestion(const String& id, const String& answer, String& error)
+{
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("answer_question")));
+		request.Add("id", Value(id));
+		request.Add("answer", Value(answer));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(!session->question_waiting || session->question_state != 0) {
+			error = "no question is waiting in this thread";
+			return false;
+		}
+		session->question_answer = answer;
+		session->question_state = 1;
+	}
+	session->question_wake.notify_all();
+	return true;
+}
+
 // Task 11 B2: maps a gated tool call to its context area on the shared board --
 // empty when the call has no mappable area, and the gate then never consults.
 // File tools resolve their path against the directory the call would run in, so
@@ -1553,6 +1631,58 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 	// attached client that decided it locally does not need its own echo back.
 	RelayApproval(request, "resolved", final_decision);
 	return run;
+}
+
+// The ask_question wait (Seppo 2026-12-30): publish the question, block the worker until the
+// operator answers -- or the session stops, which voids the wait exactly like a denied call.
+String AgentSessionRuntime::RaiseQuestion(RuntimeSession* raw, const String& text, const Vector<String>& options)
+{
+	AgentQuestion question;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
+			return "Error: the session stopped before the question could be asked.";
+		// Options travel as one newline-joined string end to end: the tool schema's shape, the
+		// wire format, and this record -- staged-Core Vector assignment is move-only here.
+		String option_text;
+		for(int i = 0; i < options.GetCount(); i++) {
+			if(i)
+				option_text << "\n";
+			option_text << options[i];
+		}
+		question.session_id = raw->info.id;
+		question.request_id = Format("ask-%lld", Now());
+		question.text = text;
+		question.options = option_text;
+		question.created = Now();
+		raw->question = question;
+		raw->question_answer.Clear();
+		raw->question_state = 0;
+		raw->question_waiting = true;
+	}
+	// The conversation-change push rides along with the tool call's own append; this Notify keeps
+	// attached clients current even when the raise lands between two turns.
+	Notify(question.session_id);
+	bool answered = false;
+	String answer;
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		raw->question_wake.wait(lock, [&] {
+			return raw->question_state != 0 || shutting_down_ || raw->shutdown.load() ||
+			       raw->agent.cancel_requested.load();
+		});
+		answered = raw->question_state == 1; // an answer that landed wins over a racing stop
+		if(answered)
+			answer = raw->question_answer;
+		raw->question_waiting = false;
+		raw->question_state = 0;
+		raw->question = AgentQuestion();
+		raw->question_answer.Clear();
+	}
+	if(!answered)
+		return "Error: the question was voided before an answer arrived (the session stopped or was "
+		       "interrupted); continue without it, or ask again after resuming.";
+	return answer;
 }
 
 void AgentSessionRuntime::RunSession(RuntimeSession* session)
@@ -2098,6 +2228,7 @@ bool AgentSessionRuntime::Delete(const String& id, String& error)
 		std::lock_guard<std::mutex> wait_lock(removed->wait_mutex);
 	}
 	removed->approval_wake.notify_all();
+	removed->question_wake.notify_all();
 	removed->wake.notify_one();
 	if(removed->worker.joinable())
 		removed->worker.join();
@@ -2259,6 +2390,7 @@ void AgentSessionRuntime::Shutdown()
 	StopBroker();
 	for(RuntimeSession* session : sessions) {
 		session->approval_wake.notify_all();
+		session->question_wake.notify_all();
 		session->wake.notify_one();
 	}
 	for(RuntimeSession* session : sessions)
@@ -3037,6 +3169,27 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 	}
 	else if(command == "set_tty") {
 		ok = runtime.SetTty(AsString(args["id"]), TrimBoth(AsString(args["endpoint"])), error);
+	}
+	else if(command == "question") {
+		// Read-only view of the question this session waits on from its ask_question tool. ok
+		// stays true with "pending": false when nothing waits -- absence is the normal state.
+		AgentQuestion question;
+		if(runtime.GetPendingQuestion(AsString(args["id"]), question)) {
+			ValueMap entry;
+			entry.Add("request_id", Value(question.request_id));
+			entry.Add("text", Value(question.text));
+			entry.Add("options", Value(question.options)); // one answer per line
+			entry.Add("created", Value((int)question.created));
+			response.Add("pending", true);
+			response.Add("question", entry);
+		}
+		else {
+			response.Add("pending", false);
+		}
+		ok = true;
+	}
+	else if(command == "answer_question") {
+		ok = runtime.AnswerQuestion(AsString(args["id"]), AsString(args["answer"]), error);
 	}
 	else if(command == "link_workspace") {
 		ok = runtime.LinkWorkspace(AsString(args["id"]), TrimBoth(AsString(args["path"])), error);

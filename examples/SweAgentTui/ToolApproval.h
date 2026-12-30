@@ -22,6 +22,16 @@ AgentToolDecision ToolApprovalDecision(int choice);
 bool AskToolApproval(AgentSessionRuntime& runtime, const String& session_id, const String& thread,
                      PopupRunner run);
 
+// The operator questionnaire (Seppo 2026-12-30): the question a running session raised through
+// its ask_question tool, with its options as rows; the last row opens an editable custom
+// answer under the same question. Free-form questions go straight to the input phase.
+PopupSpec QuestionnaireSpec(const AgentQuestion& question, const String& thread);
+// Shows the questionnaire for the session's waiting question and delivers the picked or typed
+// value as the answer. Returns false when nothing was waiting, or when the user deferred with
+// ESC (or submitted nothing) -- the question then keeps waiting for a later attempt.
+bool AskQuestionnaire(AgentSessionRuntime& runtime, const String& session_id, const String& thread,
+                      PopupRunner run);
+
 // The tool result as shown in the history: at most `max_lines` lines, then
 // "... (N more lines)".
 String ClipToolResult(const String& text, int max_lines = 30);

@@ -87,6 +87,63 @@ Value TtyTool::Execute(const ValueMap& args, const String& workspace_dir) const 
 }
 
 // -----------------------------------------------------------------------------
+// AskQuestionTool
+// -----------------------------------------------------------------------------
+Vector<String> AskQuestionTool::GetAliases() const {
+	Vector<String> a;
+	a.Add("ask");
+	a.Add("question");
+	return a;
+}
+
+String AskQuestionTool::GetDescription() const {
+	return "Ask the operator a question and receive their answer as this tool's result. Whenever you "
+	       "need a decision, a confirmation or any input from the human, call this tool INSTEAD of "
+	       "writing choices into your reply text. Put the question in \"question\" (phrased as it "
+	       "should appear to the operator) and, when there are discrete choices, one option per line "
+	       "in \"options\" (short values, up to 12; omit it for a purely free-form question). The "
+	       "operator picks an option, types a custom answer, or defers the question; the selection "
+	       "comes back here verbatim. One question can wait at a time.";
+}
+
+ValueMap AskQuestionTool::GetParametersSchema() const {
+	ValueMap properties;
+	properties.Add("question", SweAgentStringParam("The question for the operator, phrased as it should appear in the questionnaire."));
+	properties.Add("options", SweAgentStringParam("Selectable answers, one per line (2-12 short values). Omit for free-form input only."));
+	ValueArray required;
+	required.Add("question");
+	return SweAgentToolJsonSchema(properties, required);
+}
+
+// The staged Core Split silently yields empty vectors in this tree -- hand-roll the line scan.
+static Vector<String> OptionLines(const String& text) {
+	Vector<String> lines;
+	int start = 0;
+	for(int i = 0; i <= text.GetCount(); i++) {
+		if(i == text.GetCount() || text[i] == '\n') {
+			String line = TrimBoth(text.Mid(start, i - start));
+			if(!line.IsEmpty() && lines.GetCount() < 12)
+				lines.Add(line);
+			start = i + 1;
+		}
+	}
+	return lines;
+}
+
+Value AskQuestionTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+	String text = args["question"];
+	if(text.IsEmpty())
+		text = args["text"];
+	if(TrimBoth(text).IsEmpty())
+		return String("Error: missing required parameter 'question'.");
+	// Copied out of the member so the const Execute may invoke it.
+	Function<String(const String&, const Vector<String>&)> raise = on_ask;
+	if(!raise)
+		return String("Error: this session has no operator channel for questions.");
+	return raise(text, OptionLines(IsNull(args["options"]) ? String() : AsString(args["options"])));
+}
+
+// -----------------------------------------------------------------------------
 // ShellTool
 // -----------------------------------------------------------------------------
 Vector<String> ShellTool::GetAliases() const {

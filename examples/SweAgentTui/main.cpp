@@ -2033,6 +2033,10 @@ class SessionWindow : public TopWindow {
 	bool thread_view_test_ = false, diagnostics_ = false;
 	// --tools-replay: fake provider with real shell calls under APPROVED_TOOLS.
 	bool tools_test_ = false, approval_pending_ = false;
+	// The questionnaire side of the same machinery (Seppo 2026-12-30): a waiting ask_question
+	// raise, and the request id deferred with ESC (ctrl+q reopens it, an empty Enter pops it).
+	bool question_pending_ = false;
+	String question_deferred_;
 	// First-time popups are shown once per run (and never after "Don't show again").
 	bool tips_shown_ = false, started_shown_ = false, running_shown_ = false, running_pending_ = false;
 	VectorMap<String, int> known_tool_calls_;
@@ -2130,6 +2134,11 @@ class SessionWindow : public TopWindow {
 			auto guard = alive_;
 			PostCallback([this, guard] { if(guard->load()) CheckApprovals(); });
 		}
+		if(question_pending_) {
+			question_pending_ = false;
+			auto guard = alive_;
+			PostCallback([this, guard] { if(guard->load()) CheckQuestions(); });
+		}
 		return r;
 	}
 	// Tool calls waiting for approval (APPROVED_TOOLS, approvals on): one popup at a
@@ -2151,6 +2160,30 @@ class SessionWindow : public TopWindow {
 			}
 			AskToolApproval(*runtime_, approval.session_id, name, [this](const PopupSpec& spec) { return ShowPopup(spec); });
 		}
+	}
+	// A question a running session waits on from its ask_question tool (Seppo 2026-12-30): the
+	// questionnaire pops over any closed popup, one thread at a time. Esc defers per request id
+	// -- ctrl+q reopens it, and typing into the composer answers it even while deferred.
+	bool CheckQuestions() {
+		if(!runtime_) return false;
+		if(popup_open_) { question_pending_ = true; return false; }
+		for(const AgentSessionInfo& info : runtime_->List()) {
+			AgentQuestion question;
+			if(!runtime_->GetPendingQuestion(info.id, question))
+				continue;
+			if(question.request_id == question_deferred_)
+				continue;
+			bool answered = AskQuestionnaire(*runtime_, question.session_id, info.name,
+			                            [this](const PopupSpec& spec) { return ShowPopup(spec); });
+			if(answered)
+				question_deferred_.Clear();
+			else {
+				question_deferred_ = question.request_id;
+				ShowToast("Question deferred -- type an answer any time, or ctrl+q to reopen");
+			}
+			return true;
+		}
+		return false;
 	}
 	// A first-time popup with OK / "Don't show again".
 	void ShowHelpOnce(const char *id, const PopupSpec& spec) {
@@ -3940,6 +3973,34 @@ private:
 	}
 	void Send() {
 		String error;
+		// A waiting questionnaire swallows the draft as its answer (Seppo 2026-12-30): the
+		// session reads "running" while it parks on the question, so this rides before the
+		// busy gate below. An empty Enter pops the questionnaire right away instead.
+		if(details_ && !selected_id_.IsEmpty()) {
+			AgentQuestion question;
+			if(runtime_->GetPendingQuestion(selected_id_, question)) {
+				String text = TrimBoth(~composer_);
+				if(text.IsEmpty()) {
+					// An empty Enter opens the questionnaire itself; Esc keeps it deferred.
+					AgentSessionInfo qinfo;
+					runtime_->GetInfo(selected_id_, qinfo);
+					if(AskQuestionnaire(*runtime_, selected_id_, qinfo.name,
+					                    [this](const PopupSpec& spec) { return ShowPopup(spec); }))
+						question_deferred_.Clear();
+					return;
+				}
+				if(runtime_->AnswerQuestion(selected_id_, text, error)) {
+					question_deferred_.Clear();
+					Recall().AddPrompt(selected_id_, text, false);
+					composer_.Set(String());
+					TextCtrl::EditPos empty_pos;
+					composer_.SetEditPos(empty_pos);
+					status_.SetText("Question answered -- the agent continues");
+					return;
+				}
+				// Answering failed (the question ended meanwhile): fall through to the normal send.
+			}
+		}
 		AgentSessionInfo info;
 		String pre_status; // where the session was BEFORE this send decides whether it must be resumed
 		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info)) {
@@ -4033,6 +4094,7 @@ private:
 				header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			}
 			CheckApprovals();
+			CheckQuestions();
 		});
 	}
 	// The duration of the turn that just ended (by its user message), or that it was stopped.
@@ -4433,6 +4495,14 @@ public:
 		}
 		if(key == K_CTRL_X) {
 			leader_ = true;
+			return true;
+		}
+		// Reopen a deferred questionnaire (Seppo 2026-12-30): Esc parks it until this or the
+		// composer answers it; without a waiting question the chord says so instead of nothing.
+		if(key == K_CTRL_Q && details_) {
+			question_deferred_.Clear();
+			if(!CheckQuestions())
+				ShowToast("No question is waiting");
 			return true;
 		}
 		// The menu bar's sections while it shows: alt+1..6 opens the nth menu (Seppo, 2026-12-25).
