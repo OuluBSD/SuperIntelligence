@@ -121,7 +121,7 @@ PopupSpec QuestionnaireSpec(const AgentQuestion& question, const String& thread)
 	PopupSpec s;
 	s.id = QUESTIONNAIRE_ID;
 	StringBuffer msg;
-	Vector<String> lines = WrapQuestionLines(question.text, WIDTH);
+	Vector<String> lines = WrapQuestionLines(question.AskCount() ? question.Item(0).text : String(), WIDTH);
 	for(int i = 0; i < lines.GetCount(); i++) {
 		if(i)
 			msg << "\n";
@@ -130,10 +130,11 @@ PopupSpec QuestionnaireSpec(const AgentQuestion& question, const String& thread)
 	if(!thread.IsEmpty())
 		msg << "\n\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH);
 	s.message = String(msg);
+	String options = question.AskCount() ? question.Item(0).options : String();
 	int start = 0;
-	for(int i = 0; i <= question.options.GetCount(); i++) {
-		if(i == question.options.GetCount() || question.options[i] == '\n') {
-			String line = TrimBoth(question.options.Mid(start, i - start));
+	for(int i = 0; i <= options.GetCount(); i++) {
+		if(i == options.GetCount() || options[i] == '\n') {
+			String line = TrimBoth(options.Mid(start, i - start));
 			if(!line.IsEmpty())
 				s.rows.Add(PrintableLine(ClipCells(line, WIDTH - 4)));
 			start = i + 1;
@@ -146,11 +147,186 @@ PopupSpec QuestionnaireSpec(const AgentQuestion& question, const String& thread)
 	return s;
 }
 
+// --- The batched questionnaire (Seppo 2026-12-31): one ask carries up to a dozen related
+// questions; the operator walks their pages, then reviews and submits from the overview. -----
+
+static const char PREV_ROW[] = "← Previous question";
+static const char REVIEW_ROW[] = "Review answers ▸";
+static const char SUBMIT_ROW[] = "Submit answers";
+
+// Row-map of a question page, shared by the builder and the driver below:
+//   [option rows...] [Type a custom answer] [← Previous question (page>0)] [Review answers ▸]
+struct QuestionPageRows {
+	int options = 0;   // count of selectable option rows
+	int custom = 0;    // index of the custom-answer row
+	int previous = -1; // index of the previous-question row (-1 on the first page)
+	int review = 0;    // index of the review row
+};
+
+static QuestionPageRows QuestionPageLayout(const AgentQuestion& question, int index)
+{
+	QuestionPageRows rows;
+	String options = question.Item(index).options;
+	int start = 0;
+	for(int i = 0; i <= options.GetCount(); i++) {
+		if(i == options.GetCount() || options[i] == '\n') {
+			if(!TrimBoth(options.Mid(start, i - start)).IsEmpty())
+				rows.options++;
+			start = i + 1;
+		}
+	}
+	rows.custom = rows.options;
+	rows.previous = index > 0 ? rows.options + 1 : -1;
+	rows.review = rows.options + 1 + (index > 0 ? 1 : 0);
+	return rows;
+}
+
+PopupSpec QuestionPageSpec(const AgentQuestion& question, int index, const String& thread)
+{
+	PopupSpec s = QuestionnaireSpec(question, thread); // wraps item 0's shape -- rebuild for this item
+	enum { WIDTH = 84 };
+	s.message.Clear();
+	StringBuffer msg;
+	if(question.AskCount() > 1)
+		msg << Format("Question %d of %d\n\n", index + 1, question.AskCount());
+	Vector<String> lines = WrapQuestionLines(question.Item(index).text, WIDTH);
+	for(int i = 0; i < lines.GetCount(); i++) {
+		if(i)
+			msg << "\n";
+		msg << PrintableLine(lines[i]);
+	}
+	if(!thread.IsEmpty())
+		msg << "\n\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH);
+	s.message = String(msg);
+	String options = question.Item(index).options;
+	s.rows.Clear();
+	int start = 0;
+	for(int i = 0; i <= options.GetCount(); i++) {
+		if(i == options.GetCount() || options[i] == '\n') {
+			String line = TrimBoth(options.Mid(start, i - start));
+			if(!line.IsEmpty())
+				s.rows.Add(PrintableLine(ClipCells(line, WIDTH - 4)));
+			start = i + 1;
+		}
+	}
+	if(!s.rows.IsEmpty())
+		s.rows.Add(CUSTOM_ANSWER_ROW);
+	QuestionPageRows rows = QuestionPageLayout(question, index);
+	if(rows.previous >= 0)
+		s.rows.Add(PREV_ROW);
+	s.rows.Add(REVIEW_ROW);
+	s.tall = s.rows.GetCount() > 8;
+	s.min_width = 56;
+	return s;
+}
+
+// The review page: every question with its (current) answer, then the submit row. An empty
+// answer reads as "not answered" through the whole flow -- picking and typing never store blank.
+PopupSpec QuestionOverviewSpec(const AgentQuestion& question, const Vector<String>& answers, const String& thread)
+{
+	enum { WIDTH = 84 };
+	PopupSpec s;
+	s.id = QUESTIONNAIRE_ID;
+	StringBuffer msg;
+	msg << "Review your answers, then submit.";
+	if(!thread.IsEmpty())
+		msg << "\n\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH);
+	s.message = String(msg);
+	int n = question.AskCount();
+	for(int i = 0; i < n; i++) {
+		String answer = i < answers.GetCount() ? answers[i] : String();
+		s.rows.Add(PrintableLine(ClipCells(Format("%d. %s → %s", i + 1, question.Item(i).text,
+		                                      answer.IsEmpty() ? String("(not answered)") : answer), WIDTH - 4)));
+	}
+	s.rows.Add(SUBMIT_ROW);
+	s.tall = s.rows.GetCount() > 8;
+	s.min_width = 56;
+	return s;
+}
+
+// Runs the input phase under a question page; returns the typed text, or false on ESC/empty
+// (both read as a deferral of the whole ask, like the single-question flow).
+static bool AskTypedAnswer(PopupRunner& run, PopupSpec page, String& answer)
+{
+	PopupSpec typed = page;
+	typed.rows.Clear();
+	typed.input = true;
+	typed.masked = false;
+	PopupResult t = run(typed);
+	if(t.choice < 0)
+		return false;
+	answer = TrimBoth(t.input);
+	return !answer.IsEmpty();
+}
+
+// The batch flow: walk the pages, collect answers locally, deliver the complete set atomically
+// when the operator submits from the overview. Any ESC anywhere defers the whole ask.
+bool AskMultiQuestionnaire(AgentSessionRuntime& runtime, const String& session_id, const String& thread,
+                           PopupRunner run, AgentQuestion& question)
+{
+	int n = question.AskCount();
+	Vector<String> answers;
+	for(int i = 0; i < n; i++)
+		answers.Add(String());
+	int page = 0;
+	for(;;) {
+		if(page < n) {
+			PopupSpec page_spec = QuestionPageSpec(question, page, thread);
+			QuestionPageRows rows = QuestionPageLayout(question, page);
+			PopupResult r = run(page_spec);
+			if(r.choice < 0)
+				return false; // ESC defers; the whole ask keeps waiting
+			if(r.choice < rows.options) {
+				answers[page] = page_spec.rows[r.choice];
+				page++;
+				continue;
+			}
+			if(r.choice == rows.custom) {
+				String typed_answer;
+				page_spec.initial = answers[page]; // reopening a page shows its answer for editing
+				if(AskTypedAnswer(run, page_spec, typed_answer)) {
+					answers[page] = typed_answer;
+					page++;
+				}
+				continue; // ESC or empty stays on this page's decision (loop re-prompts)
+			}
+			if(rows.previous >= 0 && r.choice == rows.previous) {
+				page--;
+				continue;
+			}
+			if(r.choice == rows.review) {
+				page = n;
+				continue;
+			}
+			return false; // unknown row: treat as a deferral rather than guess
+		}
+		// The overview page.
+		PopupSpec overview = QuestionOverviewSpec(question, answers, thread);
+		PopupResult r = run(overview);
+		if(r.choice < 0)
+			return false;
+		if(r.choice < n) {
+			page = r.choice; // jumping back to edit a question
+			continue;
+		}
+		if(r.choice == n) { // Submit answers
+			for(int i = 0; i < n; i++)
+				if(answers[i].IsEmpty())
+					return false; // an unfinished batch defers instead of submitting blanks
+			String error;
+			return runtime.AnswerQuestions(session_id, answers, error);
+		}
+		return false;
+	}
+}
+
 bool AskQuestionnaire(AgentSessionRuntime& runtime, const String& session_id, const String& thread, PopupRunner run)
 {
 	AgentQuestion question;
 	if(!runtime.GetPendingQuestion(session_id, question))
 		return false;
+	if(question.AskCount() > 1)
+		return AskMultiQuestionnaire(runtime, session_id, thread, run, question);
 	PopupSpec list = QuestionnaireSpec(question, thread);
 	if(!list.rows.IsEmpty()) {
 		PopupResult r = run(list);
@@ -162,16 +338,9 @@ bool AskQuestionnaire(AgentSessionRuntime& runtime, const String& session_id, co
 		}
 	}
 	// Free-form question, or the custom row was picked: an editable answer under the question.
-	PopupSpec typed = list;
-	typed.rows.Clear();
-	typed.input = true;
-	typed.masked = false;
-	PopupResult t = run(typed);
-	if(t.choice < 0)
-		return false;
-	String answer = TrimBoth(t.input);
-	if(answer.IsEmpty())
-		return false; // submitted without typing reads as a deferral too
+	String answer;
+	if(!AskTypedAnswer(run, list, answer))
+		return false; // ESC or submitted-without-typing reads as a deferral
 	String error; // the session may have stopped meanwhile: nothing to answer then
 	return runtime.AnswerQuestion(session_id, answer, error);
 }
@@ -285,6 +454,27 @@ ChatMessage AskCall(const String& id, const String& question, const String& opti
 	args.Add("question", question);
 	if(!options.IsEmpty())
 		args.Add("options", options);
+	tc.arguments = AsJSON(Value(args));
+	return m;
+}
+
+// A batched "ask_question" call (Seppo 2026-12-31): the model passes its related decisions as
+// one JSON array through "questions"; each entry may carry an options array or newline string.
+ChatMessage AskBatchCall(const String& id, const Vector<String>& questions_json)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall& tc = m.tool_calls.Add();
+	tc.id = id;
+	tc.name = "ask_question";
+	ValueMap args;
+	StringBuffer joined;
+	for(int i = 0; i < questions_json.GetCount(); i++) {
+		if(i)
+			joined << ",";
+		joined << questions_json[i];
+	}
+	args.Add("questions", "[" + String(joined) + "]");
 	tc.arguments = AsJSON(Value(args));
 	return m;
 }
@@ -696,8 +886,8 @@ bool RunToolTests()
 		bool raised = WaitQuestion(q_runtime, qid);
 		AgentQuestion shown;
 		q_runtime.GetPendingQuestion(qid, shown);
-		ok &= ToolExpect(raised && shown.text == "Which ethernet driver stays?" &&
-		                 shown.options == "igc0\nvtnet0" && !shown.request_id.IsEmpty() &&
+		ok &= ToolExpect(raised && shown.AskCount() == 1 && shown.Item(0).text == "Which ethernet driver stays?" &&
+		                 shown.Item(0).options == "igc0\nvtnet0" && !shown.request_id.IsEmpty() &&
 		                 shown.session_id == qid, "the wait shows the model's question and its options");
 		String noq_error;
 		ok &= ToolExpect(q_runtime.AnswerQuestion(qid, "vtnet0", qerror),
@@ -705,7 +895,8 @@ bool RunToolTests()
 		bool raised2 = WaitQuestion(q_runtime, qid);
 		AgentQuestion shown2;
 		q_runtime.GetPendingQuestion(qid, shown2);
-		ok &= ToolExpect(raised2 && shown2.text == "Free-form follow-up?" && shown2.options.IsEmpty(),
+		ok &= ToolExpect(raised2 && shown2.AskCount() == 1 && shown2.Item(0).text == "Free-form follow-up?" &&
+		                 shown2.Item(0).options.IsEmpty(),
 		                 "the second ask arrives free-form, with no options");
 		ok &= ToolExpect(q_runtime.AnswerQuestion(qid, "maybe later", qerror) &&
 		             WaitStatus(q_runtime, qid, "ready") &&
@@ -718,8 +909,9 @@ bool RunToolTests()
 		// The spec itself: wrapped question, thread line, one row per option plus the custom row.
 		AgentQuestion qg;
 		qg.session_id = "s"; qg.request_id = "ask-1";
-		qg.text = "Which ethernet driver stays?";
-		qg.options = "igc0\nvtnet0\nSomething else";
+		qg.items[0].text = "Which ethernet driver stays?";
+		qg.items[0].options = "igc0\nvtnet0\nSomething else";
+		qg.count = 1;
 		PopupSpec qs = QuestionnaireSpec(qg, "eth-test");
 		ok &= ToolExpect(qs.id == QUESTIONNAIRE_ID && qs.message.Find("Which ethernet driver stays?") >= 0 &&
 		                 qs.message.Find("Thread: eth-test") >= 0 && qs.rows.GetCount() == 4 &&
@@ -781,6 +973,96 @@ bool RunToolTests()
 		             "ESC defers without answering, and the question keeps waiting");
 		ok &= ToolExpect(q_runtime.AnswerQuestion(did, "a", derr) && WaitStatus(q_runtime, did, "ready"),
 		             "the deferred question is answered through the normal path afterwards");
+
+		// The batched ask (Seppo 2026-12-31): two related decisions ride in ONE call; the flow
+		// walks their pages and delivers the reviewed set when the overview is submitted.
+		q_providers.Add("QB").script << AskBatchCall("qb1", {
+			String("{\"question\":\"Pick the driver\",\"options\":[\"igc0\",\"vtnet0\"]}"),
+			String("{\"question\":\"Reboot now?\",\"options\":\"yes\\nno\"}")
+		}) << Text("batch done");
+		String bid, berror;
+		ok &= ToolExpect(q_runtime.Create("QB", q_config, bid, berror) && q_runtime.Send(bid, "go", berror) &&
+		             WaitQuestion(q_runtime, bid), "the batch session parks on its questions");
+		AgentQuestion batch_q;
+		q_runtime.GetPendingQuestion(bid, batch_q);
+		ok &= ToolExpect(batch_q.AskCount() == 2 && batch_q.Item(0).text == "Pick the driver" &&
+		                 batch_q.Item(0).options == "igc0\nvtnet0" && batch_q.Item(1).options == "yes\nno",
+		                 "both questions of the batch wait side by side");
+		Vector<int> bpicks;
+		PopupRunner bpop = [&](const PopupSpec&) {
+			PopupResult r;
+			r.choice = bpicks.GetCount() ? bpicks[0] : -1;
+			if(bpicks.GetCount())
+				bpicks.Remove(0);
+			return r;
+		};
+		bpicks.Add(0); // Q1 page: "igc0" (rows: igc0, vtnet0, custom, review)
+		bpicks.Add(1); // Q2 page: "no"  (rows: yes, no, custom, previous, review)
+		bpicks.Add(2); // overview: Submit answers (rows: two summaries, submit)
+		ok &= ToolExpect(AskQuestionnaire(q_runtime, bid, "QB", bpop) &&
+		             WaitStatus(q_runtime, bid, "ready") &&
+		             LastOf(q_runtime, bid, "tool").Find("1. Pick the driver") >= 0 &&
+		             LastOf(q_runtime, bid, "tool").Find("Answer: igc0") >= 0 &&
+		             LastOf(q_runtime, bid, "tool").Find("2. Reboot now?") >= 0 &&
+		             LastOf(q_runtime, bid, "tool").Find("Answer: no") >= 0 &&
+		             LastOf(q_runtime, bid, "assistant") == "batch done",
+		             "submitting the overview delivers every answer numbered under its question");
+
+		// Composer-side partial fill: one answer takes the first open slot and the wait ends
+		// only once the whole batch is covered.
+		q_providers.Add("QC").script << AskBatchCall("qc1", {
+			String("{\"question\":\"Slot one?\",\"options\":[\"a\",\"b\"]}"),
+			String("{\"question\":\"Slot two?\",\"options\":[\"c\",\"d\"]}")
+		}) << Text("partial done");
+		String cid2, cerr2;
+		ok &= ToolExpect(q_runtime.Create("QC", q_config, cid2, cerr2) && q_runtime.Send(cid2, "go", cerr2) &&
+		             WaitQuestion(q_runtime, cid2), "the partial-fill session parks");
+		ok &= ToolExpect(q_runtime.AnswerQuestion(cid2, "a-picked", cerr2),
+		                 "the first single answer is accepted");
+		AgentQuestion half_q;
+		ok &= ToolExpect(q_runtime.GetPendingQuestion(cid2, half_q) && half_q.FirstUnanswered() == 1,
+		                 "the unfilled slot keeps the ask waiting");
+		String full_error;
+		Vector<String> rest;
+		rest.Add(String()); // the already-filled slot is not re-delivered...
+		rest.Add("d-typed");
+		ok &= ToolExpect(q_runtime.AnswerQuestions(cid2, rest, full_error) &&
+		             WaitStatus(q_runtime, cid2, "ready") &&
+		             LastOf(q_runtime, cid2, "tool").Find("Answer: a-picked") >= 0 &&
+		             LastOf(q_runtime, cid2, "tool").Find("Answer: d-typed") >= 0,
+		             "the atomic submit completes the batch with its earlier partial answer kept");
+
+		// An unfinished batch defers instead of submitting blanks: answer one page, jump to the
+		// overview, hit Submit with the other still open -- the ask must keep waiting.
+		q_providers.Add("QD").script << AskBatchCall("qd1", {
+			String("{\"question\":\"One?\",\"options\":[\"x\",\"y\"]}"),
+			String("{\"question\":\"Two?\",\"options\":[\"z\",\"w\"]}")
+		}) << Text("deferred batch");
+		String ddid, dderr;
+		ok &= ToolExpect(q_runtime.Create("QD", q_config, ddid, dderr) && q_runtime.Send(ddid, "go", dderr) &&
+		             WaitQuestion(q_runtime, ddid), "the deferring batch parks");
+		Vector<int> dpicks;
+		dpicks.Add(0); // Q1: "x"
+		dpicks.Add(3); // Q1 page review row -> overview
+		dpicks.Add(2); // overview Submit with question two unanswered
+		PopupRunner dpop = [&](const PopupSpec&) {
+			PopupResult r;
+			r.choice = dpicks.GetCount() ? dpicks[0] : -1;
+			if(dpicks.GetCount())
+				dpicks.Remove(0);
+			return r;
+		};
+		AgentQuestion open_q;
+		String dfinish;
+		ok &= ToolExpect(!AskQuestionnaire(q_runtime, ddid, "QD", dpop) &&
+		             q_runtime.GetPendingQuestion(ddid, open_q) && open_q.AskCount() == 2,
+		                 "an incomplete submit defers and the batch keeps waiting");
+		Vector<String> both;
+		both.Add("x");
+		both.Add("w");
+		ok &= ToolExpect(q_runtime.AnswerQuestions(ddid, both, dfinish) &&
+		             WaitStatus(q_runtime, ddid, "ready"),
+		                 "the deferred batch is completed through the direct path afterwards");
 		q_runtime.Shutdown();
 	}
 	{

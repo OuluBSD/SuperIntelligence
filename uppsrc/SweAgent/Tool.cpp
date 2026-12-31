@@ -97,21 +97,26 @@ Vector<String> AskQuestionTool::GetAliases() const {
 }
 
 String AskQuestionTool::GetDescription() const {
-	return "Ask the operator a question and receive their answer as this tool's result. Whenever you "
+	return "Ask the operator questions and receive their answers as this tool's result. Whenever you "
 	       "need a decision, a confirmation or any input from the human, call this tool INSTEAD of "
-	       "writing choices into your reply text. Put the question in \"question\" (phrased as it "
-	       "should appear to the operator) and, when there are discrete choices, one option per line "
-	       "in \"options\" (short values, up to 12; omit it for a purely free-form question). The "
-	       "operator picks an option, types a custom answer, or defers the question; the selection "
-	       "comes back here verbatim. One question can wait at a time.";
+	       "writing choices into your reply text. For ONE question put it in \"question\" (phrased as "
+	       "it should appear to the operator) and, when there are discrete choices, one option per line "
+	       "in \"options\" (short values, up to 12; omit it for a purely free-form question). When you "
+	       "have SEVERAL related decisions, batch them in ONE call through \"questions\": a JSON array "
+	       "like [{\"question\":\"...\",\"options\":[\"a\",\"b\"]}, ...] -- the operator then switches "
+	       "between the questions and reviews an overview before submitting, and each answer comes back "
+	       "numbered under its question. The operator picks options, types custom answers, or defers; "
+	       "answers arrive verbatim. One batch can wait at a time.";
 }
 
 ValueMap AskQuestionTool::GetParametersSchema() const {
 	ValueMap properties;
 	properties.Add("question", SweAgentStringParam("The question for the operator, phrased as it should appear in the questionnaire."));
 	properties.Add("options", SweAgentStringParam("Selectable answers, one per line (2-12 short values). Omit for free-form input only."));
+	properties.Add("questions", SweAgentStringParam("For several related questions in one ask: a JSON array of {\"question\": string, \"options\": array-or-newline-string} objects. Use this instead of question/options when batching."));
+	// Neither field is schema-required: a batch carries its questions inside "questions" and
+	// Execute() validates that exactly one of the two forms arrived.
 	ValueArray required;
-	required.Add("question");
 	return SweAgentToolJsonSchema(properties, required);
 }
 
@@ -130,17 +135,82 @@ static Vector<String> OptionLines(const String& text) {
 	return lines;
 }
 
+// One entry of the "questions" batch back to its newline-joined option text: arrays join with
+// newlines, a plain string passes through for the OptionLines cleanup downstream.
+static String QuestionOptionText(const Value& v) {
+	if(v.Is<void>())
+		return String();
+	if(IsValueArray(v)) {
+		ValueArray a = v;
+		StringBuffer joined;
+		for(int i = 0; i < a.GetCount(); i++) {
+			if(i)
+				joined << "\n";
+			joined << AsString(a[i]);
+		}
+		return String(joined);
+	}
+	return AsString(v);
+}
+
+static Value sArgsValue(const ValueMap& m, const char* key, const char* fallback_key) {
+	Value v = m[key];
+	if(v.Is<void>() && fallback_key)
+		v = m[fallback_key];
+	return v;
+}
+
 Value AskQuestionTool::Execute(const ValueMap& args, const String& workspace_dir) const {
-	String text = args["question"];
-	if(text.IsEmpty())
-		text = args["text"];
-	if(TrimBoth(text).IsEmpty())
-		return String("Error: missing required parameter 'question'.");
-	// Copied out of the member so the const Execute may invoke it.
-	Function<String(const String&, const Vector<String>&)> raise = on_ask;
+	// Parameter validation FIRST: an unattached tool must report the bad call, not the missing
+	// channel (the misordered variant sent users chasing a phantom operator problem).
+	Vector<String> texts, options;
+	if(!IsNull(args["questions"])) {
+		Value parsed = ParseJSON(AsString(args["questions"]));
+		if(!IsValueArray(parsed))
+			return String("Error: 'questions' must be a JSON array of {\"question\", \"options\"} objects.");
+		ValueArray batch = parsed;
+		for(int i = 0; i < batch.GetCount() && texts.GetCount() < 12; i++) {
+			if(!IsValueMap(batch[i]))
+				return String("Error: every 'questions' entry must be an object with a \"question\" string.");
+			ValueMap item(batch[i]);
+			Value q = sArgsValue(item, "question", "text");
+			if(q.Is<void>() || TrimBoth(AsString(q)).IsEmpty())
+				return String("Error: every 'questions' entry needs a non-empty \"question\" string.");
+			texts.Add(TrimBoth(AsString(q)));
+			// Same cleanup as the single form: trim, drop empties, cap at 12 options.
+			Vector<String> lines = OptionLines(QuestionOptionText(item["options"]));
+			String option_text;
+			for(int k = 0; k < lines.GetCount(); k++) {
+				if(k)
+					option_text << "\n";
+				option_text << lines[k];
+			}
+			options.Add(option_text);
+		}
+		if(texts.IsEmpty())
+			return String("Error: 'questions' is empty -- give it at least one {question, options} object.");
+	}
+	else { // single-question form
+		String text = args["question"];
+		if(text.IsEmpty())
+			text = args["text"];
+		if(TrimBoth(text).IsEmpty())
+			return String("Error: missing required parameter 'question' (or a 'questions' batch).");
+		texts.Add(TrimBoth(text));
+		Vector<String> lines = OptionLines(IsNull(args["options"]) ? String() : AsString(args["options"]));
+		String option_text;
+		for(int k = 0; k < lines.GetCount(); k++) {
+			if(k)
+				option_text << "\n";
+			option_text << lines[k];
+		}
+		options.Add(option_text);
+	}
+	// Copied out of the member so the const Execute may invoke it -- once the call is valid.
+	Function<String(const Vector<String>&, const Vector<String>&)> raise = on_ask;
 	if(!raise)
 		return String("Error: this session has no operator channel for questions.");
-	return raise(text, OptionLines(IsNull(args["options"]) ? String() : AsString(args["options"])));
+	return raise(texts, options);
 }
 
 // -----------------------------------------------------------------------------

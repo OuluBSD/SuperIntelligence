@@ -61,12 +61,13 @@ struct AgentSessionRuntime::RuntimeSession {
 	// The session's serial console bridge (info.tty_endpoint); shared with its TtyTool, so
 	// disabling never leaves the tool dangling. Null when no tty is attached.
 	std::shared_ptr<TtyChannel> tty;
-	// A question raised through the session's ask_question tool, waiting for the operator's
-	// answer (Seppo 2026-12-30); guarded by the runtime's mutex_, woken by question_wake.
+	// Questions raised through the session's ask_question tool, waiting for the operator's
+	// answers (Seppo 2026-12-30, batched 2026-12-31); guarded by the runtime's mutex_, woken by
+	// question_wake. The per-question answers live in question.items themselves -- partial fills
+	// leave question_state at 0 until every item is answered or an explicit submit lands.
 	std::condition_variable question_wake;
 	bool question_waiting = false;
 	int question_state = 0; // 0 = waiting, 1 = answered, anything else = voided
-	String question_answer;
 	AgentQuestion question;
 
 	RuntimeSession() : agent(20) {}
@@ -311,8 +312,8 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		// publishes on this session's record and blocks its worker until an answer or a stop.
 		AskQuestionTool* ask = new AskQuestionTool;
 		RuntimeSession* ask_session = session.get();
-		ask->on_ask = [this, ask_session](const String& q_text, const Vector<String>& q_options) {
-			return RaiseQuestion(ask_session, q_text, q_options);
+		ask->on_ask = [this, ask_session](const Vector<String>& q_texts, const Vector<String>& q_options) {
+			return RaiseQuestion(ask_session, q_texts, q_options);
 		};
 		agent.AddTool(ask);
 		// The serial console bridge joins with its attachment (Seppo, 2026-12-30). A channel
@@ -1464,9 +1465,26 @@ bool AgentSessionRuntime::GetPendingQuestion(const String& id, AgentQuestion& qu
 			return false;
 		ValueMap entry(response["question"]);
 		question.request_id = sJsonStr(entry, "request_id");
-		question.text = sJsonStr(entry, "text");
-		question.options = sJsonStr(entry, "options"); // one answer per line, as published
 		question.created = sJsonInt(entry, "created");
+		if(IsValueArray(entry["items"])) {
+			ValueArray items = entry["items"];
+			for(int i = 0; i < items.GetCount() && question.count < s_MaxAskQuestions; i++) {
+				if(!IsValueMap(items[i]))
+					continue;
+				ValueMap item(items[i]);
+				question.items[question.count].text = sJsonStr(item, "text");
+				question.items[question.count].options = sJsonStr(item, "options"); // one answer per line
+				question.items[question.count].answer = sJsonStr(item, "answer");
+				question.items[question.count].answered = sJsonBool(item, "answered");
+				question.count++;
+			}
+		}
+		if(question.count == 0) {
+			// A pre-batch daemon publishes only the first (only) question as flat fields.
+			question.items[0].text = sJsonStr(entry, "text");
+			question.items[0].options = sJsonStr(entry, "options");
+			question.count = question.items[0].text.IsEmpty() ? 0 : 1;
+		}
 		// The replies omit the redundant session id; callers key their UIs by it.
 		question.session_id = id;
 		return true;
@@ -1502,7 +1520,58 @@ bool AgentSessionRuntime::AnswerQuestion(const String& id, const String& answer,
 			error = "no question is waiting in this thread";
 			return false;
 		}
-		session->question_answer = answer;
+		// A batch answer fills its first open slot; the wait ends once every slot is filled.
+		int slot = session->question.FirstUnanswered();
+		if(slot < 0) {
+			error = "every question of this ask is already answered";
+			return false;
+		}
+		session->question.items[slot].answer = answer;
+		session->question.items[slot].answered = true;
+		if(session->question.AllAnswered())
+			session->question_state = 1;
+	}
+	session->question_wake.notify_all();
+	return true;
+}
+
+bool AgentSessionRuntime::AnswerQuestions(const String& id, const Vector<String>& answers, String& error)
+{
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("answer_question")));
+		request.Add("id", Value(id));
+		ValueArray list;
+		for(int i = 0; i < answers.GetCount(); i++)
+			list.Add(Value(answers[i]));
+		request.Add("answers", list);
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(!session->question_waiting || session->question_state != 0) {
+			error = "no question is waiting in this thread";
+			return false;
+		}
+		// The atomic overview submit: slots take their matching entry and the wait ends. An
+		// empty entry keeps an earlier partial answer (composer fills land one by one); the TUI
+		// gates blank submits itself, so this only ever merges, never blanks out progress.
+		int n = session->question.AskCount();
+		for(int i = 0; i < n; i++) {
+			String answer = i < answers.GetCount() ? answers[i] : String();
+			if(answer.IsEmpty() && session->question.items[i].answered)
+				continue;
+			session->question.items[i].answer = answer;
+			session->question.items[i].answered = true;
+		}
 		session->question_state = 1;
 	}
 	session->question_wake.notify_all();
@@ -1633,38 +1702,38 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 	return run;
 }
 
-// The ask_question wait (Seppo 2026-12-30): publish the question, block the worker until the
-// operator answers -- or the session stops, which voids the wait exactly like a denied call.
-String AgentSessionRuntime::RaiseQuestion(RuntimeSession* raw, const String& text, const Vector<String>& options)
+// The ask_question wait (Seppo 2026-12-30, batched 2026-12-31): publish the questions, block the
+// worker until the operator has answered them all -- or the session stops, which voids the wait
+// exactly like a denied call. A single-question batch returns its answer verbatim, exactly the
+// old contract; a multi-question batch returns numbered blocks pairing each answer with its Q.
+String AgentSessionRuntime::RaiseQuestion(RuntimeSession* raw, const Vector<String>& texts, const Vector<String>& options)
 {
-	AgentQuestion question;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
 			return "Error: the session stopped before the question could be asked.";
-		// Options travel as one newline-joined string end to end: the tool schema's shape, the
-		// wire format, and this record -- staged-Core Vector assignment is move-only here.
-		String option_text;
-		for(int i = 0; i < options.GetCount(); i++) {
-			if(i)
-				option_text << "\n";
-			option_text << options[i];
+		// Questions travel as one record of fixed slots: staged-Core Vectors are move-only here,
+		// so the batch lives in AgentQuestion.items (a copy-safe array), never in a Vector member.
+		int n = texts.GetCount();
+		if(n > s_MaxAskQuestions)
+			n = s_MaxAskQuestions;
+		raw->question = AgentQuestion();
+		raw->question.session_id = raw->info.id;
+		raw->question.request_id = Format("ask-%lld", Now());
+		raw->question.created = Now();
+		for(int i = 0; i < n; i++) {
+			raw->question.items[i].text = texts[i];
+			raw->question.items[i].options = i < options.GetCount() ? options[i] : String();
 		}
-		question.session_id = raw->info.id;
-		question.request_id = Format("ask-%lld", Now());
-		question.text = text;
-		question.options = option_text;
-		question.created = Now();
-		raw->question = question;
-		raw->question_answer.Clear();
+		raw->question.count = n;
 		raw->question_state = 0;
 		raw->question_waiting = true;
 	}
 	// The conversation-change push rides along with the tool call's own append; this Notify keeps
 	// attached clients current even when the raise lands between two turns.
-	Notify(question.session_id);
+	Notify(raw->question.session_id);
 	bool answered = false;
-	String answer;
+	String result;
 	{
 		std::unique_lock<std::mutex> lock(mutex_);
 		raw->question_wake.wait(lock, [&] {
@@ -1672,17 +1741,30 @@ String AgentSessionRuntime::RaiseQuestion(RuntimeSession* raw, const String& tex
 			       raw->agent.cancel_requested.load();
 		});
 		answered = raw->question_state == 1; // an answer that landed wins over a racing stop
-		if(answered)
-			answer = raw->question_answer;
+		if(answered) {
+			int n = raw->question.AskCount();
+			if(n == 1)
+				result = raw->question.items[0].answer; // the original verbatim contract
+			else {
+				StringBuffer out;
+				for(int i = 0; i < n; i++) {
+					if(i)
+						out << "\n\n";
+					out << Format("%d. %s\n   Answer: %s", i + 1, raw->question.items[i].text,
+					              raw->question.items[i].answered && !raw->question.items[i].answer.IsEmpty() ?
+					              raw->question.items[i].answer : String("(not answered)"));
+				}
+				result = String(out);
+			}
+		}
 		raw->question_waiting = false;
 		raw->question_state = 0;
 		raw->question = AgentQuestion();
-		raw->question_answer.Clear();
 	}
 	if(!answered)
 		return "Error: the question was voided before an answer arrived (the session stopped or was "
 		       "interrupted); continue without it, or ask again after resuming.";
-	return answer;
+	return result;
 }
 
 void AgentSessionRuntime::RunSession(RuntimeSession* session)
@@ -3171,14 +3253,25 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		ok = runtime.SetTty(AsString(args["id"]), TrimBoth(AsString(args["endpoint"])), error);
 	}
 	else if(command == "question") {
-		// Read-only view of the question this session waits on from its ask_question tool. ok
+		// Read-only view of the questions this session waits on from its ask_question tool. ok
 		// stays true with "pending": false when nothing waits -- absence is the normal state.
 		AgentQuestion question;
 		if(runtime.GetPendingQuestion(AsString(args["id"]), question)) {
 			ValueMap entry;
 			entry.Add("request_id", Value(question.request_id));
-			entry.Add("text", Value(question.text));
-			entry.Add("options", Value(question.options)); // one answer per line
+			ValueArray items;
+			for(int i = 0; i < question.AskCount(); i++) {
+				ValueMap item;
+				item.Add("text", Value(question.Item(i).text));
+				item.Add("options", Value(question.Item(i).options)); // one answer per line
+				item.Add("answer", Value(question.Item(i).answer));
+				item.Add("answered", Value(question.Item(i).answered));
+				items.Add(item);
+			}
+			entry.Add("items", items);
+			// The first question also rides as flat fields so pre-batch peers keep working.
+			entry.Add("text", Value(question.AskCount() ? question.Item(0).text : String()));
+			entry.Add("options", Value(question.AskCount() ? question.Item(0).options : String()));
 			entry.Add("created", Value((int)question.created));
 			response.Add("pending", true);
 			response.Add("question", entry);
@@ -3189,7 +3282,17 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		ok = true;
 	}
 	else if(command == "answer_question") {
-		ok = runtime.AnswerQuestion(AsString(args["id"]), AsString(args["answer"]), error);
+		// One answer fills the batch's first open slot; an "answers" array submits them all.
+		if(IsValueArray(args["answers"])) {
+			ValueArray list = args["answers"];
+			Vector<String> answers;
+			for(int i = 0; i < list.GetCount(); i++)
+				answers.Add(AsString(list[i]));
+			ok = runtime.AnswerQuestions(AsString(args["id"]), answers, error);
+		}
+		else {
+			ok = runtime.AnswerQuestion(AsString(args["id"]), AsString(args["answer"]), error);
+		}
 	}
 	else if(command == "link_workspace") {
 		ok = runtime.LinkWorkspace(AsString(args["id"]), TrimBoth(AsString(args["path"])), error);

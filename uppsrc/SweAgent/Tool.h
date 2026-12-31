@@ -66,14 +66,17 @@ public:
 };
 
 // The operator questionnaire (Seppo 2026-12-30): the model asks through this tool instead of
-// writing choice lists into its reply. on_ask is installed by the session runtime at
-// registration -- it publishes the question to the operator channel and blocks until an answer
-// arrives (or the session stops), returning that answer verbatim as the observation. Empty = no
-// operator channel attached; every call then reports that. Not approval-gated: answering IS
-// the interaction.
+// writing choice lists into its reply. An ask carries ONE OR MORE questions (Seppo 2026-12-31:
+// batch related decisions so the operator can switch between them and review an overview before
+// submitting); a single-question ask still returns its answer verbatim. on_ask is installed by
+// the session runtime at registration -- texts/options are parallel vectors (each options entry
+// itself newline-joined, empty = free-form) -- and it publishes the batch to the operator
+// channel, blocking until every question is answered or the session stops. Empty = no operator
+// channel attached; every call then reports that. Not approval-gated: answering IS the
+// interaction.
 class AskQuestionTool : public Tool {
 public:
-	Function<String(const String& text, const Vector<String>& options)> on_ask;
+	Function<String(const Vector<String>& texts, const Vector<String>& options)> on_ask;
 	virtual String GetName() const override { return "ask_question"; }
 	virtual Vector<String> GetAliases() const override;
 	virtual String GetDescription() const override;

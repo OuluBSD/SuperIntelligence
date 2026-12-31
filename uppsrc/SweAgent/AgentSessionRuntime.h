@@ -257,15 +257,51 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 	int64 created = 0;
 };
 
-// A question a running session raised through its ask_question tool, waiting for the
-// operator's answer (Seppo 2026-12-30): the TUI shows it as a questionnaire popup instead
-// of the model writing choice lists into its reply. One question waits per session.
+// One question inside an ask_question batch (Seppo 2026-12-31). Explicit copy operations keep
+// the enclosing record copy-assignable: staged-Core Vectors are move-only, so the batch rides
+// in a fixed array sized by s_MaxAskQuestions instead.
+struct AgentQuestionItem {
+	String text;             // the question as the model phrased it
+	String options;          // selectable answers, one per line; empty = free-form only
+	String answer;           // what the operator gave for THIS question
+	bool answered = false;
+	AgentQuestionItem() {}
+	AgentQuestionItem(const AgentQuestionItem& o)
+		: text(o.text), options(o.options), answer(o.answer), answered(o.answered) {}
+	AgentQuestionItem& operator=(const AgentQuestionItem& o) {
+		if(this != &o) { text = o.text; options = o.options; answer = o.answer; answered = o.answered; }
+		return *this;
+	}
+};
+
+enum { s_MaxAskQuestions = 12 };
+
+// The questions a running session raised through its ask_question tool, waiting for the
+// operator's answers (Seppo 2026-12-30, batched 2026-12-31): the TUI shows them as a
+// questionnaire popup with per-question pages and a review overview before submitting.
+// One batch waits per session; a single-item batch behaves exactly like the old one-question ask.
 struct AgentQuestion : Moveable<AgentQuestion> {
 	String session_id;
 	String request_id;
-	String text;             // the question as the model phrased it
-	String options;          // selectable answers, one per line; empty = free-form only
+	AgentQuestionItem items[s_MaxAskQuestions];
+	int count = 0;
 	int64 created = 0;
+	int AskCount() const { return count < 0 ? 0 : (count > s_MaxAskQuestions ? s_MaxAskQuestions : count); }
+	const AgentQuestionItem& Item(int i) const { return items[i < 0 ? 0 : (i >= count ? count - 1 : i)]; }
+	int AnsweredCount() const {
+		int n = 0;
+		for(int i = 0; i < AskCount(); i++)
+			if(items[i].answered)
+				n++;
+		return n;
+	}
+	bool AllAnswered() const { return AskCount() > 0 && AnsweredCount() == AskCount(); }
+	int FirstUnanswered() const {
+		for(int i = 0; i < AskCount(); i++)
+			if(!items[i].answered)
+				return i;
+		return -1;
+	}
 };
 
 // TEXT_AND_REASONING_DELTAS also streams the visible reasoning (REASONING_DELTA events, in the same
@@ -366,10 +402,14 @@ public:
 	// of the same tool in this session until the runtime ends (not stored in the catalog).
 	bool DecideToolApproval(const String& id, const String& request_id, AgentToolDecision decision,
 	                        String& error);
-	// The question this session waits on from its ask_question tool, if any.
+	// The questions this session waits on from its ask_question tool, if any.
 	bool GetPendingQuestion(const String& id, AgentQuestion& question) const;
-	// Delivers the operator's answer to the waiting question (option value or free text).
+	// Delivers one operator answer: it fills the batch's first unanswered question (partial
+	// progress of a multi-question ask; the worker wakes when every question is answered).
 	bool AnswerQuestion(const String& id, const String& answer, String& error);
+	// Delivers the complete answer set atomically (the overview's "Submit answers"): every slot
+	// takes the matching entry and the wait ends even if some entries are empty.
+	bool AnswerQuestions(const String& id, const Vector<String>& answers, String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
 	// Catalog order. include_archived = false hides archived sessions.
@@ -538,7 +578,7 @@ private:
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
 	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
-	String RaiseQuestion(RuntimeSession* session, const String& text, const Vector<String>& options);
+	String RaiseQuestion(RuntimeSession* session, const Vector<String>& texts, const Vector<String>& options);
 	bool QueueJob(const String& id, int job, const String& text, String& error);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);
