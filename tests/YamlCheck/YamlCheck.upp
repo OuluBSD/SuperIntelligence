@@ -1,0 +1,11 @@
+description "Headless BE repro for SweAgent YAML-parse stack smash on API-key save";
+
+uses
+        Core,
+        SweAgent;
+
+file
+        YamlCheck.cpp;
+
+mainconfig
+        "TUI" = "GUI TUI";
