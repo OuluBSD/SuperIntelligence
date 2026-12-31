@@ -8,7 +8,10 @@ struct AgentConfig : Moveable<AgentConfig> {
 	String api_key;
 	String model_name;
 	Vector<String> fallback_models;
-	int max_steps = 20;
+	// Per-turn cap in model/tool rounds. <= 0 means unlimited (qwen-code parity): a turn runs
+	// until the model stops calling tools or the user cancels. Swarm/team runners keep finite
+	// budgets by setting an explicit positive value.
+	int max_steps = 0;
 	int timeout_secs = 120;
 	int tool_timeout_secs = 0;
 	bool use_environment_model = true;
@@ -19,6 +22,10 @@ struct AgentConfig : Moveable<AgentConfig> {
 	String system_template;
 	String instance_template;
 	String mode = "confirm";
+	// The serial console this session's "tty" tool bridges to: a unix socket path or a char
+	// device (/dev/ttyUSB0). Empty = no tty attached. Per-thread state, copied from
+	// AgentSessionInfo::tty_endpoint at dispatch time like project_tag.
+	String tty_endpoint;
 	int step_limit = 0;
 	double cost_limit = 3.0;
 	bool confirm_exit = true;
@@ -55,6 +62,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		  system_template(o.system_template),
 		  instance_template(o.instance_template),
 		  mode(o.mode),
+		  tty_endpoint(o.tty_endpoint),
 		  step_limit(o.step_limit),
 		  cost_limit(o.cost_limit),
 		  confirm_exit(o.confirm_exit),
@@ -84,6 +92,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		system_template = o.system_template;
 		instance_template = o.instance_template;
 		mode = o.mode;
+		tty_endpoint = o.tty_endpoint;
 		step_limit = o.step_limit;
 		cost_limit = o.cost_limit;
 		confirm_exit = o.confirm_exit;
@@ -115,6 +124,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 			("system_template", system_template)
 			("instance_template", instance_template)
 			("mode", mode)
+			("tty_endpoint", tty_endpoint)
 			("step_limit", step_limit)
 			("cost_limit", cost_limit)
 			("confirm_exit", confirm_exit)
@@ -143,6 +153,7 @@ struct AgentConfig : Moveable<AgentConfig> {
 		   ("system_template", system_template)
 		   ("instance_template", instance_template)
 		   ("mode", mode)
+		   ("tty_endpoint", tty_endpoint)
 		   ("step_limit", step_limit)
 		   ("cost_limit", cost_limit)
 		   ("confirm_exit", confirm_exit)

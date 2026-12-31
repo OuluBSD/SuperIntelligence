@@ -546,12 +546,17 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 		model = env_model;
 
 	Vector<Tool*> turn_tools = ActiveTools();
-	// config.max_steps wins over the ctor member: config can be replaced wholesale
-	// after construction (AuthStore::LoadSettings assigns config = sc.agent), which
-	// silently left the member stale -- the loop cap ignored the saved setting.
-	int step_limit = config.max_steps > 0 ? config.max_steps : max_steps;
+	// Cap precedence: an explicit positive step_limit wins, else a positive max_steps caps the
+	// turn (swarm/team budgets); otherwise the ctor member is the last resort (config can be
+	// replaced wholesale after construction, e.g. AuthStore::LoadSettings assigning
+	// config = sc.agent) -- and when everything is <= 0 the turn is unlimited (qwen-code
+	// parity): it runs until the model stops calling tools or the user cancels.
+	int step_limit = config.step_limit > 0 ? config.step_limit
+	               : config.max_steps > 0 ? config.max_steps
+	               : max_steps > 0 ? max_steps : 0;
+	bool unlimited = step_limit <= 0;
 	int empty_nudges = 0;
-	while(step < step_limit) {
+	while(unlimited || step < step_limit) {
 		if(cancel_requested) {
 			if(WhenError)
 				WhenError("Task cancelled by user");
@@ -740,7 +745,8 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 	}
 
 	if(WhenError)
-		WhenError("Max steps reached without task completion");
+		WhenError(String("Step limit (") << step_limit << ") reached mid-task -- the conversation is "
+		         "saved; send any message to continue where it stopped.");
 	PersistSession();
 	return false;
 }

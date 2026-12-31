@@ -610,3 +610,27 @@ Also logged this session: six of seven recent fleet turns exhausted the 40-step 
 (even wrap-ups needed two attempts) — the cap decision Seppo still owes (raise to ~100 / micro-parts / pause)
 now has hard evidence behind it. And the standing prose-degradation watch fired again ("fix your spaces",
 appended to a work directive) — recurrence noted in operator memory.
+
+## U5 interface track closed out: requirements ratified, transport ACCEPTED (2026-12-29)
+
+The U5 arc finished its paper phase same night. Requirements R1-R8 written and RATIFIED by Seppo
+(Q1 audit signal, Q2 mailbox-first v1, Q3 read-only declarations yes) at
+`runtime/shared-plans/channels/u5-interface-requirements.md`. A gamma lane then drafted the four-candidate
+transport survey (`u5-transport-survey.md`, all source reads targeted) scoring each candidate against
+R1-R8: A (MCP server over Manager primitives) won total fit; C (broker wire verbs) is strongest v2 once
+identity binding exists; B (mgr CLI extension) is structurally capped for R4 but cheap everywhere else;
+D (file journals) rejected outright.
+
+Seppo ruled: **"go with A, commission the companion pass too."** Survey header now records ACCEPTED and
+two workstreams are commissioned in the mgr tracker: OuluBSD/SuperIntelligence phase 3 task 15 — MCP
+server implementation on McpServerCore exposing Manager primitives (flagged-but-not-yet-commissioned
+prerequisites kept visible: uid/session-keyed author identity binding, loopback-only policy before any
+non-local port exposure); OuluBSD/BazaarCore phase 8 task 88 — the companion hardening pass (--json
+everywhere, stable exit-code taxonomy, --author contract, capabilities dump, non-tty questionnaire
+degrade), estimated 3-5 dev-days per the survey.
+
+One recurring quirk worth filing properly: writing the survey through FileWriteTool landed at a
+workspace-relative shadow path (`/home/swarm-gamma/jam/home/sblo/...`) despite an absolute-path request —
+operator cp+chown relocated it, and ownership initially blocked edits until chowned back to sblo. This is
+the second known instance; the tool treats absolute paths as workspace-relative and fails silently toward
+a shadow directory. Queue-worthy fix.

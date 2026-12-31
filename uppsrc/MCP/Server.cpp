@@ -2,9 +2,10 @@
 
 NAMESPACE_UPP
 
-bool McpServerCore::Start(int port) {
+bool McpServerCore::Start(int port, void* bind_addr_) {
     if(running) return true;
     listen_port = port ? port : 7326;
+    bind_addr = bind_addr_;
     stop = 0;
     thr.Run([=]{ const_cast<McpServerCore*>(this)->Loop(); });
     running = true;
@@ -21,7 +22,7 @@ void McpServerCore::Stop() {
 
 void McpServerCore::Loop() {
     TcpSocket listener;
-    if(!listener.Listen(listen_port, 128, false, true)) {
+    if(!listener.Listen(listen_port, 128, false, true, bind_addr)) {
         RLOG("MCP: listen failed on port " << listen_port << ": " << listener.GetErrorDesc());
         fprintf(stderr, "MCP: listen failed on port %d: %s\n", listen_port, listener.GetErrorDesc().ToStd().c_str());
         return;
@@ -72,49 +73,113 @@ void McpServerCore::HandleClients() {
     clients_lock.EnterWrite(); clients.Clear(); clients_lock.LeaveWrite();
 }
 
+Vector<String> McpServerCore::AdvertisedMethods() {
+    Vector<String> v;
+    v.Add("mcp.ping");
+    v.Add("mcp.capabilities");
+    v.Add("mcp.tutorial");
+    v.Add("mcp.log.get");
+    v.Add("mcp.log.clear");
+    v.Add("mcp.index.status");
+    v.Add("mcp.index.refresh");
+    v.Add("workspace.info");
+    v.Add("build.start");
+    v.Add("build.stop");
+    v.Add("build.status");
+    v.Add("run.start");
+    v.Add("mainconfig.list");
+    v.Add("mainconfig.set");
+    v.Add("buildmethod.list");
+    v.Add("buildmethod.set");
+    v.Add("buildmode.get");
+    v.Add("buildmode.set");
+    v.Add("package.list");
+    v.Add("package.set");
+    v.Add("package.files");
+    v.Add("file.get");
+    v.Add("file.open");
+    v.Add("file.write");
+    v.Add("package.create");
+    v.Add("package.add_file");
+    v.Add("editor.path");
+    v.Add("editor.cursor.get");
+    v.Add("editor.cursor.set");
+    v.Add("editor.lines");
+    v.Add("editor.line.get");
+    v.Add("editor.insert");
+    v.Add("console.get");
+    v.Add("errors.get");
+    v.Add("find.infiles");
+    v.Add("find.next");
+    v.Add("find.prev");
+    v.Add("valgrind.run");
+    v.Add("assist.suggestions");
+    v.Add("assist.goto");
+    v.Add("assist.usage");
+    v.Add("assist.query");
+    v.Add("assist.context_goto");
+    v.Add("workspace.open");
+    v.Add("workspace.reload");
+    v.Add("workspace.close");
+    v.Add("assembly.list");
+    v.Add("assembly.get");
+    v.Add("assembly.switch");
+    v.Add("assembly.path");
+    v.Add("assembly.packages");
+    v.Add("upphub.open");
+    v.Add("debug.state");
+    v.Add("debug.session.start");
+    v.Add("debug.session.stop");
+    v.Add("debug.continue");
+    v.Add("debug.step.over");
+    v.Add("debug.step.into");
+    v.Add("debug.step.out");
+    v.Add("debug.pause");
+    v.Add("debug.breakpoint.set");
+    v.Add("debug.breakpoint.clear");
+    v.Add("debug.breakpoint.list");
+    v.Add("debug.stack");
+    v.Add("debug.locals");
+    v.Add("debug.evaluate");
+    v.Add("debug.threads");
+    v.Add("debug.registers");
+    v.Add("debug.disassembly");
+    v.Add("debug.watch.list");
+    v.Add("debug.watch.add");
+    v.Add("debug.watch.remove");
+    v.Add("debug.watch.clear");
+    v.Add("resource.list");
+    v.Add("resource.get");
+    v.Add("layout.files");
+    v.Add("layout.open");
+    v.Add("layout.current_file");
+    v.Add("layout.list");
+    v.Add("layout.add");
+    v.Add("layout.insert");
+    v.Add("layout.duplicate");
+    v.Add("layout.rename");
+    v.Add("layout.remove");
+    v.Add("layout.set_current");
+    v.Add("layout.set_size");
+    v.Add("layout.items");
+    v.Add("layout.item.get");
+    v.Add("layout.item.add");
+    v.Add("layout.item.remove");
+    v.Add("layout.item.set_rect");
+    v.Add("layout.item.set_var");
+    v.Add("layout.item.properties");
+    v.Add("layout.item.set_property");
+    v.Add("layout.classes");
+    v.Add("layout.save");
+    return v;
+}
+
 String McpServerCore::Handle(const McpRequest& req) {
     if(IsNull(req.method)) return MakeError(req.id, INVALID_REQUEST, "Invalid request: missing method");
     if(req.method == "mcp.ping") { ValueMap r; r.Add("text","pong"); return MakeResult(req.id, r); }
     if(req.method == "mcp.capabilities") {
         ValueArray methods;
-        methods.Add("mcp.ping"); methods.Add("mcp.capabilities"); methods.Add("mcp.tutorial");
-        methods.Add("mcp.log.get"); methods.Add("mcp.log.clear");
-        methods.Add("mcp.index.status"); methods.Add("mcp.index.refresh");
-        methods.Add("workspace.info");
-        methods.Add("build.start"); methods.Add("build.stop"); methods.Add("build.status");
-        methods.Add("run.start");
-        methods.Add("mainconfig.list"); methods.Add("mainconfig.set");
-        methods.Add("buildmethod.list"); methods.Add("buildmethod.set");
-        methods.Add("buildmode.get"); methods.Add("buildmode.set");
-        methods.Add("package.list"); methods.Add("package.set"); methods.Add("package.files");
-        methods.Add("file.get"); methods.Add("file.open");
-        methods.Add("file.write");
-        methods.Add("package.create"); methods.Add("package.add_file");
-        methods.Add("editor.path"); methods.Add("editor.cursor.get"); methods.Add("editor.cursor.set");
-        methods.Add("editor.lines"); methods.Add("editor.line.get"); methods.Add("editor.insert");
-        methods.Add("console.get"); methods.Add("errors.get");
-        methods.Add("find.infiles"); methods.Add("find.next"); methods.Add("find.prev");
-        methods.Add("valgrind.run");
-        methods.Add("assist.suggestions"); methods.Add("assist.goto"); methods.Add("assist.usage");
-        methods.Add("assist.query"); methods.Add("assist.context_goto");
-        methods.Add("workspace.open"); methods.Add("workspace.reload"); methods.Add("workspace.close");
-        methods.Add("assembly.list"); methods.Add("assembly.get"); methods.Add("assembly.switch");
-        methods.Add("assembly.path"); methods.Add("assembly.packages");
-        methods.Add("upphub.open");
-        methods.Add("debug.state"); methods.Add("debug.session.start"); methods.Add("debug.session.stop");
-        methods.Add("debug.continue"); methods.Add("debug.step.over"); methods.Add("debug.step.into"); methods.Add("debug.step.out"); methods.Add("debug.pause");
-        methods.Add("debug.breakpoint.set"); methods.Add("debug.breakpoint.clear"); methods.Add("debug.breakpoint.list");
-        methods.Add("debug.stack"); methods.Add("debug.locals"); methods.Add("debug.evaluate"); methods.Add("debug.threads");
-        methods.Add("debug.registers"); methods.Add("debug.disassembly");
-        methods.Add("debug.watch.list"); methods.Add("debug.watch.add"); methods.Add("debug.watch.remove"); methods.Add("debug.watch.clear");
-        methods.Add("resource.list"); methods.Add("resource.get");
-        methods.Add("layout.files"); methods.Add("layout.open"); methods.Add("layout.current_file");
-        methods.Add("layout.list"); methods.Add("layout.add"); methods.Add("layout.insert"); methods.Add("layout.duplicate"); methods.Add("layout.rename"); methods.Add("layout.remove");
-        methods.Add("layout.set_current"); methods.Add("layout.set_size");
-        methods.Add("layout.items"); methods.Add("layout.item.get"); methods.Add("layout.item.add"); methods.Add("layout.item.remove");
-        methods.Add("layout.item.set_rect"); methods.Add("layout.item.set_var");
-        methods.Add("layout.item.properties"); methods.Add("layout.item.set_property");
-        methods.Add("layout.classes"); methods.Add("layout.save");
+        for(const String& name : AdvertisedMethods()) methods.Add(name);
         ValueMap caps; caps.Add("protocol","jsonrpc-2.0"); caps.Add("supports_batch", false); caps.Add("resources", true); caps.Add("methods", methods);
         return MakeResult(req.id, caps);
     }

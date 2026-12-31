@@ -14,6 +14,7 @@ NAMESPACE_UPP
 
 #include "Types.h"
 #include "Config.h"
+#include "TtyChannel.h"
 #include "Tool.h"
 #include "Todo.h"
 #include "LoopDetection.h"

@@ -31,6 +31,13 @@ static const CommandDef COMMANDS[] = {
 	  { {}, {} }, "/tag", true, 0, true },
 	{ CMD_YOLO, "Toggle YOLO mode", "Agent", "Run tools without asking for permission (the mode line turns red)",
 	  { {}, {} }, "/yolo", false, 0, true },
+	{ CMD_SHELL_APPROVALS, "Shell approvals", "Agent", "Ask before shell/file commands run -- saved as the default for new threads (on = confirm mode)",
+	  { {}, {} }, "/approvals", false, 0, true },
+	// Seppo, 2026-12-30: bridge a serial console into the thread as its "tty" tool -- a unix
+	// socket ("/home/sblo/freebsd-serial.sock") or a char device; empty detaches. The enable
+	// popup reminds the socat/screen command for using it by hand from another terminal.
+	{ CMD_TTY_ATTACH, "TTY attach", "Agent", "Bridge a serial console (unix socket or /dev/tty* device) into this thread as its tty tool; empty clears it",
+	  { {}, {} }, "/tty", true, 0, true },
 	{ CMD_MODE, "Cycle the agent mode", "Agent", "Code, Ask, Debug, Orchestrator, Plan",
 	  { { K_TAB, "tab", CW_THREAD }, {} }, nullptr, false, CN_COMPOSER, true },
 	{ CMD_SHELL, "Shell mode", "Agent", "Run a command in the workspace (empty input)",
@@ -336,7 +343,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
@@ -355,7 +362,7 @@ bool RunCommandTests()
 		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
-		"#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|-|"
+		"#Agent|Toggle YOLO mode|Shell approvals|TTY attach|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|-|"
 		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e, ctrl+e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
@@ -371,7 +378,7 @@ bool RunCommandTests()
 	                    "noctium: no mode, shell, block, sessions picker, memory/tasks or browse commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
 	// ("mode" reaches "Browse memory" through the subsequence rule -- m..o..d..e in its text.)
-	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Toggle YOLO mode|Cycle the agent mode [tab]|Shell mode [!]|Browse memory"),
+	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Toggle YOLO mode|Shell approvals|Cycle the agent mode [tab]|Shell mode [!]|Browse memory"),
 	                    "\"mode\": " + PaletteShape(thread, "mode"));
 	ok &= CommandExpect(PickerMatches(thread, "rnm").GetCount() > 1 && thread.items[PickerMatches(thread, "rnm")[0]].value == CMD_RENAME,
 	                    "\"rnm\" (letters in order, not adjacent): Rename first");

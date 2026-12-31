@@ -2,6 +2,10 @@
 #include "ThreadList.h"
 #include "StartFlow.h"
 
+#ifdef PLATFORM_POSIX
+#include <sys/stat.h>
+#endif
+
 namespace Upp {
 
 const char *THREAD_VIEW_HELP = "thread-view";
@@ -113,6 +117,63 @@ String ComposerIdleHint()
 {
 	const String& hint = ActiveTheme().ask_hint;
 	return hint.IsEmpty() ? String("What can I help with?") : hint;
+}
+
+String SuggestedReplyFromText(const String& text)
+{
+	// Only the tail carries the closing directive; scanning it keeps long answers cheap.
+	const String tail = text.GetCount() > 1200 ? text.Right(1200) : text;
+	String lower = ToLower(tail);
+	static const char *const VERBS[] = { "reply", "respond", "answer", "say", "type", "send", "write" };
+	String best;
+	int best_at = -1; // the newest parsable directive wins
+	for(const char *verb : VERBS) {
+		int at = 0;
+		while((at = lower.Find(verb, at)) >= 0) {
+			at += strlen(verb);
+			// Padding between verb and quote: spaces, punctuation and markdown noise only --
+			// but never the quote itself, which is where the suggestion starts.
+			int i = at;
+			auto skip_pad = [&]() {
+				while(i < lower.GetCount()) {
+					char c = lower[i];
+					if(IsAlNum(c) || c == '_' || c == '"' || c == '\'' || c == '`')
+						break;
+					i++;
+				}
+			};
+			skip_pad();
+			// One connective ("with", "back") may sit in between; anything else voids the hit.
+			if(i < lower.GetCount() && (IsAlNum(lower[i]) || lower[i] == '_')) {
+				int w0 = i;
+				while(i < lower.GetCount() && (IsAlNum(lower[i]) || lower[i] == '_'))
+					i++;
+				String word = lower.Mid(w0, i - w0);
+				if(word != "with" && word != "back")
+					continue;
+				skip_pad();
+			}
+			if(i >= lower.GetCount())
+				continue;
+			char q = lower[i];
+			if(q != '"' && q != '\'' && q != '`')
+				continue;
+			int close = tail.Find(q, i + 1);
+			if(close < 0)
+				continue;
+			String inner = TrimBoth(tail.Mid(i + 1, close - i - 1));
+			bool multiline = false;
+			for(int k = 0; k < inner.GetCount(); k++)
+				if(inner[k] == '\n') { multiline = true; break; }
+			if(inner.IsEmpty() || multiline || inner.GetCount() > 80)
+				continue;
+			if(at > best_at) {
+				best_at = at;
+				best = inner;
+			}
+		}
+	}
+	return best;
 }
 
 String InputBarRight(bool running, int64 turn_secs, const TurnProgress& progress, int max_steps)
@@ -345,6 +406,40 @@ PopupSpec TagThreadSpec(const String& name, const String& current)
 	return s;
 }
 
+PopupSpec TtyAttachSpec(const String& name, const String& current)
+{
+	// The serial console of a thread (Seppo, 2026-12-30): an input box pre-filled with its
+	// endpoint; an empty one detaches, as the project tag's does.
+	PopupSpec s = MoveFolderSpec();
+	s.id = "tty-attach";
+	s.message = "Serial tty for \"" + name + "\" -- unix socket or device path (empty clears it, ESC cancels):";
+	s.initial = current;
+	return s;
+}
+
+PopupSpec TtyReminderSpec(const String& endpoint)
+{
+	// Seppo's rule for the feature: after attaching, remind the exact command that reaches the
+	// same tty by hand from another terminal -- socat for sockets, screen/picocom for devices.
+	String howto;
+#ifdef PLATFORM_POSIX
+	struct stat st;
+	if(::stat(~endpoint, &st) == 0 && S_ISSOCK(st.st_mode))
+		howto = Format("    socat UNIX-CONNECT:%s STDIO", ~endpoint);
+	else
+		howto = Format("    screen %s 115200   (or picocom / minicom)", ~endpoint);
+#else
+	howto = "    socat UNIX-CONNECT:" + endpoint + " STDIO";
+#endif
+	PopupSpec s;
+	s.id = "tty-reminder";
+	s.message = "The agent can now read and write this tty (its \"tty\" tool).\n"
+	            "To use the same tty yourself from another terminal:\n\n" + howto + "\n\n"
+	            "Disconnect it any time with ctrl+p -> TTY attach (clear the path).";
+	s.rows << "OK";
+	return s;
+}
+
 PopupSpec ThreadErrorSpec(const String& text)
 {
 	// Long messages wrap at 96 cells, as noctium's error box (150345.841).
@@ -471,6 +566,17 @@ bool RunThreadViewTests()
 		SelectTheme("noctium");
 		ok &= ViewExpect(hint && ComposerIdleHint() == "What can I help with?",
 		                 "the theme's ask_hint is the composer's idle hint; kilo's bar stays empty");
+	}
+	{
+		// The ghost-hint suggestion (Seppo 2026-12-30): the newest quoted reply directive in
+		// the answer tail becomes the invite an answered thread shows; anything else stays empty.
+		bool s1 = SuggestedReplyFromText("Everything is committed. Please reply \"LGTM\" so I can push.") == "LGTM";
+		bool s2 = SuggestedReplyFromText("When you are ready, type `continue` to resume the mission.") == "continue";
+		bool s3 = SuggestedReplyFromText("First say \"A\" now; later, reply 'B' when done.") == "B"; // newest wins
+		bool s4 = SuggestedReplyFromText("I fixed the scanner; nothing needed from you.") == "";
+		bool s5 = SuggestedReplyFromText("Answer with:\n- yes\n- no") == ""; // lists are not directives
+		ok &= ViewExpect(s1 && s2 && s3 && s4 && s5,
+		                 "the reply suggestion pulls the newest quoted directive out of the answer tail");
 	}
 	c.Get(a2).reasoning = "\n  First step: list files.\nSecond line";
 	p = ConversationProgress(c, true);

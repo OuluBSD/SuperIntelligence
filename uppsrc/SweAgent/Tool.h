@@ -49,6 +49,38 @@ public:
 };
 typedef ShellTool BashTool;
 
+// Serial/console bridge (Seppo, 2026-12-30): reads from and writes to the session's attached
+// tty -- a UNIX socket ("/home/sblo/freebsd-serial.sock") or a character device (/dev/tty*).
+// The TtyChannel belongs to the runtime session (one per AgentSessionInfo::tty_endpoint);
+// until an endpoint is attached (ctrl+p -> "TTY attach", /tty, or --tty at launch) calls get
+// a plain "not attached" result instead of failing obscurely. Approval-gated like shell.
+class TtyTool : public Tool {
+public:
+	TtyChannel* channel = nullptr; // owned by the runtime session; set at registration
+	virtual String GetName() const override { return "tty"; }
+	virtual Vector<String> GetAliases() const override;
+	virtual bool NeedsApproval() const override { return true; }
+	virtual String GetDescription() const override;
+	virtual ValueMap GetParametersSchema() const override;
+	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+};
+
+// The operator questionnaire (Seppo 2026-12-30): the model asks through this tool instead of
+// writing choice lists into its reply. on_ask is installed by the session runtime at
+// registration -- it publishes the question to the operator channel and blocks until an answer
+// arrives (or the session stops), returning that answer verbatim as the observation. Empty = no
+// operator channel attached; every call then reports that. Not approval-gated: answering IS
+// the interaction.
+class AskQuestionTool : public Tool {
+public:
+	Function<String(const String& text, const Vector<String>& options)> on_ask;
+	virtual String GetName() const override { return "ask_question"; }
+	virtual Vector<String> GetAliases() const override;
+	virtual String GetDescription() const override;
+	virtual ValueMap GetParametersSchema() const override;
+	virtual Value Execute(const ValueMap& args, const String& workspace_dir) const override;
+};
+
 // OpenRouter file_read tool (alias: view)
 class FileReadTool : public Tool {
 public:

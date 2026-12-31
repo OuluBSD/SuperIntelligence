@@ -37,6 +37,113 @@ static String ResolveReadPath(const String& workspace_dir, const String& path) {
 }
 
 // -----------------------------------------------------------------------------
+// TtyTool
+// -----------------------------------------------------------------------------
+Vector<String> TtyTool::GetAliases() const {
+	Vector<String> a;
+	a.Add("serial");
+	a.Add("console");
+	return a;
+}
+
+String TtyTool::GetDescription() const {
+	return "Read from and write to the serial console (tty) attached to this thread -- a unix socket "
+	       "or a serial device. Send text verbatim (include \\n when the console needs Enter), then "
+	       "the output received during the wait window comes back as the result. Read-only polls: "
+	       "omit \"send\". The attachment is managed by the user (ctrl+p -> TTY attach); while no "
+	       "tty is attached every call reports that.";
+}
+
+ValueMap TtyTool::GetParametersSchema() const {
+	ValueMap properties;
+	properties.Add("send", SweAgentStringParam("Text to write to the tty, verbatim; include \\n if Enter is needed."));
+	properties.Add("wait_ms", SweAgentNumberParam("Milliseconds to wait for console output before returning (default 1500, max 15000)."));
+	ValueArray required;
+	return SweAgentToolJsonSchema(properties, required);
+}
+
+Value TtyTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+	if(!channel || channel->GetEndpoint().IsEmpty())
+		return String("Error: no tty is attached to this thread. Attach one with ctrl+p -> \"TTY attach\" "
+		              "(or launch SweAgentTui with --tty <endpoint>).");
+	String send = AsString(args["send"]);
+	// Absent-or-null must not depend on one null idiom: anything unparsable keeps the default.
+	int wait_ms = 1500;
+	Value wait_arg = args["wait_ms"];
+	if(!wait_arg.Is<void>()) {
+		int parsed = ScanInt(AsString(wait_arg));
+		if(parsed > 0)
+			wait_ms = Clamp(parsed, 0, 15000);
+	}
+	String error;
+	if(!send.IsEmpty() && !channel->Write(send, error))
+		return "Error: tty write failed: " + error;
+	String out = channel->Drain(wait_ms);
+	if(out.IsEmpty())
+		out = "(no tty output)";
+	if(send.IsEmpty())
+		out = "tty output: " + out; // a poll reads better labeled than bare
+	return out;
+}
+
+// -----------------------------------------------------------------------------
+// AskQuestionTool
+// -----------------------------------------------------------------------------
+Vector<String> AskQuestionTool::GetAliases() const {
+	Vector<String> a;
+	a.Add("ask");
+	a.Add("question");
+	return a;
+}
+
+String AskQuestionTool::GetDescription() const {
+	return "Ask the operator a question and receive their answer as this tool's result. Whenever you "
+	       "need a decision, a confirmation or any input from the human, call this tool INSTEAD of "
+	       "writing choices into your reply text. Put the question in \"question\" (phrased as it "
+	       "should appear to the operator) and, when there are discrete choices, one option per line "
+	       "in \"options\" (short values, up to 12; omit it for a purely free-form question). The "
+	       "operator picks an option, types a custom answer, or defers the question; the selection "
+	       "comes back here verbatim. One question can wait at a time.";
+}
+
+ValueMap AskQuestionTool::GetParametersSchema() const {
+	ValueMap properties;
+	properties.Add("question", SweAgentStringParam("The question for the operator, phrased as it should appear in the questionnaire."));
+	properties.Add("options", SweAgentStringParam("Selectable answers, one per line (2-12 short values). Omit for free-form input only."));
+	ValueArray required;
+	required.Add("question");
+	return SweAgentToolJsonSchema(properties, required);
+}
+
+// The staged Core Split silently yields empty vectors in this tree -- hand-roll the line scan.
+static Vector<String> OptionLines(const String& text) {
+	Vector<String> lines;
+	int start = 0;
+	for(int i = 0; i <= text.GetCount(); i++) {
+		if(i == text.GetCount() || text[i] == '\n') {
+			String line = TrimBoth(text.Mid(start, i - start));
+			if(!line.IsEmpty() && lines.GetCount() < 12)
+				lines.Add(line);
+			start = i + 1;
+		}
+	}
+	return lines;
+}
+
+Value AskQuestionTool::Execute(const ValueMap& args, const String& workspace_dir) const {
+	String text = args["question"];
+	if(text.IsEmpty())
+		text = args["text"];
+	if(TrimBoth(text).IsEmpty())
+		return String("Error: missing required parameter 'question'.");
+	// Copied out of the member so the const Execute may invoke it.
+	Function<String(const String&, const Vector<String>&)> raise = on_ask;
+	if(!raise)
+		return String("Error: this session has no operator channel for questions.");
+	return raise(text, OptionLines(IsNull(args["options"]) ? String() : AsString(args["options"])));
+}
+
+// -----------------------------------------------------------------------------
 // ShellTool
 // -----------------------------------------------------------------------------
 Vector<String> ShellTool::GetAliases() const {

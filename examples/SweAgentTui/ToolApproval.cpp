@@ -3,6 +3,11 @@
 #ifdef PLATFORM_POSIX
 #include <arpa/inet.h>
 #include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
+#include <unistd.h>
+#include <cstring>
 #endif
 #include <thread>
 
@@ -73,6 +78,104 @@ bool AskToolApproval(AgentSessionRuntime& runtime, const String& session_id, con
 	return true;
 }
 
+// --- The operator questionnaire (Seppo 2026-12-30) ---------------------------------------
+
+static const char QUESTIONNAIRE_ID[] = "questionnaire";
+static const char CUSTOM_ANSWER_ROW[] = "Type a custom answer";
+
+// Word-wraps the model's question to the box content width, keeping its paragraph breaks.
+static Vector<String> WrapQuestionLines(const String& text, int width)
+{
+	Vector<String> out;
+	for(const String& para : Split(text, '\n', false)) {
+		String trimmed = TrimBoth(para);
+		if(trimmed.IsEmpty()) {
+			out.Add(String());
+			continue;
+		}
+		String line;
+		for(const String& word : Split(trimmed, ' ', false)) {
+			if(word.IsEmpty())
+				continue;
+			if(line.IsEmpty())
+				line = word;
+			else if(line.GetCount() + 1 + word.GetCount() <= width)
+				line << " " << word;
+			else {
+				out.Add(line);
+				line = word;
+			}
+		}
+		while(line.GetCount() > width) { // one very long word: hard-split it
+			out.Add(line.Left(width));
+			line = line.Mid(width);
+		}
+		out.Add(line);
+	}
+	return out;
+}
+
+PopupSpec QuestionnaireSpec(const AgentQuestion& question, const String& thread)
+{
+	enum { WIDTH = 84 };
+	PopupSpec s;
+	s.id = QUESTIONNAIRE_ID;
+	StringBuffer msg;
+	Vector<String> lines = WrapQuestionLines(question.text, WIDTH);
+	for(int i = 0; i < lines.GetCount(); i++) {
+		if(i)
+			msg << "\n";
+		msg << PrintableLine(lines[i]);
+	}
+	if(!thread.IsEmpty())
+		msg << "\n\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH);
+	s.message = String(msg);
+	int start = 0;
+	for(int i = 0; i <= question.options.GetCount(); i++) {
+		if(i == question.options.GetCount() || question.options[i] == '\n') {
+			String line = TrimBoth(question.options.Mid(start, i - start));
+			if(!line.IsEmpty())
+				s.rows.Add(PrintableLine(ClipCells(line, WIDTH - 4)));
+			start = i + 1;
+		}
+	}
+	if(!s.rows.IsEmpty())
+		s.rows.Add(CUSTOM_ANSWER_ROW);
+	s.tall = s.rows.GetCount() > 8;
+	s.min_width = 56;
+	return s;
+}
+
+bool AskQuestionnaire(AgentSessionRuntime& runtime, const String& session_id, const String& thread, PopupRunner run)
+{
+	AgentQuestion question;
+	if(!runtime.GetPendingQuestion(session_id, question))
+		return false;
+	PopupSpec list = QuestionnaireSpec(question, thread);
+	if(!list.rows.IsEmpty()) {
+		PopupResult r = run(list);
+		if(r.choice < 0)
+			return false; // ESC defers; the question keeps waiting for a later attempt
+		if(r.choice < list.rows.GetCount() - 1) {
+			String error;
+			return runtime.AnswerQuestion(session_id, list.rows[r.choice], error);
+		}
+	}
+	// Free-form question, or the custom row was picked: an editable answer under the question.
+	PopupSpec typed = list;
+	typed.rows.Clear();
+	typed.input = true;
+	typed.masked = false;
+	PopupResult t = run(typed);
+	if(t.choice < 0)
+		return false;
+	String answer = TrimBoth(t.input);
+	if(answer.IsEmpty())
+		return false; // submitted without typing reads as a deferral too
+	String error; // the session may have stopped meanwhile: nothing to answer then
+	return runtime.AnswerQuestion(session_id, answer, error);
+}
+
 String ClipToolResult(const String& text, int max_lines)
 {
 	Vector<String> lines = Split(text, '\n', false);
@@ -135,6 +238,7 @@ class ScriptProvider : public LlmProvider {
 public:
 	Vector<ChatMessage> script;
 	std::atomic<int> calls{0};
+	void Reset() { calls = 0; } // a restored runtime gets a fresh provider like a new process
 	bool ChatCompletion(const Vector<ChatMessage>&, const Vector<Tool*>&, const String&, ChatMessage& r) override {
 		int i = calls++;
 		if(i >= script.GetCount())
@@ -165,6 +269,38 @@ ChatMessage Text(const String& text)
 	ChatMessage m;
 	m.role = MessageRole::ASSISTANT;
 	m.content = text;
+	return m;
+}
+
+// An "ask_question" call of the scripted provider: raises the questionnaire; the test answers
+// it through AnswerQuestion while the worker parks on the raise.
+ChatMessage AskCall(const String& id, const String& question, const String& options)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall& tc = m.tool_calls.Add();
+	tc.id = id;
+	tc.name = "ask_question";
+	ValueMap args;
+	args.Add("question", question);
+	if(!options.IsEmpty())
+		args.Add("options", options);
+	tc.arguments = AsJSON(Value(args));
+	return m;
+}
+
+// A "tty" tool call of the scripted provider: write `send` to the attached console, then read
+// the wait window's output back as the tool result.
+ChatMessage TtyCall(const String& id, const String& send)
+{
+	ChatMessage m;
+	m.role = MessageRole::ASSISTANT;
+	ToolCall& tc = m.tool_calls.Add();
+	tc.id = id;
+	tc.name = "tty";
+	ValueMap args;
+	args.Add("send", send);
+	tc.arguments = AsJSON(Value(args));
 	return m;
 }
 
@@ -313,6 +449,15 @@ bool WaitApproval(AgentSessionRuntime& runtime, const String& id)
 	return false;
 }
 
+bool WaitQuestion(AgentSessionRuntime& runtime, const String& id)
+{
+	AgentQuestion q;
+	for(int64 end = msecs() + 10000; msecs() < end; Sleep(2))
+		if(runtime.GetPendingQuestion(id, q))
+			return true;
+	return false;
+}
+
 bool WaitStatus(AgentSessionRuntime& runtime, const String& id, const char *status)
 {
 	AgentSessionInfo info;
@@ -346,6 +491,71 @@ struct Answers {
 		};
 	}
 };
+
+#ifdef PLATFORM_POSIX
+// A unix-domain echo console for the tty tests: every byte read from an accepted connection
+// goes straight back to it, so a written "AT" comes back as the tool result.
+struct UnixEchoServer {
+	String path;
+	int listen_fd = -1;
+	std::thread thread;
+	std::atomic<bool> stop{false};
+	bool Start(const String& p) {
+		path = p;
+		::unlink(p);
+		listen_fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+		if(listen_fd < 0)
+			return false;
+		struct sockaddr_un addr;
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		::strncpy(addr.sun_path, ~path, sizeof(addr.sun_path) - 1);
+		if(::bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ||
+		   ::listen(listen_fd, 4) < 0) {
+			::close(listen_fd);
+			listen_fd = -1;
+			return false;
+		}
+		thread = std::thread([this] { Loop(); });
+		return true;
+	}
+	void Loop() {
+		while(!stop.load()) {
+			struct pollfd pfd = { listen_fd, POLLIN, 0 };
+			if(::poll(&pfd, 1, 100) <= 0)
+				continue;
+			int c = ::accept(listen_fd, nullptr, nullptr);
+			if(c < 0)
+				continue;
+			char buf[512];
+			for(;;) {
+				ssize_t n = ::read(c, buf, sizeof(buf));
+				if(n <= 0)
+					break;
+				ssize_t off = 0;
+				while(off < n) {
+					ssize_t w = ::write(c, buf + off, (size_t)(n - off));
+					if(w <= 0)
+						break;
+					off += w;
+				}
+			}
+			::close(c);
+		}
+	}
+	void Stop() {
+		stop = true;
+		if(thread.joinable())
+			thread.join();
+		if(listen_fd >= 0) {
+			::close(listen_fd);
+			listen_fd = -1;
+		}
+		if(!path.IsEmpty())
+			::unlink(~path);
+	}
+};
+#endif
 
 }
 
@@ -411,8 +621,10 @@ bool RunToolTests()
 	providers.Add("Deny").script << ShellCall("d1", "printf x > denied.txt") << Text("ok, not run");
 	providers.Add("Esc").script << ShellCall("e1", "printf x > esc.txt") << Text("ok, not run");
 	providers.Add("Once").script << ShellCall("o1", "printf approved") << Text("ran");
-	providers.Add("Session").script << ShellCall("s1", "printf 1 > s1.txt") << ShellCall("s2", "printf 2 > s2.txt") << Text("both");
+	providers.Add("Session").script << ShellCall("s1", "printf 1 > s1.txt") << ShellCall("s2", "printf 2 > s2.txt")
+	                                << ShellCall("s3", "printf 3 > s3.txt") << Text("all three");
 	providers.Add("Yolo").script << ShellCall("y1", "printf y > yolo.txt") << Text("ran");
+	String kept_sid; // the remember-approval session, checked again after a runtime restart below
 	{
 		AgentSessionRuntime runtime(AppendFileName(home, "catalog.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
 			return &providers.Get(info.name);
@@ -444,6 +656,10 @@ bool RunToolTests()
 		             AskToolApproval(runtime, id, "Session", answers.Runner()) && WaitStatus(runtime, id, "ready") &&
 		             FileExists(AppendFileName(work, "s1.txt")) && FileExists(AppendFileName(work, "s2.txt")) &&
 		             answers.shown.GetCount() == shown + 1, "don't ask again: the second shell call runs without a popup");
+		AgentSessionInfo remembered;
+		ok &= ToolExpect(runtime.GetInfo(id, remembered) && FindIndex(remembered.approved_tools, String("shell")) >= 0,
+		             "the remembered approval is stored with the session (survives resume/restart)");
+		kept_sid = id;
 		AgentConfig yolo = config;
 		yolo.mode = "yolo"; // Security: Require approvals [off]
 		std::atomic<int> requests{0};
@@ -453,6 +669,249 @@ bool RunToolTests()
 		             "yolo: the command runs without asking");
 		runtime.Shutdown();
 	}
+	{
+		// The questionnaire (Seppo 2026-12-30): a scripted ask_question call parks the worker
+		// on the operator channel; the pending view shows question and options; each delivered
+		// answer becomes the tool result verbatim and the turn finishes.
+		AskQuestionTool alone;
+		ValueMap qa;
+		qa.Add("question", String("hi"));
+		ok &= ToolExpect(AsString(alone.Execute(qa, work)).Find("no operator channel") >= 0,
+		                 "an unattached ask tool reports the missing operator channel");
+		ValueMap qb;
+		qb.Add("options", String("a\nb"));
+		ok &= ToolExpect(AsString(alone.Execute(qb, work)).Find("missing required parameter") >= 0,
+		                 "the question parameter is required");
+
+		ArrayMap<String, ScriptProvider> q_providers;
+		q_providers.Add("Q").script << AskCall("q1", "Which ethernet driver stays?", "igc0\nvtnet0")
+		                            << AskCall("q2", "Free-form follow-up?", "") << Text("both noted");
+		AgentSessionRuntime q_runtime(AppendFileName(home, "catalog-q.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &q_providers.Get(info.name);
+		}, AgentSessionToolPolicy::STANDARD_TOOLS, AgentSessionTextStreamPolicy::NON_STREAMING);
+		String qid, qerror;
+		AgentConfig q_config = config;
+		ok &= ToolExpect(q_runtime.Create("Q", q_config, qid, qerror) && q_runtime.Send(qid, "decide", qerror),
+		                 "the question session starts");
+		bool raised = WaitQuestion(q_runtime, qid);
+		AgentQuestion shown;
+		q_runtime.GetPendingQuestion(qid, shown);
+		ok &= ToolExpect(raised && shown.text == "Which ethernet driver stays?" &&
+		                 shown.options == "igc0\nvtnet0" && !shown.request_id.IsEmpty() &&
+		                 shown.session_id == qid, "the wait shows the model's question and its options");
+		String noq_error;
+		ok &= ToolExpect(q_runtime.AnswerQuestion(qid, "vtnet0", qerror),
+		                 "the first answer is accepted");
+		bool raised2 = WaitQuestion(q_runtime, qid);
+		AgentQuestion shown2;
+		q_runtime.GetPendingQuestion(qid, shown2);
+		ok &= ToolExpect(raised2 && shown2.text == "Free-form follow-up?" && shown2.options.IsEmpty(),
+		                 "the second ask arrives free-form, with no options");
+		ok &= ToolExpect(q_runtime.AnswerQuestion(qid, "maybe later", qerror) &&
+		             WaitStatus(q_runtime, qid, "ready") &&
+		             LastOf(q_runtime, qid, "tool") == "maybe later" &&
+		             LastOf(q_runtime, qid, "assistant") == "both noted",
+		             "each answer is delivered verbatim and the turn completes");
+		ok &= ToolExpect(!q_runtime.AnswerQuestion(qid, "x", noq_error) && noq_error.Find("no question") >= 0,
+	                 "answering with nothing waiting reports plainly");
+
+		// The spec itself: wrapped question, thread line, one row per option plus the custom row.
+		AgentQuestion qg;
+		qg.session_id = "s"; qg.request_id = "ask-1";
+		qg.text = "Which ethernet driver stays?";
+		qg.options = "igc0\nvtnet0\nSomething else";
+		PopupSpec qs = QuestionnaireSpec(qg, "eth-test");
+		ok &= ToolExpect(qs.id == QUESTIONNAIRE_ID && qs.message.Find("Which ethernet driver stays?") >= 0 &&
+		                 qs.message.Find("Thread: eth-test") >= 0 && qs.rows.GetCount() == 4 &&
+		                 qs.rows[0] == "igc0" && qs.rows[2] == "Something else" &&
+		                 qs.rows[3] == CUSTOM_ANSWER_ROW && !qs.input,
+		                 "the questionnaire lists the question, the options and the custom row");
+
+		// The popup flows on live sessions of the same runtime: pick, custom detour, ESC defer.
+		q_providers.Add("Q2").script << AskCall("q3", "Proceed with igc0?", "yes\nno") << Text("proceeding");
+		String uid, uerror;
+		ok &= ToolExpect(q_runtime.Create("Q2", q_config, uid, uerror) && q_runtime.Send(uid, "go", uerror) &&
+		             WaitQuestion(q_runtime, uid), "the popup session parks on its question");
+		Vector<int> picks;
+		Vector<String> typed_inputs;
+		Array<PopupSpec> shown_pops;
+		PopupRunner poprun = [&](const PopupSpec& spec) {
+			shown_pops.Add(spec);
+			PopupResult r;
+			r.choice = picks.GetCount() ? picks[0] : -1;
+			if(picks.GetCount())
+				picks.Remove(0);
+			if(spec.input && typed_inputs.GetCount()) { // only input phases carry typed text
+				r.input = typed_inputs[0];
+				typed_inputs.Remove(0);
+			}
+			return r;
+		};
+		picks.Add(1); // "no" is row 1
+		ok &= ToolExpect(AskQuestionnaire(q_runtime, uid, "Q2", poprun) &&
+		             shown_pops.GetCount() == 1 && shown_pops.Top().message.Find("Proceed with igc0?") >= 0 &&
+		             WaitStatus(q_runtime, uid, "ready") && LastOf(q_runtime, uid, "tool") == "no" &&
+		             LastOf(q_runtime, uid, "assistant") == "proceeding",
+		             "picking an option answers the question and finishes the turn");
+		q_providers.Add("Q3").script << AskCall("q4", "Driver swap now?", "igc0\nvtnet0") << Text("noted");
+		String wid, werror;
+		int shown_before = shown_pops.GetCount();
+		ok &= ToolExpect(q_runtime.Create("Q3", q_config, wid, werror) && q_runtime.Send(wid, "go", werror) &&
+		             WaitQuestion(q_runtime, wid), "the custom-detour session parks");
+		picks.Add(2);              // the custom row (rows: igc0, vtnet0, custom)
+		picks.Add(0);              // the input phase accepts with its single row
+		typed_inputs.Add("vtnet until reboot");
+		bool answered_q3 = AskQuestionnaire(q_runtime, wid, "Q3", poprun);
+		ok &= ToolExpect(answered_q3 && shown_pops.GetCount() == shown_before + 2 &&
+		                 shown_pops.Top().input && !shown_pops.Top().masked,
+		                 Format("the custom row opens an editable answer (answered=%d shown=%d/%d)",
+		                        answered_q3, shown_pops.GetCount(), shown_before + 2));
+		ok &= ToolExpect(WaitStatus(q_runtime, wid, "ready") &&
+		                 LastOf(q_runtime, wid, "tool") == "vtnet until reboot",
+		                 "the typed answer is delivered and the turn finishes");
+		q_providers.Add("Q4").script << AskCall("q5", "Defer me?", "a\nb") << Text("resumed");
+		String did, derror;
+		ok &= ToolExpect(q_runtime.Create("Q4", q_config, did, derror) && q_runtime.Send(did, "go", derror) &&
+		             WaitQuestion(q_runtime, did), "the deferring session parks");
+		picks.Add(-1); // ESC
+		AgentQuestion still_there;
+		String derr;
+		ok &= ToolExpect(!AskQuestionnaire(q_runtime, did, "Q4", poprun) &&
+		             q_runtime.GetPendingQuestion(did, still_there),
+		             "ESC defers without answering, and the question keeps waiting");
+		ok &= ToolExpect(q_runtime.AnswerQuestion(did, "a", derr) && WaitStatus(q_runtime, did, "ready"),
+		             "the deferred question is answered through the normal path afterwards");
+		q_runtime.Shutdown();
+	}
+	{
+		// A pause mid-question voids the wait instead of hanging the worker (the same release
+		// path approvals ride: cancel_requested wakes the condition variable).
+		ArrayMap<String, ScriptProvider> c_providers;
+		c_providers.Add("C").script << AskCall("c1", "Abort question?", "yes\nno") << Text("never runs");
+		AgentSessionRuntime c_runtime(AppendFileName(home, "catalog-c.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &c_providers.Get(info.name);
+		}, AgentSessionToolPolicy::STANDARD_TOOLS, AgentSessionTextStreamPolicy::NON_STREAMING);
+		String cid, cerror;
+		AgentConfig c_config = config;
+		ok &= ToolExpect(c_runtime.Create("C", c_config, cid, cerror) && c_runtime.Send(cid, "decide", cerror),
+		                 "the aborting session starts");
+		bool raised = false;
+		AgentQuestion shown;
+		for(int i = 0; i < 300 && !raised; i++) {
+			Sleep(50);
+			raised = c_runtime.GetPendingQuestion(cid, shown);
+		}
+		ok &= ToolExpect(raised, "the aborting session raises its question");
+		String perr;
+		bool paused = c_runtime.Pause(cid, perr);
+		bool left_running = false;
+		for(int i = 0; i < 200; i++) { // up to ~10 s for the worker to unwind
+			Sleep(50);
+			AgentSessionInfo info;
+			if(c_runtime.GetInfo(cid, info) && info.status != "running" && info.status != "queued")
+				break;
+			left_running = i == 199;
+		}
+		AgentSessionInfo after;
+		ok &= ToolExpect(paused && !left_running && c_runtime.GetInfo(cid, after) &&
+		             after.status != "running" && after.status != "queued" &&
+		             !c_runtime.GetPendingQuestion(cid, shown),
+		             Format("pause unwinds the waiting question (status %s)", ~after.status));
+		c_runtime.Shutdown();
+	}
+	{
+		// A fresh runtime over the same catalog (daemon restart, resume after reboot): the
+		// remembered approval must suppress the prompt without anyone deciding again.
+		AgentSessionRuntime runtime(AppendFileName(home, "catalog.json"), [&](const AgentSessionInfo& info) -> LlmProvider* {
+			return &providers.Get(info.name);
+		}, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String error;
+		providers.Get("Session").Reset();
+		AgentSessionInfo rinfo;
+		bool got = runtime.GetInfo(kept_sid, rinfo);
+		// A restored session comes back stopped/paused like any recovered thread; sending
+		// into it means "resume and run" (the TUI's rule), so wake it before the check.
+		if(got && rinfo.status != "running" && rinfo.status != "queued") {
+			String rerr;
+			runtime.Resume(kept_sid, true, rerr);
+		}
+		// If the gate forgot the decision it would park on a fresh approval instead of
+		// reaching "ready", so the status alone proves silence.
+		ok &= ToolExpect(got && runtime.Send(kept_sid, "run once more", error) && WaitStatus(runtime, kept_sid, "ready") &&
+		             FileExists(AppendFileName(work, "s3.txt")),
+		             Format("restart: the remembered tool runs silently from the restored session (status was %s)",
+		                    got ? AsString(rinfo.status) : "?"));
+		AgentSessionInfo restored;
+		ok &= ToolExpect(runtime.GetInfo(kept_sid, restored) &&
+		             FindIndex(restored.approved_tools, String("shell")) >= 0,
+		             "restart: the restored session still carries its remembered approvals");
+		runtime.Shutdown();
+	}
+
+#ifdef PLATFORM_POSIX
+	{
+		// The tty bridge (Seppo, 2026-12-30): channel-level round trip first, then the whole
+		// path through Create/Send/approval with a scripted "tty" call against an echo console.
+		String sock = AppendFileName(home, "tty-echo.sock");
+		TtyChannel direct;
+		String terr;
+		UnixEchoServer echo;
+		ok &= ToolExpect(echo.Start(sock), "the echo console listens on a unix socket");
+		ok &= ToolExpect(direct.Open(sock, terr), Format("the channel connects (%s)", ~terr));
+		bool wrote = direct.Write("ping\n", terr);
+		String echoed = direct.Drain(1500);
+		ok &= ToolExpect(wrote && echoed.Find("ping") >= 0,
+		                 Format("the write reaches the console and the echo comes back (%s)", ClipToolResult(echoed, 2)));
+		direct.Close();
+		ok &= ToolExpect(direct.GetEndpoint().IsEmpty(), "closing detaches the channel");
+
+		AgentConfig tty_config = config;
+		tty_config.tty_endpoint = sock;
+		ArrayMap<String, ScriptProvider> tty_providers;
+		tty_providers.Add("Tty").script << TtyCall("t1", "AT\r") << Text("console ok");
+		AgentSessionRuntime tty_runtime(AppendFileName(home, "tty-catalog.json"),
+		                            [&](const AgentSessionInfo& info) -> LlmProvider* {
+			                            return &tty_providers.Get(info.name);
+		                            }, AgentSessionToolPolicy::APPROVED_TOOLS, AgentSessionTextStreamPolicy::TEXT_DELTAS);
+		String tid,terror2;
+		Answers answers;
+		answers.choices << 0;
+		ok &= ToolExpect(tty_runtime.Create("Tty", tty_config, tid, terror2),
+		             "tty: the session creates with its endpoint attached");
+		AgentSessionInfo tinfo;
+		tty_runtime.GetInfo(tid, tinfo);
+		ok &= ToolExpect(tinfo.tty_endpoint == sock, "the created session carries the endpoint");
+		ok &= ToolExpect(tty_runtime.Send(tid, "say AT", terror2) && WaitApproval(tty_runtime, tid),
+		             "tty: the call waits for approval like shell does");
+		ok &= ToolExpect(AskToolApproval(tty_runtime, tid, "Tty", answers.Runner()) &&
+		             answers.shown.GetCount() == 1 && answers.shown[0].message.Find("tty") >= 0,
+		             "tty: the approval popup names the tool");
+		ok &= ToolExpect(WaitStatus(tty_runtime, tid, "ready") &&
+		             LastOf(tty_runtime, tid, "tool").Find("AT") >= 0 &&
+		             LastOf(tty_runtime, tid, "assistant") == "console ok",
+		             "tty: the echoed command is the tool result and the turn finishes");
+		ok &= ToolExpect(tty_runtime.SetTty(tid, String(), terror2), "tty: SetTty(\"\") detaches");
+		tty_runtime.GetInfo(tid, tinfo);
+		ok &= ToolExpect(tinfo.tty_endpoint.IsEmpty(), "tty: the catalog shows the attachment cleared");
+		tty_providers.Get("Tty").Reset();
+		tty_providers.Get("Tty").script.Clear();
+		tty_providers.Get("Tty").script << TtyCall("t2", "AT") << Text("not reached");
+		// Yolo for this phase: the detached call must reach the tool (and its "not attached"
+		// report) without parking on an approval nobody would answer in this probe.
+		ok &= ToolExpect(tty_runtime.SetApprovalMode(tid, "yolo", terror2), "tty: yolo for the detached re-send");
+		ok &= ToolExpect(tty_runtime.Send(tid, "again", terror2) && WaitStatus(tty_runtime, tid, "ready") &&
+		             LastOf(tty_runtime, tid, "tool").Find("no tty is attached") >= 0,
+		             "tty: after detaching the tool reports the missing attachment instead of failing obscurely");
+		// A character device opens too: /dev/null takes writes and never answers.
+		TtyChannel dev;
+		ok &= ToolExpect(dev.Open("/dev/null", terr), "/dev/null opens as a character device");
+		dev.Write("x", terr);
+		ok &= ToolExpect(dev.Drain(300).Find("no tty output") >= 0, "a silent device reports no output");
+		dev.Close();
+		echo.Stop();
+		tty_runtime.Shutdown();
+	}
+#endif
 
 	// The real OpenAiCompatibleProvider against a local fake endpoint.
 	FakeOpenAiServer server;

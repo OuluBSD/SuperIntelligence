@@ -699,6 +699,97 @@ static bool RunFakeSessionTests()
 	return ok;
 }
 
+// F6 interrupt then steer, and the resume-after-quit wall behind it (Seppo's 2026-12-30 unix-user
+// report): a user-typed pending message carries its own approval and must deliver on plain resume,
+// while an external peer message stays held for explicit approval exactly as before.
+static bool RunSteerRecoveryTests()
+{
+	String workspace = NewTestWorkspace();
+	RealizeDirectory(workspace);
+	String catalog = AppendFileName(workspace, "catalog.json");
+	SessionReplayProvider steer_provider("Steer answer"), peer_provider("Peer answer");
+	AgentConfig config;
+	config.workspace_dir = workspace;
+	config.model_name = "fake/model";
+	config.provider_endpoint = "http://127.0.0.1/fake";
+	auto factory = [&](const AgentSessionInfo& info) -> LlmProvider* {
+		return info.name == "Steer" ? &steer_provider : &peer_provider;
+	};
+	String steer_id, peer_id, error;
+	bool ok = true;
+	{
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		ok &= Check(runtime.Create("Steer", config, steer_id, error) &&
+		            runtime.Create("Peer", config, peer_id, error), "steer-recovery: both sessions created");
+		ok &= Check(runtime.Send(steer_id, "first prompt", error) && runtime.Send(peer_id, "peer prompt", error),
+		            "steer-recovery: baseline prompts accepted");
+		AgentSessionInfo info;
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" &&
+			   runtime.GetInfo(peer_id, info) && info.status == "ready") break;
+			Sleep(5);
+		}
+		ok &= Check(runtime.Pause(steer_id, error) && runtime.Pause(peer_id, error),
+		            "steer-recovery: F6-equivalent pause succeeds on both");
+		deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "paused" &&
+			   runtime.GetInfo(peer_id, info) && info.status == "paused") break;
+			Sleep(5);
+		}
+		ok &= Check(info.status == "paused", "steer-recovery: sessions rest paused after interrupt");
+	}
+	{
+		// Leg 1: the reported dead end. A fresh runtime over the same catalog is the
+		// quit-and-relaunch recovery; a user steer typed into it must NOT raise needs_review,
+		// and Resume(approve_pending=false) must deliver it.
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		ok &= Check(runtime.GetInfo(steer_id, info) && info.status == "paused",
+		            "steer-recovery: recovered session rests paused");
+		ok &= Check(runtime.Send(steer_id, "steer while stopped", error), "steer-recovery: steer accepted");
+		ok &= Check(runtime.GetInfo(steer_id, info) && !info.needs_review,
+		            "steer-recovery: a user-typed steer is its own approval after recovery");
+		ok &= Check(runtime.Resume(steer_id, false, error),
+		            "steer-recovery: plain resume delivers the steer (the old wall is gone)");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" && info.pending_messages.IsEmpty()) break;
+			Sleep(5);
+		}
+		Conversation c;
+		ok &= Check(info.status == "ready" && info.pending_messages.IsEmpty() &&
+		            runtime.GetConversation(steer_id, c) && HasConversationText(c, "Steer answer"),
+		            "steer-recovery: the steered turn ran to ready");
+	}
+	{
+		// Leg 2: the guard rail still holds. A peer-agent message into a recovered session is
+		// kept for explicit approval; approve_pending=false refuses, true delivers it.
+		AgentSessionRuntime runtime(catalog, factory, AgentSessionToolPolicy::NO_TOOLS);
+		AgentSessionInfo info;
+		bool waits = false;
+		ok &= Check(runtime.SendFrom(peer_id, steer_id, "peer note", waits, error),
+		            "steer-recovery: peer message queues into the recovered session");
+		ok &= Check(runtime.GetInfo(steer_id, info) && info.needs_review && info.status == "needs review" &&
+		            info.pending_messages.GetCount() == 1 && info.pending_messages.Top().sender == peer_id,
+		            "steer-recovery: an external sender stays held for review");
+		ok &= Check(!runtime.Resume(steer_id, false, error),
+		            "steer-recovery: plain resume refuses while an external message awaits approval");
+		ok &= Check(runtime.Resume(steer_id, true, error),
+		            "steer-recovery: explicit approval delivers the held peer message");
+		int64 deadline = msecs() + 5000;
+		while(msecs() < deadline) {
+			if(runtime.GetInfo(steer_id, info) && info.status == "ready" && info.pending_messages.IsEmpty()) break;
+			Sleep(5);
+		}
+		ok &= Check(info.status == "ready" && info.pending_messages.IsEmpty(),
+		            "steer-recovery: the approved message drains into a completed turn");
+	}
+	DeleteFolderDeep(workspace);
+	return ok;
+}
+
 // DocEdit's one-pixel left border covers a whole terminal cell in TUI.
 // Restore each visible visual line's first character after the base paint.
 // Transcript paragraph styles (TranscriptStyle, TranscriptRole) are in Transcript.h.
@@ -732,6 +823,7 @@ public:
 	// The hint shown dimmed while the pane is empty; empty removes it. Right (the composer's
 	// chord in SessionWindow) writes it into the edit as real text.
 	void GhostHint(const String& hint) { if(ghost_ != hint) { ghost_ = hint; Refresh(); } }
+	String Ghost() const { return ghost_; }
 	// The transcript paper role (Null keeps the terminal default paper).
 	void PaperRole(const ThemeRole& role) { paper_role_ = &role; }
 	// The toggle key of the block at or above the cursor row, for the toggle key.
@@ -1625,6 +1717,10 @@ class SessionWindow;
 // operation over the RPC verbs. --embedded / SWEAGENT_NO_DAEMON=1 forces exactly today's
 // in-process behavior, which stays the reference implementation for every replay suite.
 static bool s_embedded_forced = false;
+// --tty <endpoint> (Seppo, 2026-12-30): the serial console named on the command line. It joins
+// new threads through config_ and attaches to the thread --session opens; afterwards the
+// catalog remembers it per thread (runtime SetTty), so reopening needs no flag again.
+static String s_cli_tty;
 
 #ifdef PLATFORM_LINUX
 // SweAgentBrokerHost ships beside the launcher symlinks in bin/, while /proc/self/exe (via
@@ -1639,10 +1735,29 @@ static String FindSweAgentBrokerHost()
 	if(FileExists(candidate))
 		return candidate;
 	candidate = AppendFileName(AppendFileName(dir, ".."), "SweAgentBrokerHost");
-	return FileExists(candidate) ? candidate : String();
+	if(FileExists(candidate))
+		return candidate;
+	// The kernel resolves /proc/self/exe into the per-config cache folder, and sibling config
+	// folders (Gui.Shared.Tui vs Shared) do NOT sit next to each other -- so neither candidate
+	// above exists under uppbuilder's cache layout and auto-spawn silently never fired (found
+	// during the 2026-12-30 daemon cycle: every lane fell back to embedded). The invocation
+	// path itself still names bin/, where the TUI symlink and the host ship together.
+	String cmdline = LoadFile("/proc/self/cmdline");
+	if(!cmdline.IsVoid()) {
+		int z = 0;
+		while(z < cmdline.GetCount() && cmdline[z])
+			z++;
+		String argv0 = NormalizePath(cmdline.Left(z));
+		if(argv0.Find('/') >= 0) {
+			candidate = AppendFileName(GetFileFolder(argv0), "SweAgentBrokerHost");
+			if(FileExists(candidate))
+				return candidate;
+		}
+	}
+	return String();
 }
 
-static void SpawnSweAgentBrokerDaemon()
+static void SpawnSweAgentBrokerDaemon(const String& catalog)
 {
 	String host = FindSweAgentBrokerHost();
 	if(host.IsEmpty())
@@ -1660,7 +1775,16 @@ static void SpawnSweAgentBrokerDaemon()
 		if(null_fd > STDERR_FILENO)
 			::close(null_fd);
 	}
-	::execl(~host, "SweAgentBrokerHost", "--daemon", nullptr);
+	// The catalog path rides along: without it the daemon resolves its OWN exe folder chain
+	// (~/.config/u++/SweAgentBrokerHost/) and binds a socket no launching TUI ever probes --
+	// the TUI then burns its whole respawn window and falls back to embedded while an orphan
+	// daemon listens in the wrong place (found during the 2026-12-30 slow-startup report).
+	// Same catalog => same agent-runtime/sessions.sock derivation, and the daemon loads the
+	// very session list the launcher shows. Empty catalog keeps the host's own default.
+	if(catalog.IsEmpty())
+		::execl(~host, "SweAgentBrokerHost", "--daemon", nullptr);
+	String host_c = host, catalog_c = catalog;
+	::execl(~host_c, "SweAgentBrokerHost", ~catalog_c, "--daemon", nullptr);
 	::_exit(127);
 }
 #endif
@@ -1909,6 +2033,10 @@ class SessionWindow : public TopWindow {
 	bool thread_view_test_ = false, diagnostics_ = false;
 	// --tools-replay: fake provider with real shell calls under APPROVED_TOOLS.
 	bool tools_test_ = false, approval_pending_ = false;
+	// The questionnaire side of the same machinery (Seppo 2026-12-30): a waiting ask_question
+	// raise, and the request id deferred with ESC (ctrl+q reopens it, an empty Enter pops it).
+	bool question_pending_ = false;
+	String question_deferred_;
 	// First-time popups are shown once per run (and never after "Don't show again").
 	bool tips_shown_ = false, started_shown_ = false, running_shown_ = false, running_pending_ = false;
 	VectorMap<String, int> known_tool_calls_;
@@ -1932,6 +2060,14 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, Time> user_seen_;           // fake clock: when a user message was first shown
 	TimeCallback anim_;                           // the working scanner (live; the fake clock drives replays)
 	int scanner_ticks_ = 0;
+	// Idle-CPU pacing (measured 2026-12-30 on g5/ppc64be): both live timers used to ask the runtime
+	// for session status EVERY tick -- in attach mode that meant ~9 broker JSON-RPC round trips per
+	// second, forever, burning a third of a core on a slow CPU. Stream/session events already push
+	// the truth while anything is happening, so probes are now event-priority and back off hard
+	// while nothing does (steady-state idle: one GetInfo per <=30 s instead of 9 per second).
+	VectorMap<String, int> session_activity_ms_;
+	dword busy_probe_next_ms_ = 0;
+	int   busy_probe_misses_ = 0;
 	String last_opened_;                          // the last thread opened (for the exit summary)
 	// Kilo composer (themes with composer_panel): the panel, '/' commands, '!' shell mode,
 	// /compact; toasts; copy on select. --kilo-composer-replay: its fake provider.
@@ -1998,6 +2134,11 @@ class SessionWindow : public TopWindow {
 			auto guard = alive_;
 			PostCallback([this, guard] { if(guard->load()) CheckApprovals(); });
 		}
+		if(question_pending_) {
+			question_pending_ = false;
+			auto guard = alive_;
+			PostCallback([this, guard] { if(guard->load()) CheckQuestions(); });
+		}
 		return r;
 	}
 	// Tool calls waiting for approval (APPROVED_TOOLS, approvals on): one popup at a
@@ -2019,6 +2160,30 @@ class SessionWindow : public TopWindow {
 			}
 			AskToolApproval(*runtime_, approval.session_id, name, [this](const PopupSpec& spec) { return ShowPopup(spec); });
 		}
+	}
+	// A question a running session waits on from its ask_question tool (Seppo 2026-12-30): the
+	// questionnaire pops over any closed popup, one thread at a time. Esc defers per request id
+	// -- ctrl+q reopens it, and typing into the composer answers it even while deferred.
+	bool CheckQuestions() {
+		if(!runtime_) return false;
+		if(popup_open_) { question_pending_ = true; return false; }
+		for(const AgentSessionInfo& info : runtime_->List()) {
+			AgentQuestion question;
+			if(!runtime_->GetPendingQuestion(info.id, question))
+				continue;
+			if(question.request_id == question_deferred_)
+				continue;
+			bool answered = AskQuestionnaire(*runtime_, question.session_id, info.name,
+			                            [this](const PopupSpec& spec) { return ShowPopup(spec); });
+			if(answered)
+				question_deferred_.Clear();
+			else {
+				question_deferred_ = question.request_id;
+				ShowToast("Question deferred -- type an answer any time, or ctrl+q to reopen");
+			}
+			return true;
+		}
+		return false;
 	}
 	// A first-time popup with OK / "Don't show again".
 	void ShowHelpOnce(const char *id, const PopupSpec& spec) {
@@ -2465,16 +2630,36 @@ class SessionWindow : public TopWindow {
 		}
 	}
 	String tokens_;
+	// The ghost-hint cache (Seppo 2026-12-30): the reply suggestion extracted from the assistant
+	// message `suggest_source_`; recomputed only when the newest answer changes. -1 = none yet.
+	int    suggest_source_ = -1;
+	String suggest_;
 	// The input bar: noctium's idle and busy texts, or the replay diagnostics.
 	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String()) {
 		UpdateComposerFrame(info);
 		if(diagnostics_) { composer_.GhostHint(String()); status_.SetText(SessionStatus(info) + suffix); return; }
 		bool running = info.status == "running" || info.status == "queued";
-		// The invite lives inside the empty edit while the thread rests (kilo's placeholder).
-		composer_.GhostHint(!running && !shell_mode_ && ActiveTheme().composer_panel ? ComposerIdleHint() : String());
 		TurnProgress progress;
 		Conversation snapshot;
 		if(runtime_->GetConversation(info.id, snapshot)) progress = ConversationProgress(snapshot, running);
+		// Seppo 2026-12-30: the theme's invite belongs to empty threads only. Once the conversation
+		// has an answer, the ghost carries the operator-reply suggestion pulled from its tail; a
+		// thread without one shows no hint at all rather than the static invite.
+		String hint;
+		if(!running && !shell_mode_ && ActiveTheme().composer_panel) {
+			int last = -1;
+			const Vector<int>& path = snapshot.GetPath();
+			for(int i = path.GetCount() - 1; i >= 0; i--) {
+				const ConversationMessage& m = snapshot.Get(path[i]);
+				if(m.role == "assistant" && !m.local && !TrimBoth(m.content).IsEmpty()) { last = path[i]; break; }
+			}
+			if(last != suggest_source_) {
+				suggest_source_ = last;
+				suggest_ = last < 0 ? String() : SuggestedReplyFromText(snapshot.Get(last).content);
+			}
+			hint = last < 0 && path.IsEmpty() ? ComposerIdleHint() : suggest_;
+		}
+		composer_.GhostHint(hint);
 		int64 now = Now();
 		int64 start = turn_start_.Get(info.id, now);
 		if(running && progress.answering && answer_start_.Find(info.id) < 0) answer_start_.Add(info.id, now);
@@ -2614,6 +2799,7 @@ class SessionWindow : public TopWindow {
 				StartThreadFromMessage(prompt);
 				return true;
 			}
+			if(QuestionIntercept()) return true; // a parked question answers before any busy gate
 			if(IsSessionBusy()) { RejectBusy(BUSY_SEND_TEXT); return true; }
 			// The composer-panel themes keep kilo's rule exactly (Seppo, 2026-12-25): Enter
 			// submits and an empty prompt stays -- nothing to arm, quitting is f10. Noctium
@@ -2684,6 +2870,33 @@ class SessionWindow : public TopWindow {
 				UpdateSelectedStatus();
 			return true;
 		}
+		case CMD_SHELL_APPROVALS: {
+			// Kilo-style switch from ctrl+p: flip the GLOBAL default (settings.yaml), not just
+			// the open thread -- new threads inherit it, and idle threads adopt it at once
+			// (same reach as Configure()'s Security item). Running threads keep their mode.
+			AgentConfig cfg;
+			String error;
+			AuthStore::LoadSettings(cfg, error);
+			String next = TrimBoth(cfg.mode) == "yolo" ? String("confirm") : String("yolo");
+			cfg.mode = next;
+			if(!AuthStore::SaveSettings(cfg, error)) {
+				status_.SetText("Shell approvals change failed: " + error);
+				return true;
+			}
+			config_.mode = next;
+			for(const AgentSessionInfo& s : runtime_->List()) {
+				if(s.status != "running" && s.status != "queued") {
+					String serr;
+					runtime_->SetApprovalMode(s.id, next, serr);
+				}
+			}
+			RefreshFrontModeLine();
+			UpdateSelectedStatus();
+			status_.SetText(next == "confirm" ? String("Shell approvals ON by default -- new threads ask")
+			                                  : String("Shell approvals OFF by default (YOLO)"));
+			return true;
+		}
+		case CMD_TTY_ATTACH: TtyAttach(args); return true;
 		case CMD_MOVE: if(!details_) return false; MoveThread(selected_id_); return true;
 		case CMD_MODE: CycleMode(); return true;
 		case CMD_MEMORY: ShowMemory(); return true;
@@ -3448,6 +3661,34 @@ class SessionWindow : public TopWindow {
 		return details_ && runtime_ && runtime_->GetInfo(selected_id_, info) &&
 		       (info.status == "running" || info.status == "queued");
 	}
+	// Event-first busy detection for the periodic timers. MarkSessionActivity stamps every piece of
+	// pushed truth (status change, stream delta); while a stamp is fresh the session is treated as
+	// active with ZERO runtime calls. Otherwise one paced probe stands in for the per-tick storm,
+	// backing off exponentially across misses so a settled idle view costs almost nothing.
+	void MarkSessionActivity(const String& id) {
+		session_activity_ms_.GetAdd(id) = msecs();
+		busy_probe_misses_ = 0;
+	}
+	bool SessionEventFresh(const String& id) const {
+		int i = session_activity_ms_.Find(id);
+		if(i < 0)
+			return false;
+		int age = int(msecs() - session_activity_ms_[i]);
+		return age >= 0 && age < 3000;
+	}
+	bool SessionProbablyBusy() {
+		dword now = msecs();
+		if(int(now - busy_probe_next_ms_) < 0)
+			return false;
+		int shift = busy_probe_misses_ > 4 ? 4 : busy_probe_misses_;
+		int pace = 2000 << shift;
+		if(pace > 30000)
+			pace = 30000;
+		busy_probe_next_ms_ = now + pace;
+		bool busy = IsSessionBusy();
+		busy_probe_misses_ = busy ? 0 : busy_probe_misses_ + 1;
+		return busy;
+	}
 	// What leaving an open conversation owes it: the draft, the view position and the access
 	// time. The old thread list did this in ShowList(); the two states that remain owe it the
 	// same when they take over from a conversation.
@@ -3485,7 +3726,12 @@ public:
 	// text like a typed Ctrl-D would (Send keeps its own checks, so a missing key still pops up).
 	void StartThreadFromMessage(const String& text) {
 		String id, error;
-		if(!runtime_->Create(FrontPageThreadName(text), config_, id, error)) {
+		bool created = runtime_->Create(FrontPageThreadName(text), config_, id, error);
+		if(!created) {
+			EnsureBrokerDaemon();   // recover from a daemon that died since attach, then retry once
+			created = runtime_->Create(FrontPageThreadName(text), config_, id, error);
+		}
+		if(!created) {
 			message_ = CreateError(error); UpdateFrontFooter(); // the front page keeps the error in its footer
 			return;
 		}
@@ -3555,6 +3801,7 @@ private:
 		LoadView(info);
 		front_ = false; front_panel_.Hide(); // opening a thread leaves the front page behind
 		selected_id_ = info.id; details_ = true;
+		MarkSessionActivity(info.id); // a freshly opened view must animate/tick even before the first event
 		last_opened_ = info.id;
 		tokens_.Clear();
 		UpdateNavigation(false);
@@ -3609,6 +3856,15 @@ private:
 				if(workspace && details_ && selected_id_ == id) Workspace();
 			});
 		}
+		// --tty <endpoint> at launch (Seppo, 2026-12-30): attach the serial console the command
+		// names to the thread it opens; from then on the catalog remembers it per thread.
+		if(!s_cli_tty.IsEmpty()) {
+			String tty_error;
+			if(runtime_->SetTty(info.id, s_cli_tty, tty_error))
+				ShowToast(String("TTY attached: ") + info.tty_endpoint);
+			else
+				ShowToast(String("--tty failed: ") + tty_error);
+		}
 	}
 	void RenameThread() {
 		AgentSessionInfo info;
@@ -3629,6 +3885,40 @@ private:
 		if(!runtime_->SetProject(info.id, r.input, error)) { ShowPopup(ThreadErrorSpec("Tag failed: " + error)); return; }
 		if(details_ && selected_id_ == info.id)
 			ShowToast(TrimBoth(r.input).IsEmpty() ? String("Tag cleared") : String("Tagged ") + TrimBoth(r.input));
+	}
+	// ctrl+p -> "TTY attach" or /tty [endpoint] (Seppo, 2026-12-30): bridge a serial console
+	// into the thread as its "tty" tool; an empty input detaches. After attaching, the reminder
+	// popup carries the socat/screen command for reaching the same tty by hand.
+	void TtyAttach(const String& arg) {
+		AgentSessionInfo info;
+		if(selected_id_.IsEmpty() || !runtime_->GetInfo(selected_id_, info)) {
+			ShowToast(String("Open a thread first"));
+			return;
+		}
+		String error;
+		if(!arg.IsEmpty()) {
+			if(!runtime_->SetTty(info.id, arg, error)) {
+				ShowPopup(ThreadErrorSpec("TTY attach failed: " + error));
+				return;
+			}
+		}
+		else {
+			PopupResult r = ShowPopup(TtyAttachSpec(info.name, info.tty_endpoint));
+			if(r.choice < 0 || TrimBoth(r.input) == info.tty_endpoint)
+				return; // ESC or unchanged
+			if(!runtime_->SetTty(info.id, r.input, error)) {
+				ShowPopup(ThreadErrorSpec("TTY attach failed: " + error));
+				return;
+			}
+		}
+		runtime_->GetInfo(info.id, info);
+		if(info.tty_endpoint.IsEmpty())
+			ShowToast(String("TTY cleared from ") + info.name);
+		else {
+			ShowPopup(TtyReminderSpec(info.tty_endpoint));
+			ShowToast(String("TTY attached: ") + info.tty_endpoint);
+		}
+		UpdateSelectedStatus();
 	}
 	bool LinkWorkspace(const String& id, const String& folder) {
 		String error;
@@ -3668,13 +3958,65 @@ private:
 		if(runtime_->GetInfo(id, info) && details_ && selected_id_ == id)
 			header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 	}
+	// The detached daemon can die mid-session (crash, OOM kill, manual cleanup); without a
+	// respawn here every later Create/Send dead-ends with "agent message broker is not
+	// running" until relaunch (105 report, 2026-12-30). Remote verbs are stateless per
+	// request, so once the fresh daemon bound the same catalog path they work again.
+	String broker_spawn_catalog_;
+	void EnsureBrokerDaemon() {
+#ifdef PLATFORM_LINUX
+		if(fake_ || s_embedded_forced || !runtime_ || !runtime_->IsRemote()) return;
+		if(AgentSessionRuntime::ProbeDaemon() > 0) return;
+		SpawnSweAgentBrokerDaemon(broker_spawn_catalog_);
+		for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
+			Sleep(250);
+#endif
+	}
+	// A waiting questionnaire swallows the draft as its answer (Seppo 2026-12-30): the
+	// session reads "running" while it parks on the question, so EVERY send entry must
+	// consult this before any busy gate -- CMD_SEND rejected on IsSessionBusy() first and
+	// the Enter never reached Send(), stranding the deferred answer as "draft preserved"
+	// forever (live find on 105, 2026-12-31). An empty Enter pops the questionnaire itself.
+	bool QuestionIntercept() {
+		if(!details_ || selected_id_.IsEmpty())
+			return false;
+		AgentQuestion question;
+		if(!runtime_->GetPendingQuestion(selected_id_, question))
+			return false;
+		String text = TrimBoth(~composer_);
+		if(text.IsEmpty()) {
+			AgentSessionInfo qinfo;
+			runtime_->GetInfo(selected_id_, qinfo);
+			if(AskQuestionnaire(*runtime_, selected_id_, qinfo.name,
+			                    [this](const PopupSpec& spec) { return ShowPopup(spec); }))
+				question_deferred_.Clear();
+			return true;
+		}
+		String error;
+		if(runtime_->AnswerQuestion(selected_id_, text, error)) {
+			question_deferred_.Clear();
+			Recall().AddPrompt(selected_id_, text, false);
+			composer_.Set(String());
+			TextCtrl::EditPos empty_pos;
+			composer_.SetEditPos(empty_pos);
+			status_.SetText("Question answered -- the agent continues");
+			return true;
+		}
+		// Answering failed (the question ended meanwhile): fall through to the normal send.
+		return false;
+	}
 	void Send() {
 		String error;
-		AgentSessionInfo info;
-		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info) &&
-		   (info.status == "running" || info.status == "queued")) {
-			RejectBusy(BUSY_SEND_TEXT);
+		if(QuestionIntercept())
 			return;
+		AgentSessionInfo info;
+		String pre_status; // where the session was BEFORE this send decides whether it must be resumed
+		if(!selected_id_.IsEmpty() && runtime_->GetInfo(selected_id_, info)) {
+			pre_status = info.status;
+			if(info.status == "running" || info.status == "queued") {
+				RejectBusy(BUSY_SEND_TEXT);
+				return;
+			}
 		}
 		String missing = fake_ || selected_id_.IsEmpty() ? String() : MissingKeyText(info);
 		if(!missing.IsEmpty()) { ShowPopup(ThreadErrorSpec(missing)); return; } // the draft stays
@@ -3685,8 +4027,27 @@ private:
 			ShowHelpOnce(THREAD_STARTED_HELP, ThreadStartedSpec());
 		}
 		String text = ~composer_;
-		if(selected_id_.IsEmpty() || !runtime_->Send(selected_id_, text, error)) {
-			status_.SetText("Send failed: " + error); return;
+		bool sent = !selected_id_.IsEmpty() && runtime_->Send(selected_id_, text, error);
+		if(!sent) {
+			EnsureBrokerDaemon();   // a broker that died since attach gets a fresh daemon…
+			sent = !selected_id_.IsEmpty() && runtime_->Send(selected_id_, text, error);
+		}
+		if(!sent) { status_.SetText("Send failed: " + error); return; }
+		// Sending into a stopped session means "resume me and steer", not "quietly queue"
+		// (F6 interrupt then type: without this the paused worker never wakes and the steer
+		// silently never runs). User-authored pendings approve themselves after recovery; a
+		// still-held external feeder message keeps the gate closed and the reason lands in
+		// the status bar instead of failing silently.
+		if(pre_status == "paused" || pre_status == "needs review" || pre_status == "stopping") {
+			AgentSessionInfo post;
+			bool all_user = true;
+			String rerr;
+			if(runtime_->GetInfo(selected_id_, post)) {
+				for(const AgentPendingMessage& m : post.pending_messages)
+					all_user &= m.sender == "user";
+			}
+			if(!runtime_->Resume(selected_id_, all_user, rerr))
+				status_.SetText("Steer queued but resume failed: " + rerr);
 		}
 		Recall().AddPrompt(selected_id_, text, false);
 		ResetHistory();
@@ -3700,6 +4061,7 @@ private:
 		auto guard = alive_;
 		PostCallback([this, guard, info] {
 			if(!guard->load()) return;
+			MarkSessionActivity(info.id);
 			if(info.status == "running") {
 				if(!saw_running_.Get(info.id, false)) {
 					turn_clock_.GetAdd(info.id) = ClockMs();
@@ -3717,13 +4079,30 @@ private:
 				if(saw_running_.Get(info.id, false)) RecordTurnEnd(info.id, info.status == "paused");
 				saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false;
 			}
-			if(info.status == "ready" || info.status == "error" || info.status == "paused")
+			if(info.status == "ready" || info.status == "error" || info.status == "paused") {
 				EndJob(info.id);
+				// The terminal event must not read as fresh activity afterwards: MarkSessionActivity
+				// above stamped it, and a fresh stamp keeps both periodic timers drawing for 3 s --
+				// the animation re-showed the scanner right after the clear below and froze the
+				// last frame for good once freshness ran out (Seppo 2026-12-30, second report).
+				int ai = session_activity_ms_.Find(info.id);
+				if(ai >= 0) session_activity_ms_.Remove(ai);
+				// A terminal state ends the working animation for good: without this the last
+				// raw frame freezes in the status bar forever (Seppo 2026-12-30: the scanner
+				// stayed up after the process finished or was interrupted with F6). Cleared for
+				// every session, not just the selected one, so switching threads cannot leave a
+				// stale frame behind either.
+				if(scanner_ticks_) {
+					scanner_ticks_ = 0;
+					status_.Scanner(-1);
+				}
+			}
 			if(details_ && selected_id_ == info.id) {
 				RefreshConversation(); UpdateStatus(info);
 				header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			}
 			CheckApprovals();
+			CheckQuestions();
 		});
 	}
 	// The duration of the turn that just ended (by its user message), or that it was stopped.
@@ -3777,6 +4156,7 @@ private:
 		auto guard = alive_;
 		PostCallback([this, guard, session_id, turn_id, sequence, kind, delta, error] {
 			if(!guard->load() || !runtime_) return;
+			MarkSessionActivity(session_id);
 			bool reasoning = kind == AgentSessionStreamKind::REASONING_DELTA;
 			bool boundary = kind == AgentSessionStreamKind::RESPONSE_START;
 			if(kind == AgentSessionStreamKind::TEXT_DELTA || reasoning || boundary) {
@@ -3965,6 +4345,7 @@ public:
 		UpdateMenuBar();
 		if(fake_) SetModelCatalogNetwork(false); // replays read only the fake models file
 		if(!fake_) AuthStore::LoadSettings(config_, error);
+		if(!s_cli_tty.IsEmpty()) config_.tty_endpoint = s_cli_tty; // --tty seeds every new thread
 		if(!work.IsEmpty()) config_.workspace_dir = work;
 		else if(config_.workspace_dir.IsEmpty() || config_.workspace_dir == ".") config_.workspace_dir = GetCurrentDirectory();
 		if(fake_) { config_.model_name = "fake/model"; config_.provider_endpoint = "http://127.0.0.1/fake"; }
@@ -4006,8 +4387,14 @@ public:
 		if(attach_requested) {
 			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
 			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
+			// A live launch leaves `catalog` empty -- the runtime resolves the default
+			// itself -- so mirror that resolution here or the daemon spawns without a
+			// catalog and binds a socket beside ITS OWN config dir instead (cold-start
+			// probe, 2026-12-30: 6.7 s fall-back-to-embedded). Saved for mid-session
+			// respawns too (EnsureBrokerDaemon), not just this first probe.
+			broker_spawn_catalog_ = catalog.IsEmpty() ? String(ConfigFile("neutral_agent_sessions.json")) : catalog;
 			if(AgentSessionRuntime::ProbeDaemon() <= 0) {
-				SpawnSweAgentBrokerDaemon();
+				SpawnSweAgentBrokerDaemon(broker_spawn_catalog_);
 				for(int i = 0; i < 24 && AgentSessionRuntime::ProbeDaemon() <= 0; i++)
 					Sleep(250);
 			}
@@ -4061,7 +4448,16 @@ public:
 		// The working scanner moves with a UI timer; replays step it with the fake clock.
 		if(ActiveTheme().scanner)
 			anim_.Set(-120, [this] {
-				if(fake_ || popup_open_ || !details_ || !IsSessionBusy()) return;
+				if(fake_ || popup_open_ || !details_) return;
+				if(!(SessionEventFresh(selected_id_) || SessionProbablyBusy())) {
+					// Belt for the OnChanged stamp drop: if a terminal event is ever missed the
+					// gates close with the frame still up -- hide it once instead of freezing it.
+					if(scanner_ticks_) {
+						scanner_ticks_ = 0;
+						status_.Scanner(-1);
+					}
+					return;
+				}
 				scanner_ticks_++;
 				status_.Scanner(scanner_ticks_);
 			});
@@ -4069,7 +4465,8 @@ public:
 		// counts seconds. The front page has nothing to tick.
 		tick_.Set(-1000, [this] {
 			if(popup_open_) return;
-			if(details_ && !diagnostics_) UpdateSelectedStatus();
+			if(details_ && !diagnostics_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()))
+				UpdateSelectedStatus();
 		});
 	}
 	bool HandleKey(dword key) {
@@ -4106,6 +4503,14 @@ public:
 		}
 		if(key == K_CTRL_X) {
 			leader_ = true;
+			return true;
+		}
+		// Reopen a deferred questionnaire (Seppo 2026-12-30): Esc parks it until this or the
+		// composer answers it; without a waiting question the chord says so instead of nothing.
+		if(key == K_CTRL_Q && details_) {
+			question_deferred_.Clear();
+			if(!CheckQuestions())
+				ShowToast("No question is waiting");
 			return true;
 		}
 		// The menu bar's sections while it shows: alt+1..6 opens the nth menu (Seppo, 2026-12-25).
@@ -4160,9 +4565,13 @@ public:
 				SyncComposerHeight();
 				return true;
 			}
-			// The idle hint doubles as kilo's placeholder: Right writes it into the empty edit.
+			// Whatever ghost is showing -- the theme's invite on an empty thread, the reply
+			// suggestion after one (Seppo 2026-12-30) -- Right writes it into the empty edit;
+			// Enter then sends what was accepted.
 			if(key == K_RIGHT && !shell_mode_ && String(~composer_).IsEmpty()) {
-				String hint = ComposerIdleHint();
+				String hint = composer_.Ghost();
+				if(hint.IsEmpty())
+					return true; // nothing visible to accept
 				composer_.Insert(0, hint);
 				composer_.SetCursor(hint.GetCount());
 				return true;
@@ -4413,7 +4822,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -4426,8 +4835,8 @@ static bool RunComposerModeTests()
 	Vector<String> rows = PickerText(slash, st, screen, Rect(0, 47, 104, 54));
 	ok &= Check(rows.GetCount() == 10 && rows[0].StartsWith("\xe2\x94\x83 /compact") && rows[6].StartsWith("\xe2\x94\x83 /workspace") &&
 	            rows[7].StartsWith("\xe2\x94\x83 /tag") && rows[8].StartsWith("\xe2\x94\x83 /yolo") &&
-	            rows[9].StartsWith("\xe2\x94\x83 /memory"),
-	            "the slash popup: ten rows right above the input bar (/memory two below /tag)");
+	            rows[9].StartsWith("\xe2\x94\x83 /approvals"),
+	            "the slash popup: ten rows right above the input bar (/approvals after /yolo)");
 	ok &= Check(PickerLayout(slash, 7, screen, Rect(0, 47, 104, 54)).box == Rect(2, 40, 102, 47), "slash popup rows 40..46");
 	ok &= Check(CopiedText(ToUnicode("     Hello! How can I help?", CHARSET_UTF8)) == "Hello! How can I help?" &&
 	            CopiedText(ToUnicode("  \xe2\x94\x83  $ seq 1 12\n  \xe2\x94\x83  1   ", CHARSET_UTF8)) == "$ seq 1 12\n1" &&
@@ -4521,6 +4930,18 @@ static int FindArgument(const Vector<String>& arguments, const String& wanted)
 GUI_APP_MAIN
 {
 	const Vector<String>& arguments = CommandLine();
+	// Idle-CPU (g5 measurement 2026-12-30): U++'s TUI layer writes a full-screen snapshot to disk
+	// every second by default -- measurable CPU plus the Dec-24 tuidump disk-fill hazard class.
+	// SweAgentTui opts out unless asked: --tui-dump / --tui-dump-interval on the command line or
+	// UPP_TUI_DUMP=1 in the environment still turn it on (the core's own arg scan re-enables after).
+	if(GetEnv("UPP_TUI_DUMP").IsEmpty()) {
+		bool explicit_dump = false;
+		for(int i = 0; i < arguments.GetCount(); i++)
+			if(arguments[i] == "--tui-dump" || arguments[i].StartsWith("--tui-dump-"))
+				explicit_dump = true;
+		if(!explicit_dump)
+			SetEnv("UPP_TUI_DUMP", "0");
+	}
 	// --embedded / SWEAGENT_NO_DAEMON=1: force the pre-daemon in-process behavior (task 9 D2).
 	if(FindArgument(arguments, "--embedded") >= 0 || !GetEnv("SWEAGENT_NO_DAEMON").IsEmpty())
 		s_embedded_forced = true;
@@ -4584,6 +5005,7 @@ GUI_APP_MAIN
 		bool ok = RunThreadListTests();
 		ok &= RunFakeSessionTests();
 		ok &= RunViewStateTests();
+		ok &= RunSteerRecoveryTests();
 		if(ok) Cout() << "SESSION_TEST_PASS\n";
 		SetExitCode(ok ? 0 : 1);
 		return;
@@ -4623,6 +5045,18 @@ GUI_APP_MAIN
 		SetExitCode(2);
 		return;
 	}
+	// --tty <endpoint> (Seppo, 2026-12-30): a serial console -- unix socket or /dev/tty* device --
+	// attached to new threads and to the thread --session opens. The catalog remembers it per
+	// thread afterwards; ctrl+p -> "TTY attach" changes or clears it while running.
+	int tty_arg = FindArgument(arguments, "--tty");
+	String cli_tty = tty_arg >= 0 && tty_arg + 1 < arguments.GetCount() ? arguments[tty_arg + 1] : String();
+	if(tty_arg >= 0 && cli_tty.IsEmpty()) {
+		Cerr() << "SweAgentTui: --tty requires an endpoint path\n";
+		SetExitCode(2);
+		return;
+	}
+	if(!cli_tty.IsEmpty())
+		s_cli_tty = String(NormalizePath(ExpandHomePath(cli_tty)));
 	bool viewport_replay = FindArgument(arguments, "--viewport-replay") >= 0;
 	bool markdown_replay = FindArgument(arguments, "--markdown-replay") >= 0;
 	// --thread-view-replay: the fake-provider thread list and noctium's thread view.

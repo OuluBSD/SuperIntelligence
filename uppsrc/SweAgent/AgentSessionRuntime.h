@@ -93,7 +93,7 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String usage_report;
 	String last_error;
 	Vector<AgentPendingMessage> pending_messages;
-	int max_steps = 20;
+	int max_steps = 0; // per-turn cap; <= 0 = unlimited (see AgentConfig::max_steps)
 	int shell_timeout_secs = 45;
 	int64 created = 0;
 	int64 updated = 0;  // any catalog change, including status changes
@@ -109,12 +109,19 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String linked_workspace; // folder the user linked (tools run there); empty = not configured
 	int thinking_effort = 0; // AgentConfig::thinking_effort: 0 model default, 1 low, 2 medium, 3 high; 0 in older catalogs
 	String approval_mode = "confirm"; // AgentConfig::mode for APPROVED_TOOLS: "yolo" runs tools without asking; older catalogs: confirm
+	// Tools the user approved with "don't ask again in this thread" (APPROVE_FOR_SESSION), kept
+	// here so the decision survives resume and daemon restarts -- the gate seeds its policy from
+	// it on every load; missing in older catalogs = empty.
+	Vector<String> approved_tools;
 	// Agent::tool_mode of the next requests: "code" (all tools), "ask" (none), "plan" (tools that change
 	// nothing), "debug" and "orchestrator" (all tools: a label only); older catalogs: code.
 	String agent_mode = "code";
 	// The user's project tag for the thread (SetProject); one per thread, empty = none; missing in
 	// older catalogs = empty. A UI can filter its session lists by it ("#name" in the sessions picker).
 	String project;
+	// The serial console bridged into this thread as the "tty" tool (SetTty): a unix socket
+	// path or a char device; empty = none; missing in older catalogs = empty.
+	String tty_endpoint;
 	// View state of a UI, kept with the session so a reopened thread looks as it did: the
 	// SweAgentTui styled transcript stores Thought and turn durations, block open states and
 	// message times here (keys and values are the UI's). Never sent to the model; missing in
@@ -131,7 +138,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	  modified(o.modified), accessed(o.accessed), needs_review(o.needs_review), archived(o.archived), pinned(o.pinned),
 	  pin_order(o.pin_order),
 	  linked_workspace(o.linked_workspace), thinking_effort(o.thinking_effort), approval_mode(o.approval_mode),
-	  agent_mode(o.agent_mode), project(o.project), view(clone(o.view)) {}
+	  approved_tools(clone(o.approved_tools)),
+	  agent_mode(o.agent_mode), project(o.project), tty_endpoint(o.tty_endpoint), view(clone(o.view)) {}
 	AgentSessionInfo(AgentSessionInfo&&) = default;
 	AgentSessionInfo& operator=(const AgentSessionInfo& o) {
 		id = o.id;
@@ -157,8 +165,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		linked_workspace = o.linked_workspace;
 		thinking_effort = o.thinking_effort;
 		approval_mode = o.approval_mode;
+		approved_tools = clone(o.approved_tools);
 		agent_mode = o.agent_mode;
 		project = o.project;
+		tty_endpoint = o.tty_endpoint;
 		view = clone(o.view);
 		return *this;
 	}
@@ -188,8 +198,10 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 		    ("linked_workspace", linked_workspace)
 		    ("thinking_effort", thinking_effort)
 		    ("approval_mode", approval_mode)
+		    ("approved_tools", approved_tools)
 		    ("agent_mode", agent_mode)
 		    ("project", project)
+		    ("tty_endpoint", tty_endpoint)
 		    .Var("view", view, [](JsonIO& io, VectorMap<String, String>& m) { StringMap(io, m); });
 	}
 };
@@ -242,6 +254,17 @@ struct AgentToolApproval : Moveable<AgentToolApproval> {
 	String arguments;  // the call's raw JSON arguments
 	String summary;    // the shell command, or the file path of a file tool
 	String directory;  // where it would run: the linked workspace, else the session workspace
+	int64 created = 0;
+};
+
+// A question a running session raised through its ask_question tool, waiting for the
+// operator's answer (Seppo 2026-12-30): the TUI shows it as a questionnaire popup instead
+// of the model writing choice lists into its reply. One question waits per session.
+struct AgentQuestion : Moveable<AgentQuestion> {
+	String session_id;
+	String request_id;
+	String text;             // the question as the model phrased it
+	String options;          // selectable answers, one per line; empty = free-form only
 	int64 created = 0;
 };
 
@@ -343,6 +366,10 @@ public:
 	// of the same tool in this session until the runtime ends (not stored in the catalog).
 	bool DecideToolApproval(const String& id, const String& request_id, AgentToolDecision decision,
 	                        String& error);
+	// The question this session waits on from its ask_question tool, if any.
+	bool GetPendingQuestion(const String& id, AgentQuestion& question) const;
+	// Delivers the operator's answer to the waiting question (option value or free text).
+	bool AnswerQuestion(const String& id, const String& answer, String& error);
 	bool GetInfo(const String& id, AgentSessionInfo& info) const;
 	bool GetConversation(const String& id, Conversation& conversation) const;
 	// Catalog order. include_archived = false hides archived sessions.
@@ -368,6 +395,13 @@ public:
 	// sets updated and modified (Last Modified), as a rename does; the same value changes nothing.
 	// Safe while the session runs: only the catalog entry changes, not the conversation or tools.
 	bool SetProject(const String& id, const String& project, String& error);
+	// Attaches (or detaches, with an empty endpoint) the session's serial console: a unix socket
+	// path or a character device, expanded like a workspace path and required to exist. The next
+	// tool dispatches see it through AgentConfig::tty_endpoint; the "tty" tool appears with the
+	// first turn. Allowed while the session runs -- the channel swap is mutex-guarded and one
+	// in-flight call may still reach the old endpoint. A new value sets updated; the same value
+	// changes nothing. Connection failure leaves the previous state untouched.
+	bool SetTty(const String& id, const String& endpoint, String& error);
 	// Links the session to a folder (for example a git repository): its tools run
 	// there from the next turn on. The conversation stays where it is stored
 	// (workspace_dir). An empty path removes the link. Only an idle session (not
@@ -504,6 +538,7 @@ private:
 	std::unique_ptr<RuntimeSession> MakeSession(const AgentSessionInfo& info, bool recovered);
 	void RunSession(RuntimeSession* session);
 	bool WaitToolApproval(RuntimeSession* session, const ToolCall& call, const ValueMap& args);
+	String RaiseQuestion(RuntimeSession* session, const String& text, const Vector<String>& options);
 	bool QueueJob(const String& id, int job, const String& text, String& error);
 	bool SaveCatalogLocked();
 	void Notify(const String& id);

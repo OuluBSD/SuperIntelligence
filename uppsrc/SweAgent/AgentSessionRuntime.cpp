@@ -58,6 +58,16 @@ struct AgentSessionRuntime::RuntimeSession {
 	// A compaction or a user's shell command waiting for the worker; guarded by the runtime's mutex_.
 	std::atomic<int> job{0};      // JOB_NONE, JOB_COMPACT, JOB_SHELL
 	String job_text;              // the shell command, or the compaction instructions
+	// The session's serial console bridge (info.tty_endpoint); shared with its TtyTool, so
+	// disabling never leaves the tool dangling. Null when no tty is attached.
+	std::shared_ptr<TtyChannel> tty;
+	// A question raised through the session's ask_question tool, waiting for the operator's
+	// answer (Seppo 2026-12-30); guarded by the runtime's mutex_, woken by question_wake.
+	std::condition_variable question_wake;
+	bool question_waiting = false;
+	int question_state = 0; // 0 = waiting, 1 = answered, anything else = voided
+	String question_answer;
+	AgentQuestion question;
 
 	RuntimeSession() : agent(20) {}
 };
@@ -233,6 +243,8 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	session->recovered = recovered;
 	session->paused.store(info.status == "paused" || info.status == "needs review");
 	session->needs_review.store(info.needs_review);
+	// A tool approved "for this session" stops asking again across resume and daemon restarts.
+	session->approval_policy.Adopt(info.approved_tools);
 	Agent& agent = session->agent;
 	agent.config.session_id = info.id;
 	agent.config.workspace_dir = info.workspace_dir;
@@ -248,6 +260,7 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	agent.config.tool_timeout_secs = info.shell_timeout_secs;
 	agent.config.system_prompt = PromptStore::Load(info.workspace_dir);
 	agent.config.project_tag = info.project;
+	agent.config.tty_endpoint = info.tty_endpoint;
 	if(!agent.config.api_key.IsEmpty() && !agent.config.api_key.StartsWith("${"))
 		return nullptr;
 
@@ -293,6 +306,27 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);
 		agent.AddTool(new MemorySearchTool);
+		// The operator questionnaire joins the standard set (Seppo 2026-12-30): questions reach
+		// the human as a selectable popup instead of prose choice lists in the reply. The raiser
+		// publishes on this session's record and blocks its worker until an answer or a stop.
+		AskQuestionTool* ask = new AskQuestionTool;
+		RuntimeSession* ask_session = session.get();
+		ask->on_ask = [this, ask_session](const String& q_text, const Vector<String>& q_options) {
+			return RaiseQuestion(ask_session, q_text, q_options);
+		};
+		agent.AddTool(ask);
+		// The serial console bridge joins with its attachment (Seppo, 2026-12-30). A channel
+		// that cannot connect yet (server still down at daemon load) stays registered: the
+		// tool reports the state and Write reconnects when the peer comes back.
+		if(!info.tty_endpoint.IsEmpty()) {
+			session->tty = std::make_shared<TtyChannel>();
+			String tty_error;
+			if(!session->tty->Open(info.tty_endpoint, tty_error))
+				LOG("AgentSessionRuntime: tty " << info.tty_endpoint << " not connected: " << tty_error);
+			TtyTool* tty_tool = new TtyTool;
+			tty_tool->channel = session->tty.get();
+			agent.AddTool(tty_tool);
+		}
 	}
 
 	if(SessionStore::Exists(info.workspace_dir, info.id)) {
@@ -403,6 +437,14 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 	return session;
 }
 
+// The canonical form of a tty endpoint as the user typed it: trimmed, "~" expanded and
+// normalized like every other path the runtime stores. Empty stays empty (detached).
+static String sNormalizeTtyEndpoint(const String& raw)
+{
+	String clean = TrimBoth(raw);
+	return clean.IsEmpty() ? String() : String(NormalizePath(ExpandHomePath(clean)));
+}
+
 // Tolerant inverse of sAddSessionJson for the remote backend: an older daemon build that
 // predates a field simply leaves it at the struct default instead of failing the reply.
 static String sJsonStr(const ValueMap& m, const char* key, const String& fallback = String())
@@ -456,8 +498,9 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	info.last_error = sJsonStr(m, "last_error");
 	info.usage_report = sJsonStr(m, "usage_report");
 	info.accessed = sJsonInt(m, "accessed");
-	info.max_steps = sJsonInt(m, "max_steps", 20);
+	info.max_steps = sJsonInt(m, "max_steps"); // <= 0 = unlimited; absent key keeps that default
 	info.shell_timeout_secs = sJsonInt(m, "shell_timeout_secs", 45);
+	info.tty_endpoint = sJsonStr(m, "tty_endpoint");
 	info.pending_messages.Clear();
 	if(IsValueArray(m["pending"])) {
 		ValueArray pending = m["pending"];
@@ -483,6 +526,8 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	}
 }
 
+static bool SenderRequiresReview(const String& sender); // defined below with the disposition policy
+
 bool AgentSessionRuntime::Load()
 {
 	if(remote_)
@@ -503,10 +548,23 @@ bool AgentSessionRuntime::Load()
 		AgentSessionInfo info = saved_info;
 		if(info.id.IsEmpty() || info.workspace_dir.IsEmpty() || !DirectoryExists(info.workspace_dir))
 			continue;
-		for(AgentPendingMessage& message : info.pending_messages)
-			message.needs_review = true;
-		info.status = info.pending_messages.IsEmpty() ? "paused" : "needs review";
-		info.needs_review = !info.pending_messages.IsEmpty();
+		// Review-after-recovery exists for messages from EXTERNAL feeders, whose content a
+		// human never saw before the process died. A pending message the user typed themselves
+		// is its own approval and must deliver on plain resume -- flagging it too turned an
+		// F6-steer across a quit into a dead end (the TUI has no approve-pending UI). Recomputed
+		// from the sender rather than trusted from disk: catalogs written under the old
+		// force-everything policy carry needs_review=true on user messages and get healed here.
+		info.needs_review = false;
+		for(AgentPendingMessage& message : info.pending_messages) {
+			message.needs_review = SenderRequiresReview(message.sender) || message.rate_limited;
+			info.needs_review |= message.needs_review;
+		}
+		// Legacy catalogs persisted the old default cap of 20 per turn; 20 was never a deliberate
+		// choice anywhere (demos/swarm use other explicit budgets), so heal those sessions to the
+		// unlimited default instead of erroring mid-task again after the rebuild.
+		if(info.max_steps == 20)
+			info.max_steps = 0;
+		info.status = info.needs_review ? "needs review" : "paused";
 		std::unique_ptr<RuntimeSession> session = MakeSession(info, true);
 		if(session)
 			loaded.push_back(std::move(session));
@@ -576,7 +634,8 @@ bool AgentSessionRuntime::Create(const String& name, const AgentConfig& config, 
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
-	info.max_steps = max(1, config.max_steps);
+	info.tty_endpoint = sNormalizeTtyEndpoint(config.tty_endpoint);
+	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
 	info.created = info.updated = info.modified = info.accessed = Now();
@@ -644,7 +703,8 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	info.model_name = config.model_name;
 	info.thinking_effort = minmax(config.thinking_effort, 0, 3);
 	info.approval_mode = Nvl(TrimBoth(config.mode), String("confirm"));
-	info.max_steps = max(1, config.max_steps);
+	info.tty_endpoint = sNormalizeTtyEndpoint(config.tty_endpoint);
+	info.max_steps = max(0, config.max_steps); // 0 keeps the unlimited (qwen-parity) default
 	info.shell_timeout_secs = max(1, config.tool_timeout_secs > 0 ? config.tool_timeout_secs : 45);
 	info.status = "ready";
 	info.created = info.updated = info.modified = info.accessed = Now();
@@ -736,9 +796,16 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 	pending.text = text;
 	pending.created = Now();
 	pending.rate_limited = rate_limited;
-	pending.needs_review = recipient.recovered || SenderRequiresReview(sender);
+	// A user-typed message during recovery carries its own approval (Seppo 2026-12-30 steer
+	// report); external senders -- peer agents into a recovered session, squawk always -- stay
+	// held for review.
+	pending.needs_review = sender != "user" && (recipient.recovered || SenderRequiresReview(sender));
 	recipient.info.pending_messages.Add(pending);
 	recipient.info.needs_review |= pending.needs_review;
+	// The Resume gate reads the atomic, not info.needs_review: keep both in step here or a
+	// queued external message sails straight through a plain resume (found by the steer-recovery
+	// suite, 2026-12-30).
+	recipient.needs_review.store(recipient.info.needs_review);
 	recipient.info.status = recipient.info.needs_review ? "needs review" :
 	                        rate_limited ? "rate limited" :
 	                        recipient.paused.load() ? "paused" :
@@ -754,6 +821,7 @@ bool AgentSessionRuntime::QueueMessageLocked(RuntimeSession& recipient, const St
 		recipient.info.needs_review = false;
 		for(const AgentPendingMessage& item : recipient.info.pending_messages)
 			recipient.info.needs_review |= item.needs_review || item.rate_limited;
+		recipient.needs_review.store(recipient.info.needs_review);
 		SaveCatalogLocked();
 		error = "failed to queue message";
 		return false;
@@ -984,6 +1052,7 @@ bool AgentSessionRuntime::Pause(const String& id, String& error)
 		std::lock_guard<std::mutex> lock(mutex_); // a waiting tool call sees the cancel (denied)
 	}
 	session->approval_wake.notify_all();
+	session->question_wake.notify_all(); // the waiting questionnaire sees the cancel too
 	session->wake.notify_one();
 	Notify(id);
 	return true;
@@ -1379,6 +1448,67 @@ bool AgentSessionRuntime::DecideToolApproval(const String& id, const String& req
 	return true;
 }
 
+bool AgentSessionRuntime::GetPendingQuestion(const String& id, AgentQuestion& question) const
+{
+	if(remote_) {
+		String error; // no out-param on this signature; RemoteCall's diagnosis is discarded
+		ValueMap request;
+		request.Add("command", Value(String("question")));
+		request.Add("id", Value(id));
+		ValueMap response;
+		if(!RemoteCall(request, response, error))
+			return false;
+		if(!sJsonBool(response, "pending"))
+			return false;
+		if(!IsValueMap(response["question"]))
+			return false;
+		ValueMap entry(response["question"]);
+		question.request_id = sJsonStr(entry, "request_id");
+		question.text = sJsonStr(entry, "text");
+		question.options = sJsonStr(entry, "options"); // one answer per line, as published
+		question.created = sJsonInt(entry, "created");
+		// The replies omit the redundant session id; callers key their UIs by it.
+		question.session_id = id;
+		return true;
+	}
+	std::lock_guard<std::mutex> lock(mutex_);
+	RuntimeSession* session = FindLocked(id);
+	if(!session || !session->question_waiting || session->question_state != 0)
+		return false;
+	question = session->question;
+	return true;
+}
+
+bool AgentSessionRuntime::AnswerQuestion(const String& id, const String& answer, String& error)
+{
+	if(remote_) {
+		ValueMap request;
+		request.Add("command", Value(String("answer_question")));
+		request.Add("id", Value(id));
+		request.Add("answer", Value(answer));
+		ValueMap response;
+		return RemoteCall(request, response, error);
+	}
+
+	RuntimeSession* session;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(!session->question_waiting || session->question_state != 0) {
+			error = "no question is waiting in this thread";
+			return false;
+		}
+		session->question_answer = answer;
+		session->question_state = 1;
+	}
+	session->question_wake.notify_all();
+	return true;
+}
+
 // Task 11 B2: maps a gated tool call to its context area on the shared board --
 // empty when the call has no mappable area, and the gate then never consults.
 // File tools resolve their path against the directory the call would run in, so
@@ -1485,12 +1615,74 @@ bool AgentSessionRuntime::WaitToolApproval(RuntimeSession* raw, const ToolCall& 
 		raw->approval = AgentToolApproval();
 		run = raw->approval_policy.Decide(call.name, final_decision < 0 ? AgentToolDecision::DENY
 		                                                                : (AgentToolDecision)final_decision);
+		bool known = false;
+		for(const String& t : raw->info.approved_tools)
+			if(t == call.name) { known = true; break; }
+		if(run && final_decision == (int)AgentToolDecision::APPROVE_FOR_SESSION && !known) {
+			// Persist the remembered decision with the session so a resume or a daemon
+			// restart does not resurrect the prompt for a tool already allowed here.
+			raw->info.approved_tools.Add(call.name);
+			raw->info.updated = Now();
+			SaveCatalogLocked();
+		}
 	}
 	Notify(request.session_id);
 	// The resolution carries the decision for watchers (ManagerApp's view, replay logs); an
 	// attached client that decided it locally does not need its own echo back.
 	RelayApproval(request, "resolved", final_decision);
 	return run;
+}
+
+// The ask_question wait (Seppo 2026-12-30): publish the question, block the worker until the
+// operator answers -- or the session stops, which voids the wait exactly like a denied call.
+String AgentSessionRuntime::RaiseQuestion(RuntimeSession* raw, const String& text, const Vector<String>& options)
+{
+	AgentQuestion question;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_ || raw->shutdown.load() || raw->agent.cancel_requested.load())
+			return "Error: the session stopped before the question could be asked.";
+		// Options travel as one newline-joined string end to end: the tool schema's shape, the
+		// wire format, and this record -- staged-Core Vector assignment is move-only here.
+		String option_text;
+		for(int i = 0; i < options.GetCount(); i++) {
+			if(i)
+				option_text << "\n";
+			option_text << options[i];
+		}
+		question.session_id = raw->info.id;
+		question.request_id = Format("ask-%lld", Now());
+		question.text = text;
+		question.options = option_text;
+		question.created = Now();
+		raw->question = question;
+		raw->question_answer.Clear();
+		raw->question_state = 0;
+		raw->question_waiting = true;
+	}
+	// The conversation-change push rides along with the tool call's own append; this Notify keeps
+	// attached clients current even when the raise lands between two turns.
+	Notify(question.session_id);
+	bool answered = false;
+	String answer;
+	{
+		std::unique_lock<std::mutex> lock(mutex_);
+		raw->question_wake.wait(lock, [&] {
+			return raw->question_state != 0 || shutting_down_ || raw->shutdown.load() ||
+			       raw->agent.cancel_requested.load();
+		});
+		answered = raw->question_state == 1; // an answer that landed wins over a racing stop
+		if(answered)
+			answer = raw->question_answer;
+		raw->question_waiting = false;
+		raw->question_state = 0;
+		raw->question = AgentQuestion();
+		raw->question_answer.Clear();
+	}
+	if(!answered)
+		return "Error: the question was voided before an answer arrived (the session stopped or was "
+		       "interrupted); continue without it, or ask again after resuming.";
+	return answer;
 }
 
 void AgentSessionRuntime::RunSession(RuntimeSession* session)
@@ -1859,6 +2051,73 @@ bool AgentSessionRuntime::SetProject(const String& id, const String& project, St
 	return true;
 }
 
+bool AgentSessionRuntime::SetTty(const String& id, const String& endpoint, String& error)
+{
+	String clean = sNormalizeTtyEndpoint(endpoint);
+	if(remote_) {
+		return RemoteKeyVal("set_tty", id, "endpoint", endpoint, error);
+	}
+	if(!clean.IsEmpty()) {
+		for(wchar c : clean.ToWString())
+			if(c < 32 || c == 127) {
+				error = "a tty endpoint cannot contain control characters";
+				return false;
+			}
+		if(!FileExists(clean)) {
+			error = "tty endpoint not found (is its server running?): " + clean;
+			return false;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if(shutting_down_) {
+			error = "session runtime is shutting down";
+			return false;
+		}
+		RuntimeSession* session = FindLocked(id);
+		if(!session) {
+			error = "unknown agent session";
+			return false;
+		}
+		if(session->info.tty_endpoint == clean)
+			return true; // nothing to change
+		String old_endpoint = session->info.tty_endpoint;
+		int64 old_updated = session->info.updated;
+		session->info.tty_endpoint = clean;
+		session->agent.config.tty_endpoint = clean;
+		if(clean.IsEmpty()) {
+			// Detach: stop the bridge but keep the channel object -- the registered TtyTool
+			// holds a raw pointer to it and simply reports "not attached" from here on.
+			if(session->tty)
+				session->tty->Close();
+		}
+		else {
+			if(!session->tty)
+				session->tty = std::make_shared<TtyChannel>();
+			String tty_error;
+			if(!session->tty->Open(clean, tty_error)) {
+				// Roll the channel back to the previous attachment so config and channel agree.
+				String ignored;
+				session->tty->Open(old_endpoint, ignored);
+				session->info.tty_endpoint = old_endpoint;
+				session->agent.config.tty_endpoint = old_endpoint;
+				error = "cannot connect to " + clean + ": " + tty_error;
+				return false;
+			}
+		}
+		session->info.updated = Now();
+		if(!SaveCatalogLocked()) {
+			session->info.tty_endpoint = old_endpoint;
+			session->agent.config.tty_endpoint = old_endpoint;
+			session->info.updated = old_updated;
+			error = "failed to persist agent catalog";
+			return false;
+		}
+	}
+	Notify(id);
+	return true;
+}
+
 bool AgentSessionRuntime::LinkWorkspace(const String& id, const String& path, String& error)
 {
 	String folder;
@@ -1969,6 +2228,7 @@ bool AgentSessionRuntime::Delete(const String& id, String& error)
 		std::lock_guard<std::mutex> wait_lock(removed->wait_mutex);
 	}
 	removed->approval_wake.notify_all();
+	removed->question_wake.notify_all();
 	removed->wake.notify_one();
 	if(removed->worker.joinable())
 		removed->worker.join();
@@ -2130,6 +2390,7 @@ void AgentSessionRuntime::Shutdown()
 	StopBroker();
 	for(RuntimeSession* session : sessions) {
 		session->approval_wake.notify_all();
+		session->question_wake.notify_all();
 		session->wake.notify_one();
 	}
 	for(RuntimeSession* session : sessions)
@@ -2743,6 +3004,7 @@ static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
 	m.Add("accessed", Value((int)info.accessed));
 	m.Add("max_steps", Value(info.max_steps));
 	m.Add("shell_timeout_secs", Value(info.shell_timeout_secs));
+	m.Add("tty_endpoint", Value(info.tty_endpoint));
 	ValueArray pending;
 	for(const AgentPendingMessage& message : info.pending_messages) {
 		ValueMap entry;
@@ -2904,6 +3166,30 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 	}
 	else if(command == "tag") {
 		ok = runtime.SetProject(AsString(args["id"]), TrimBoth(AsString(args["tag"])), error);
+	}
+	else if(command == "set_tty") {
+		ok = runtime.SetTty(AsString(args["id"]), TrimBoth(AsString(args["endpoint"])), error);
+	}
+	else if(command == "question") {
+		// Read-only view of the question this session waits on from its ask_question tool. ok
+		// stays true with "pending": false when nothing waits -- absence is the normal state.
+		AgentQuestion question;
+		if(runtime.GetPendingQuestion(AsString(args["id"]), question)) {
+			ValueMap entry;
+			entry.Add("request_id", Value(question.request_id));
+			entry.Add("text", Value(question.text));
+			entry.Add("options", Value(question.options)); // one answer per line
+			entry.Add("created", Value((int)question.created));
+			response.Add("pending", true);
+			response.Add("question", entry);
+		}
+		else {
+			response.Add("pending", false);
+		}
+		ok = true;
+	}
+	else if(command == "answer_question") {
+		ok = runtime.AnswerQuestion(AsString(args["id"]), AsString(args["answer"]), error);
 	}
 	else if(command == "link_workspace") {
 		ok = runtime.LinkWorkspace(AsString(args["id"]), TrimBoth(AsString(args["path"])), error);
@@ -3222,7 +3508,12 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 	}
 	String reply;
 	char buffer[2048];
-	while(reply.GetCount() <= 128 * 1024) {
+	// Transcript replies carry the whole conversation graph, so their size grows with the
+	// session history -- a 128K cap truncated big transcripts into unparseable JSON and
+	// GetConversation failed even though the broker answered fine. 64M only guards against
+	// a runaway writer; the newline (or EOF) ends every real reply.
+	const int max_reply = 64 * 1024 * 1024;
+	while(reply.GetCount() <= max_reply) {
 		ssize_t count = ::recv(fd, buffer, sizeof(buffer), 0);
 		if(count <= 0)
 			break;
@@ -3281,7 +3572,9 @@ static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& reques
 	}
 	String reply;
 	char buffer[2048];
-	while(reply.GetCount() <= 128 * 1024) {
+	// See the POSIX block above: transcript replies scale with session history.
+	const int max_reply = 64 * 1024 * 1024;
+	while(reply.GetCount() <= max_reply) {
 		int count = ::recv(sock, buffer, sizeof(buffer), 0);
 		if(count <= 0)
 			break;

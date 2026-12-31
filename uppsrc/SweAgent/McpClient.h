@@ -1,10 +1,10 @@
 #ifndef _SweAgent_McpClient_h_
 #define _SweAgent_McpClient_h_
 
-class McpClient {
+class McpProcessClient {
 public:
-	McpClient();
-	~McpClient();
+	McpProcessClient();
+	~McpProcessClient();
 
 	bool Start(const String& command);
 	void Stop();
@@ -48,7 +48,7 @@ public:
 private:
 	static String ExtractContentText(const Value& contents);
 
-	mutable One<McpClient> client;
+	mutable One<McpProcessClient> client;
 	String server_command;
 	mutable String root_dir;
 };
