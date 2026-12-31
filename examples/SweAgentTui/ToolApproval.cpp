@@ -222,13 +222,16 @@ PopupSpec QuestionPageSpec(const AgentQuestion& question, int index, const Strin
 
 // The review page: every question with its (current) answer, then the submit row. An empty
 // answer reads as "not answered" through the whole flow -- picking and typing never store blank.
-PopupSpec QuestionOverviewSpec(const AgentQuestion& question, const Vector<String>& answers, const String& thread)
+// `warning` carries the re-prompt line after an incomplete submit attempt (the box stays open:
+// closing it would throw the walked pages away, live find 2026-12-31).
+PopupSpec QuestionOverviewSpec(const AgentQuestion& question, const Vector<String>& answers, const String& thread,
+                               const String& warning = String())
 {
 	enum { WIDTH = 84 };
 	PopupSpec s;
 	s.id = QUESTIONNAIRE_ID;
 	StringBuffer msg;
-	msg << "Review your answers, then submit.";
+	msg << (warning.IsEmpty() ? String("Review your answers, then submit.") : warning);
 	if(!thread.IsEmpty())
 		msg << "\n\n" << ClipCells("Thread: " + PrintableLine(thread), WIDTH);
 	s.message = String(msg);
@@ -268,6 +271,7 @@ bool AskMultiQuestionnaire(AgentSessionRuntime& runtime, const String& session_i
 	Vector<String> answers;
 	for(int i = 0; i < n; i++)
 		answers.Add(String());
+	String warning; // set by an incomplete submit, shown once on the next overview
 	int page = 0;
 	for(;;) {
 		if(page < n) {
@@ -300,8 +304,10 @@ bool AskMultiQuestionnaire(AgentSessionRuntime& runtime, const String& session_i
 			}
 			return false; // unknown row: treat as a deferral rather than guess
 		}
-		// The overview page.
-		PopupSpec overview = QuestionOverviewSpec(question, answers, thread);
+		// The overview page. An incomplete submit re-prompts HERE with the gaps named -- closing
+		// the box would lose the walked pages, and a silent defer reads as "nothing happened".
+		PopupSpec overview = QuestionOverviewSpec(question, answers, thread, warning);
+		warning.Clear();
 		PopupResult r = run(overview);
 		if(r.choice < 0)
 			return false;
@@ -310,9 +316,15 @@ bool AskMultiQuestionnaire(AgentSessionRuntime& runtime, const String& session_i
 			continue;
 		}
 		if(r.choice == n) { // Submit answers
+			int missing = 0;
 			for(int i = 0; i < n; i++)
 				if(answers[i].IsEmpty())
-					return false; // an unfinished batch defers instead of submitting blanks
+					missing++;
+			if(missing) {
+				warning = Format("%d question%s still unanswered -- answer them or press ESC to defer.",
+				                 missing, missing == 1 ? "" : "s");
+				continue;
+			}
 			String error;
 			return runtime.AnswerQuestions(session_id, answers, error);
 		}
