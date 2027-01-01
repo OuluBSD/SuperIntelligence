@@ -4137,6 +4137,15 @@ class SessionWindow : public TopWindow {
 		busy_probe_misses_ = busy ? 0 : busy_probe_misses_ + 1;
 		return busy;
 	}
+	// Event-borne truth for the periodic gates: while the selected thread's turn has been seen
+	// running (and no terminal event cleared it), the timers tick unconditionally. A long tool
+	// run pushes nothing for minutes; once the 3 s activity stamp expired, only the PACED busy
+	// probe kept the gates open, so "Processing(<time>)" froze for seconds and then jumped to
+	// the real elapsed time (Seppo 2027-01-02). A missed terminal event self-corrects: the
+	// heartbeat fetch refreshes the cached info the bar renders from within seconds.
+	bool TurnKnownRunning() const {
+		return details_ && !selected_id_.IsEmpty() && saw_running_.Get(selected_id_, false);
+	}
 	// What leaving an open conversation owes it: the draft, the view position and the access
 	// time. The old thread list did this in ShowList(); the two states that remain owe it the
 	// same when they take over from a conversation.
@@ -5204,7 +5213,7 @@ public:
 		if(ActiveTheme().scanner)
 			anim_.Set(-120, [this] {
 				if(fake_ || popup_open_ || !details_) return;
-				if(!(SessionEventFresh(selected_id_) || SessionProbablyBusy())) {
+				if(!(TurnKnownRunning() || SessionEventFresh(selected_id_) || SessionProbablyBusy())) {
 					// Belt for the OnChanged stamp drop: if a terminal event is ever missed the
 					// gates close with the frame still up -- hide it once instead of freezing it.
 					if(scanner_ticks_) {
@@ -5225,7 +5234,7 @@ public:
 			// synchronous RPCs. Skipped in fake replays -- their clock drives everything.
 			if(!fake_ && details_ && msecs() - cache_ms_ > 5000)
 				FetchStateAsync(0);
-			if(details_ && !diagnostics_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()))
+			if(details_ && !diagnostics_ && (TurnKnownRunning() || SessionEventFresh(selected_id_) || SessionProbablyBusy()))
 				UpdateSelectedStatus();
 			// Re-scan approvals/questions on this same beat: a turn parked in WaitToolApproval
 			// emits NO stream events, so the event-driven scan raced ahead of the approval
