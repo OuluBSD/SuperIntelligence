@@ -5024,6 +5024,17 @@ public:
 				FetchStateAsync(0);
 			if(details_ && !diagnostics_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()))
 				UpdateSelectedStatus();
+			// Re-scan approvals/questions on this same beat: a turn parked in WaitToolApproval
+			// emits NO stream events, so the event-driven scan raced ahead of the approval
+			// registering and nothing ever re-fired -- the gate popup stayed invisible while
+			// the worker waited (Seppo's aria seat, 2027-01-01). The shared stamp keeps the
+			// two scan paths from doubling up; the busy gate keeps it near-free when idle.
+			if(!fake_ && details_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()) &&
+			   msecs() >= approval_check_next_ms_) {
+				approval_check_next_ms_ = msecs() + 750;
+				CheckApprovals();
+				CheckQuestions();
+			}
 		});
 	}
 	bool HandleKey(dword key) {
