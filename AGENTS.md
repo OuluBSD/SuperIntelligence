@@ -34,11 +34,36 @@
 | `examples/SweAgentDemo` | `examples/SweAgentDemo` | Console App | SWE-agent test suite and runner |
 | `examples/Playground` | `examples/Playground` | GUI App | Standalone AI Playground workbench |
 | `AgentSessionManager` | `uppsrc/AgentSessionManager` | Console App | AI agent CLI session inspector and converter (Claude, Kilo, Antigravity) |
-| `SweAgentBrokerHost` | `uppsrc/SweAgentBrokerHost` | Console App | Headless session/message broker host for ops and ingestion tests (`--seed` plants the squawk/digest-receiver sessions); works on Linux (AF_UNIX) and Windows (loopback TCP descriptor) |
+| `SweAgentBrokerHost` | `uppsrc/SweAgentBrokerHost` | Console App | Headless session/message broker host for ops and ingestion tests (`--seed` plants the squawk/digest-receiver sessions); works on Linux and FreeBSD (AF_UNIX) and Windows (loopback TCP descriptor) |
 | `Analysis/CorpusScore` | `uppsrc/Analysis/CorpusScore` | Console App / Lib | Headless personal-corpus scoring CLI (unigram, bigram, chargram, cooccurrence) |
 | `tests/ChatCheck` | `tests/ChatCheck` | Test Suite | Chat client and conversation checks (`--openrouter` for a live run) |
 | `tests/ChatCtrlCheck` | `tests/ChatCtrlCheck` | Test Suite (GUI) | Chat GUI checks; run under Xvfb with a scratch HOME (`--shots=DIR` saves each layout x style) |
 | `tests/CorpusScoreCheck` | `tests/CorpusScoreCheck` | Test Suite | Automated model, tokenization, table generation, and scoring unit tests |
+
+---
+
+## Fleet Zones and Unix-User Agents (`docs/zone-fleet.md`)
+
+This repo runs as a shared clone inside per-machine **zones**: unix-user worker
+agents (emily/amelia on .57, ada/alice on .105, grace/edith on .106) each drive
+a SweAgentTui seat against the same checkout, with one serialized compile queue
+and one shared U++ output cache. Full architecture, lifecycle, sync rails and
+the traps catalogue live in `docs/zone-fleet.md`; per-box operational detail in
+each box's `/srv/zone/README.md`.
+
+Conventions that matter when working inside a zone clone:
+
+- Build through the zone toolchain (`uppb` / profile-pinned `uppbuilder`,
+  shared `umk`) so outputs land in `/srv/zone/cache/upp.out`; builds serialize
+  through the queue shim — wait your turn, it journals to `builds.log`.
+- Clones are `core.sharedRepository=group` and group-writable for everyone in
+  the `zone` group; never tighten ownership or permissions you find there, and
+  keep new files group-writable.
+- Commit small and push early: inter-zone sync (`zonsync`, 5-min cadence)
+  fast-forwards clean trees from GitHub only — a long-lived dirty tree blocks
+  propagation for every other machine.
+- Commits land directly on `main` (Seppo's standing directive); commit identity
+  is Seppo Pakonen's — agents get no GitHub identity of their own.
 
 ---
 
