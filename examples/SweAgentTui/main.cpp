@@ -2602,6 +2602,13 @@ class SessionWindow : public TopWindow {
 		String id = selected_id_;
 		auto guard = alive_;
 		AgentSessionRuntime *rt = runtime_.get();
+		// The previous worker clears fetch_inflight_ just BEFORE it finishes (posted callback and
+		// return still to run), so a fresh StartFetch can legally arrive while that std::thread is
+		// still joinable -- assigning over a joinable thread calls terminate() (crash.txt, 105).
+		// Nobody joins mid-run anyway (the destructor only joins if still joinable at teardown),
+		// so detach instead of blocking the UI thread on a join.
+		if(fetch_thread_.joinable())
+			fetch_thread_.detach();
 		fetch_thread_ = std::thread([this, guard, rt, id] {
 			Conversation conv;
 			AgentSessionInfo info;
