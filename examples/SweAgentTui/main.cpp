@@ -1,6 +1,8 @@
 #include <CtrlLib/CtrlLib.h>
 #include <SweAgent/SweAgent.h>
 #include <Manager/Manager.h>
+#include <mutex>
+#include <thread>
 #ifdef PLATFORM_TUI
 #include <CtrlCore/TuiFontSys.h>
 #include <CtrlCore/TuiDraw.h>
@@ -2068,6 +2070,26 @@ class SessionWindow : public TopWindow {
 	VectorMap<String, int> session_activity_ms_;
 	dword busy_probe_next_ms_ = 0;
 	int   busy_probe_misses_ = 0;
+	// Async state cache (Seppo 2027-01-01: the TUI went unresponsive and the clock stopped
+	// updating while the agent processed heavily). Hot paths used to run GetConversation +
+	// GetInfo RPCs and a full transcript render synchronously on the UI thread per stream
+	// delta; with a big context and a busy daemon each round trip could take seconds, starving
+	// keys, ticks and redraws alike (same family as the recvfrom wedge). Now ONE worker fetches
+	// conversation+info for the selected session, caches the pair under cache_mutex_, and posts
+	// the render back through PostCallback; deltas only mark dirty and the coalescer caps the
+	// render rate with a trailing run. Fake replays keep the old fully synchronous path.
+	mutable std::mutex cache_mutex_;
+	Conversation cached_conv_;
+	AgentSessionInfo cached_info_;
+	String cache_session_;
+	bool cache_valid_ = false;
+	std::atomic<int64> cache_ms_{0};             // when the cached pair was fetched
+	std::atomic<int64> last_fetch_start_ms_{0};  // pacing reference for FetchStateAsync
+	std::atomic<bool> fetch_inflight_{false};
+	std::atomic<bool> fetch_dirty_{false};       // a request landed while a fetch was flying
+	std::thread fetch_thread_;
+	int fetch_timer_token_ = 0;                  // one-shot trailing-fetch timer
+	int64 approval_check_next_ms_ = 0;           // paces the List-driven approval/question scan
 	String last_opened_;                          // the last thread opened (for the exit summary)
 	// Kilo composer (themes with composer_panel): the panel, '/' commands, '!' shell mode,
 	// /compact; toasts; copy on select. --kilo-composer-replay: its fake provider.
@@ -2538,9 +2560,124 @@ class SessionWindow : public TopWindow {
 		// The input bar's time now, not at the next 1 s tick (the fake clock moved with the key).
 		UpdateSelectedStatus();
 	}
+	// State-fetch plumbing for the async cache (see the member block). sFetchState runs on the
+	// worker thread; everything else here touches the cache or posts back to the UI thread.
+	static bool sFetchState(AgentSessionRuntime *rt, const String& id, Conversation& conv, AgentSessionInfo& info) {
+		if(!rt)
+			return false;
+		bool okc = rt->GetConversation(id, conv);
+		rt->GetInfo(id, info);
+		return okc;
+	}
+	bool FetchStateSync() {
+		Conversation conv;
+		AgentSessionInfo info;
+		bool okc = sFetchState(runtime_.get(), selected_id_, conv, info);
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		cached_conv_ = conv;
+		cached_info_ = info;
+		cache_session_ = selected_id_;
+		cache_valid_ = okc;
+		cache_ms_ = msecs();
+		return okc;
+	}
+	bool TakeCachedState(const String& id, Conversation& conv, AgentSessionInfo& info,
+	                     int64 max_age_ms = (int64)1 << 60) const {
+		std::lock_guard<std::mutex> lock(cache_mutex_);
+		if(!cache_valid_ || cache_session_ != id)
+			return false;
+		if(msecs() - cache_ms_ > max_age_ms)
+			return false;
+		conv = cached_conv_;
+		info = cached_info_;
+		return true;
+	}
+	void StartFetch() {
+		bool expected = false;
+		if(!fetch_inflight_.compare_exchange_strong(expected, true)) {
+			fetch_dirty_ = true;
+			return;
+		}
+		last_fetch_start_ms_ = msecs();
+		String id = selected_id_;
+		auto guard = alive_;
+		AgentSessionRuntime *rt = runtime_.get();
+		fetch_thread_ = std::thread([this, guard, rt, id] {
+			Conversation conv;
+			AgentSessionInfo info;
+			bool okc = sFetchState(rt, id, conv, info);
+			{
+				std::lock_guard<std::mutex> lock(cache_mutex_);
+				cached_conv_ = conv;
+				cached_info_ = info;
+				cache_session_ = id;
+				cache_valid_ = okc;
+				cache_ms_ = msecs();
+			}
+			fetch_inflight_ = false;
+			PostCallback([this, guard, id] {
+				if(!guard->load()) return;
+				Conversation conv;
+				AgentSessionInfo info;
+				{
+					std::lock_guard<std::mutex> lock(cache_mutex_);
+					if(cache_session_ != id || !cache_valid_)
+						return; // the thread moved on or the fetch failed; a newer run will render
+					conv = cached_conv_;
+					info = cached_info_;
+				}
+				RenderConversation(conv, info);
+				UpdateStatus(info, stream_text_.Find(id) >= 0 ? String(" streaming") : String(), &conv);
+				if(fetch_dirty_.exchange(false))
+					FetchStateAsync(0);
+			});
+		});
+	}
+	// Coalesced async refresh for the hot paths: callers that must NOT block the UI thread.
+	// Requests during a flying fetch set the dirty flag (one trailing run after it lands);
+	// requests inside the gap window arm a one-shot timer instead of spawning threads per delta.
+	void FetchStateAsync(int64 min_gap_ms = 120) {
+		if(fake_ || !details_ || selected_id_.IsEmpty() || !runtime_) {
+			RefreshConversation();
+			return;
+		}
+		if(fetch_inflight_) {
+			fetch_dirty_ = true;
+			return;
+		}
+		int64 now = msecs();
+		int64 elapsed = now - last_fetch_start_ms_;
+		if(elapsed < min_gap_ms) {
+			fetch_dirty_ = true;
+			UPP::KillTimeCallback(&fetch_timer_token_);
+			auto guard = alive_;
+			UPP::SetTimeCallback(int(min_gap_ms - elapsed), [this, guard] {
+				if(!guard->load()) return;
+				if(!fetch_inflight_ && fetch_dirty_.exchange(false))
+					StartFetch();
+			}, &fetch_timer_token_);
+			return;
+		}
+		StartFetch();
+	}
 	void RefreshConversation(bool initial = false) {
-		Conversation snapshot;
-		if(!selected_id_.IsEmpty() && runtime_->GetConversation(selected_id_, snapshot)) {
+		if(selected_id_.IsEmpty() || !runtime_) return;
+		if(!FetchStateSync()) return;
+		Conversation conv;
+		AgentSessionInfo info;
+		{
+			std::lock_guard<std::mutex> lock(cache_mutex_);
+			conv = cached_conv_;
+			info = cached_info_;
+		}
+		RenderConversation(conv, info, initial);
+	}
+	// The pure-UI render pass -- zero RPCs. snapshot/info arrive from the caller (sync fetch,
+	// the async cache, or a replay provider); extracted from the old RefreshConversation body
+	// so the worker thread can hand its fetched pair straight here through PostCallback.
+	void RenderConversation(const Conversation& snapshot_in, const AgentSessionInfo& info, bool initial = false) {
+		Conversation snapshot = snapshot_in;   // local copy: the browse-note splice mutates it
+		{
 			Size cell = CellSize();
 			int width = cell.cx > 0 ? max(2, transcript_.GetSize().cx / cell.cx - 11) : 70;
 			String streamed, snapshot_answer, remainder, live_src;
@@ -2582,8 +2719,6 @@ class SessionWindow : public TopWindow {
 				note_msg = nm.id;
 			}
 			if(ActiveTheme().message_panels) {
-				AgentSessionInfo info;
-				runtime_->GetInfo(selected_id_, info);
 				bool running = info.status == "running" || info.status == "queued";
 				// The window's columns: the rows end two cells before the right edge, as kilo's,
 				// which leaves the scrollbar its own column. At most two more than fit in the
@@ -2610,11 +2745,10 @@ class SessionWindow : public TopWindow {
 			else {
 			TranscriptPresentation display = FormatTranscript(snapshot, width, override_id, live_src);
 			if(override_id < 0 && !remainder.IsEmpty()) display.Message("assistant", remainder);
-			AgentSessionInfo info; // a failed turn (no key, bad model, HTTP error) ends with its error
-			if(runtime_->GetInfo(selected_id_, info) && info.status == "error" && !info.last_error.IsEmpty())
+			// a failed turn (no key, bad model, HTTP error) ends with its error
+			if(info.status == "error" && !info.last_error.IsEmpty())
 				display.Put("Error: " + SafeTranscriptText(ReadableTurnError(info.last_error)) + "\n");
-			else if(runtime_->GetInfo(selected_id_, info)
-			        && (info.status == "running" || info.status == "queued") && !info.retry_notice.IsEmpty())
+			else if((info.status == "running" || info.status == "queued") && !info.retry_notice.IsEmpty())
 				display.Put(SafeTranscriptText(info.retry_notice) + "\n");
 			if(initial || display.text != rendered_text_) {
 				transcript_.SetParagraphStyles(display.styles);
@@ -2626,8 +2760,7 @@ class SessionWindow : public TopWindow {
 				snapshot.Remove(note_msg); // the note was render-only; the snapshot goes on untouched
 			CheckToolCalls(selected_id_, ConversationProgress(snapshot, false));
 			int64 in, out;
-			AgentSessionInfo now;
-			bool running = runtime_->GetInfo(selected_id_, now) && (now.status == "running" || now.status == "queued");
+			bool running = info.status == "running" || info.status == "queued";
 			// A compaction or shell job is no turn: the counter keeps the last complete context.
 			ConversationTokens(snapshot, in, out, running && job_kind_.Find(selected_id_) < 0);
 			String tokens = TokenCounterText(in, out);
@@ -2640,13 +2773,28 @@ class SessionWindow : public TopWindow {
 	int    suggest_source_ = -1;
 	String suggest_;
 	// The input bar: noctium's idle and busy texts, or the replay diagnostics.
-	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String()) {
+	void UpdateStatus(const AgentSessionInfo& info, const String& suffix = String(),
+	                  const Conversation* conv = nullptr) {
 		UpdateComposerFrame(info);
 		if(diagnostics_) { composer_.GhostHint(String()); status_.SetText(SessionStatus(info) + suffix); return; }
 		bool running = info.status == "running" || info.status == "queued";
 		TurnProgress progress;
 		Conversation snapshot;
-		if(runtime_->GetConversation(info.id, snapshot)) progress = ConversationProgress(snapshot, running);
+		// The progress/hint pass used to fetch the whole conversation per call -- on the UI
+		// thread, per stream delta. Take the caller's copy or the warm cache first; the sync
+		// RPC remains only for a cold cache (thread just opened, broker path lost).
+		bool have_snapshot = false;
+		if(conv) {
+			snapshot = *conv;
+			have_snapshot = true;
+		}
+		else {
+			AgentSessionInfo cached;
+			have_snapshot = TakeCachedState(info.id, snapshot, cached, 2500);
+			if(!have_snapshot)
+				have_snapshot = runtime_->GetConversation(info.id, snapshot);
+		}
+		if(have_snapshot) progress = ConversationProgress(snapshot, running);
 		// Seppo 2026-12-30: the theme's invite belongs to empty threads only. Once the conversation
 		// has an answer, the ghost carries the operator-reply suggestion pulled from its tail; a
 		// thread without one shows no hint at all rather than the static invite.
@@ -3626,8 +3774,23 @@ class SessionWindow : public TopWindow {
 		ShowToast("Copied to clipboard");
 	}
 	void UpdateSelectedStatus(const String& suffix = String()) {
+		// Cache-first: the per-second tick used to spend a GetInfo (and inside UpdateStatus a
+		// whole-conversation RPC) on the UI thread every second while a turn ran. A warm cache
+		// answers the tick with zero RPCs; only a cold one probes synchronously (once -- the
+		// probe also kicks the async fetcher, so the next ticks hit the cache).
+		if(!details_ || !runtime_) return;
+		Conversation conv;
 		AgentSessionInfo info;
-		if(details_ && runtime_->GetInfo(selected_id_, info)) UpdateStatus(info, suffix);
+		if(TakeCachedState(selected_id_, conv, info, 2500)) {
+			UpdateStatus(info, suffix, &conv);
+			return;
+		}
+		if(fetch_inflight_ || msecs() - last_fetch_start_ms_ < 3000)
+			return; // a fetch is covering this tick; skipping it beats parking the UI on an RPC
+		if(runtime_->GetInfo(selected_id_, info)) {
+			FetchStateAsync(0);
+			UpdateStatus(info, suffix);
+		}
 	}
 	void FocusChanged(bool history) {
 		UpdateNavigation(history);
@@ -4103,11 +4266,18 @@ private:
 				}
 			}
 			if(details_ && selected_id_ == info.id) {
-				RefreshConversation(); UpdateStatus(info);
+				UpdateStatus(info);   // progress/hint ride the warm cache, not a fresh RPC
+				FetchStateAsync(0);   // the change just landed: fetch+render promptly
 				header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
 			}
-			CheckApprovals();
-			CheckQuestions();
+			// The approval/question scan lists every session over RPC; on a changed-event storm
+			// that ran per event on the UI thread. Paced: an approval still surfaces within
+			// three-quarters of a second, and the daemon's own waiting-call events retrigger it.
+			if(msecs() >= approval_check_next_ms_) {
+				approval_check_next_ms_ = msecs() + 750;
+				CheckApprovals();
+				CheckQuestions();
+			}
 		});
 	}
 	// The duration of the turn that just ended (by its user message), or that it was stopped.
@@ -4219,10 +4389,21 @@ private:
 					status_.SetText("Stream error: " + error);
 			}
 			if(details_ && selected_id_ == session_id) {
-				RefreshConversation();
-				AgentSessionInfo info;
-				if(runtime_->GetInfo(session_id, info))
-					UpdateStatus(info, kind == AgentSessionStreamKind::TEXT_DELTA ? " streaming" : "");
+				// The delta text already rides stream_text_ above; rendering waits for the
+				// coalesced async fetch (~8 fps worst case, trailing run always lands) instead
+				// of dragging a conversation RPC + full render through every single delta on
+				// the UI thread. Boundaries and errors stay urgent (gap 0). Fake replays keep
+				// the old synchronous path for determinism.
+				if(fake_) {
+					RefreshConversation();
+					AgentSessionInfo info;
+					if(runtime_->GetInfo(session_id, info))
+						UpdateStatus(info, kind == AgentSessionStreamKind::TEXT_DELTA ? " streaming" : "");
+				}
+				else {
+					bool hot = kind == AgentSessionStreamKind::TEXT_DELTA || reasoning;
+					FetchStateAsync(hot ? 120 : 0);
+				}
 			}
 		});
 	}
@@ -4294,7 +4475,22 @@ public:
 		else
 			composer_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
 		navigation_.SetRect(0, max(0, sz.cy - row), sz.cx, row);
-		if(runtime_ && details_) RefreshConversation();
+		if(runtime_ && details_) {
+			// Relayouts used to re-fetch and re-render the whole conversation each time. The
+			// cached pair repaints instantly; only a cold cache asks the fetcher (fake replays
+			// stay synchronous).
+			if(fake_) {
+				RefreshConversation();
+			}
+			else {
+				Conversation conv;
+				AgentSessionInfo info;
+				if(TakeCachedState(selected_id_, conv, info))
+					RenderConversation(conv, info);
+				else
+					FetchStateAsync(0);
+			}
+		}
 	}
 	SessionWindow(bool fake, const String& work, bool viewport_test = false, bool markdown_test = false,
 	              bool thread_view_test = false, bool tools_test = false, bool kilo_test = false,
@@ -4470,6 +4666,11 @@ public:
 		// counts seconds. The front page has nothing to tick.
 		tick_.Set(-1000, [this] {
 			if(popup_open_) return;
+			// Heartbeat: keep the state cache warm even when events go quiet (a long tool run
+			// can leave minutes without a single pushed event), so ticks never fall back to
+			// synchronous RPCs. Skipped in fake replays -- their clock drives everything.
+			if(!fake_ && details_ && msecs() - cache_ms_ > 5000)
+				FetchStateAsync(0);
 			if(details_ && !diagnostics_ && (SessionEventFresh(selected_id_) || SessionProbablyBusy()))
 				UpdateSelectedStatus();
 		});
@@ -4649,6 +4850,12 @@ public:
 		}
 		tick_.Kill();
 		anim_.Kill();
+		// The state fetcher joins BEFORE anything is torn down: its worker reads runtime_ and
+		// writes the cache, so no destructor step may run under it. Its posted render is
+		// lifetime-guarded like every other callback here.
+		UPP::KillTimeCallback(&fetch_timer_token_);
+		if(fetch_thread_.joinable())
+			fetch_thread_.join();
 		alive_->store(false); Ctrl::DeinstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::DeinstallMouseHook(SessionPointerHook);
 		s_session_window = nullptr;
