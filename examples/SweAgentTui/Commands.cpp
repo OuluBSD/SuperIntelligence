@@ -99,6 +99,10 @@ static const CommandDef COMMANDS[] = {
 	  { { K_ALT_M, "alt+m", CW_THREAD }, {} }, "/menubar", false, 0, true },
 	{ CMD_QUIT, "Quit", "App", "Leave SweAgentTui",
 	  { { K_F10, "f10", CW_ANY }, {} }, "/quit", false, 0, true },
+	// Restart onto the (possibly rebuilt) executable at the launcher path (Seppo, 2027-01-01):
+	// zone rebuilds used to demand an operator-side kill+relaunch cycle per seat.
+	{ CMD_RESTART, "Restart", "App", "Restart this frontend on its launcher path -- picks up a rebuilt executable; sessions stay on the broker",
+	  { {}, {} }, "/restart", false, 0, true },
 };
 
 static const char *SECTIONS[] = { "Thread", "Prompt", "Agent", "View", "Threads", "App" };
@@ -343,7 +347,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /exit ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
@@ -366,7 +370,7 @@ bool RunCommandTests()
 		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e, ctrl+e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
-		"#App|Configuration [c]|Toggle the menu bar [alt+m]|Quit [f10]|";
+		"#App|Configuration [c]|Toggle the menu bar [alt+m]|Quit [f10]|Restart|";
 	ok &= CommandExpect(PaletteShape(thread, String()) == want_thread, "thread palette: " + PaletteShape(thread, String()));
 	ok &= CommandExpect(thread.items[2].detail == "/compact" && thread.items[0].detail.IsEmpty() &&
 	                    thread.items[11].detail == "/unstash",

@@ -1997,7 +1997,7 @@ public:
 static bool FrontPageCommand(int id) {
 	switch(id) {
 	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
-	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS: case CMD_BROWSE:
+	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS: case CMD_BROWSE: case CMD_RESTART:
 		return true;
 	}
 	return false;
@@ -3144,6 +3144,66 @@ class SessionWindow : public TopWindow {
 				quit_confirmed_ = true;
 			}
 			Break();
+			return true;
+		}
+		case CMD_RESTART: {
+			// Re-exec over the launcher path (Seppo, 2027-01-01): a rebuild replaces the cache
+			// file by rename while this process keeps running on the old inode; execv resolves
+			// the PATH again and lands on the new binary -- same pid, same tty, the pane never
+			// drops to a shell. Threads/history/pending questions live in the broker daemon and
+			// survive; only an unsent composer draft is lost, hence the confirm.
+			PopupSpec s;
+			s.id = "restart-confirm";
+			s.message = "Restart SweAgentTui?\n\n"
+			            "Threads, history and pending questions stay saved on the broker.\n"
+			            "Text still unsent in the composer is lost.";
+			s.rows << "Restart" << "Stay";
+			if(ShowPopup(s).choice != 0)
+				return true;
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
+			std::string raw;
+			{
+				char buf[4096];
+				int fd = ::open("/proc/self/cmdline", O_RDONLY);
+				if(fd >= 0) {
+					for(;;) {
+						int n = ::read(fd, buf, sizeof(buf));
+						if(n <= 0)
+							break;
+						raw.append(buf, (size_t)n);
+					}
+					::close(fd);
+				}
+			}
+			Vector<String> args;
+			size_t pos = 0;
+			for(;;) {
+				size_t z = raw.find('\0', pos);
+				String a(raw.substr(pos, z == std::string::npos ? std::string::npos : z - pos).c_str());
+				if(!a.IsEmpty())
+					args.Add(a);
+				if(z == std::string::npos)
+					break;
+				pos = z + 1;
+			}
+			if(args.IsEmpty()) {
+				ShowPopup(ErrorSpec("cannot restart: no invocation path known"));
+				return true;
+			}
+			String path = args[0];
+			if(::access(~path, R_OK | X_OK) != 0) {
+				ShowPopup(ErrorSpec("cannot restart: " + path + " is not executable"));
+				return true;
+			}
+			std::vector<const char *> argv;
+			for(int i = 0; i < args.GetCount(); i++)
+				argv.push_back(~args[i]);   // the Strings above outlive every conversion
+			argv.push_back(nullptr);
+			::execv(~path, const_cast<char *const *>(argv.data()));
+			ShowPopup(ErrorSpec("restart failed: " + path));
+#else
+			ShowPopup(ErrorSpec("restart is only supported on the Linux/BSD launcher builds"));
+#endif
 			return true;
 		}
 		}
@@ -5076,7 +5136,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
