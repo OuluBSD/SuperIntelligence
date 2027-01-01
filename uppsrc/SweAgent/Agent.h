@@ -39,6 +39,9 @@ public:
 	Event<const String&, const String&>   WhenObservation;
 	Event<const String&>                  WhenFinished;
 	Event<const String&>                  WhenError;
+	// Live progress while a transport-level failure is retried with backoff (network-outage resilience):
+	// "retrying in 30s (network wait 3): connect failed". Non-terminal — the turn keeps going.
+	Event<const String&>                  WhenRetry;
 	Event<const ChatResult&>          WhenGeneration;
 	Event<const Conversation&>         WhenConversationChanged;
 	Event<const String&>                WhenInputAccepted;

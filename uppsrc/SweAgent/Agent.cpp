@@ -361,6 +361,9 @@ bool Agent::Compact(const String& instructions, bool preserve_cancel)
 	ChatMessage response;
 	if(WhenResponseStart)
 		WhenResponseStart();
+	OpenAiCompatibleProvider* pre_op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
+	if(pre_op && WhenRetry)
+		pre_op->on_retry_message = [this](const String& m) { LOG("Agent: " << m); WhenRetry(m); };
 	provider->SetCancelToken(&cancel_requested);
 	bool generated;
 	if(WhenTextDelta)
@@ -569,6 +572,8 @@ bool Agent::ExecuteTask(const String& instructions, bool preserve_cancel)
 			WhenResponseStart();
 		provider->SetCancelToken(&cancel_requested);
 		OpenAiCompatibleProvider* op = dynamic_cast<OpenAiCompatibleProvider*>(provider);
+		if(op && WhenRetry)
+			op->on_retry_message = [this](const String& m) { LOG("Agent: " << m); WhenRetry(m); };
 		bool generated;
 		if(WhenReasoningDelta) {
 			generated = provider->ChatCompletionStreamWithReasoning(GetMessages(), turn_tools, model, response,

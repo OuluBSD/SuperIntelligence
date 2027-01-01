@@ -469,6 +469,59 @@ CONSOLE_APP_MAIN
 		      && oc.BuildPrompt().GetCount() == 1, "a file without the new keys loads");
 	}
 
+	// Network-outage resilience: a transport-level failure (no HTTP reply at all) waits with an
+	// escalating, cancellable backoff instead of burning every model candidate in under a second.
+	{
+		AiProvider dead;
+		dead.base_url = "http://127.0.0.1:1/";   // nothing listens: instant ECONNREFUSED, status stays 0
+		dead.model = "m/x";
+		Vector<ChatMessage> msgs;
+		msgs.Add(ChatMessage("user", "hi"));
+		ChatOptions o;
+		o.stream = false;
+		o.timeout_s = 5;
+		o.net_retry_waits = 3;
+		o.net_retry_base_s = 1;
+		o.net_retry_cap_s = 2;
+		int waits = 0, first_delay = -1, last_delay = -1;
+		int64 t0 = msecs();
+		ChatResult r = ChatCompletion(dead, SecretLookup(), msgs, o, {}, nullptr, {},
+		    [&](int wait_no, int delay_s, const String& reason) {
+				waits++;
+				if(wait_no == 1)
+					first_delay = delay_s;
+				last_delay = delay_s;
+				CHECK(reason.GetCount() > 0, "the retry report carries the transport reason");
+			});
+		int64 spent = msecs() - t0;
+		CHECK(waits == 3 && first_delay == 1 && last_delay == 2 && !r.ok && !r.cancelled,
+		      "transport failure: 3 waits reported with escalating delays capped at 2s");
+		CHECK(r.attempts.GetCount() == 4 && r.attempts[0].status == 0 && r.attempts.Top().status == 0,
+		      "each wait retried the SAME candidate; every attempt logged with status 0");
+		CHECK(r.error.Find("m/x") >= 0, "exhausted waits surface the model-prefixed error: " + r.error);
+		CHECK(spent >= 2800, "the waits really slept (~5s scheduled): " + AsString(spent) + "ms");
+	}
+	{
+		AiProvider dead;
+		dead.base_url = "http://127.0.0.1:1/";
+		dead.model = "m/x";
+		Vector<ChatMessage> msgs;
+		msgs.Add(ChatMessage("user", "hi"));
+		ChatOptions o;
+		o.stream = false;
+		o.timeout_s = 5;
+		o.net_retry_waits = 10;
+		o.net_retry_base_s = 5;
+		o.net_retry_cap_s = 60;
+		std::atomic<bool> cancel(false);
+		int64 t0 = msecs();
+		ChatResult r = ChatCompletion(dead, SecretLookup(), msgs, o, {}, &cancel, {},
+		    [&](int wait_no, int, const String&) { if(wait_no == 1) cancel = true; });
+		int64 spent = msecs() - t0;
+		CHECK(r.cancelled && r.error == "cancelled" && spent < 3000,
+		      "cancel during a network wait ends the call at once (" + AsString(spent) + "ms)");
+	}
+
 	if(!keep)
 		DeleteFolderDeep(work);
 	if(sFailures) {

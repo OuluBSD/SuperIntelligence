@@ -342,7 +342,8 @@ bool ParseChatReply(const String& json, ChatResult& r)
 
 ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, const Vector<ChatMessage>& messages,
                           const ChatOptions& opt, Function<void (const String&)> on_text, std::atomic<bool> *cancel,
-                          Function<void (const String&)> on_reasoning)
+                          Function<void (const String&)> on_reasoning,
+                          Function<void (int wait_no, int delay_s, const String& reason)> on_retry)
 {
 	ChatResult r;
 	int64 t0 = msecs();
@@ -358,6 +359,7 @@ ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, cons
 	String url = p.GetChatEndpoint();
 	int budget = opt.fallback ? max(1, opt.max_attempts) : 1;   // gone / non-chat models don't count
 	int attempts = opt.fallback ? candidates.GetCount() : 1;
+	int net_waits = 0;    // transport-level backoff waits used so far (separate from the model budget)
 
 	ChatOptions ropt = opt;            // reasoning may change per model
 	bool reasoning_retry = false;
@@ -450,6 +452,33 @@ ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, cons
 					at.error << ": " << sErrorText(e["error"]);
 				else if(TrimBoth(detail).GetCount())
 					at.error << ": " << TrimBoth(detail.Left(300));
+			}
+			if(at.status == 0 && !delivered && opt.net_retry_waits > 0 && net_waits < opt.net_retry_waits) {
+				// No HTTP reply at all: the network (or the server process) is down. Every candidate is
+				// equally unreachable, so wait with an escalating, cancellable backoff and retry the SAME
+				// candidate instead of burning the model budget through dead DNS in under a second.
+				int base = opt.net_retry_base_s > 0 ? opt.net_retry_base_s : 5;
+				int cap  = opt.net_retry_cap_s  > 0 ? opt.net_retry_cap_s  : 60;
+				int delay = min(cap, base << min(net_waits, 6));
+				net_waits++;
+				LOG("ChatCompletion: transport failure (" << at.error << "); waiting " << delay
+				    << "s before retry " << net_waits << "/" << opt.net_retry_waits << " of " << model);
+				if(on_retry)
+					on_retry(net_waits, delay, at.error);
+				for(int waited_ms = 0; waited_ms < delay * 1000; waited_ms += 250) {
+					if(cancel && *cancel)
+						break;
+					Sleep(min(250, delay * 1000 - waited_ms));
+				}
+				if(cancel && *cancel) {
+					r.cancelled = true;
+					r.text = text;
+					r.model = model;
+					r.error = at.error = "cancelled";
+					break;
+				}
+				a--;    // stay on this candidate; the loop's a++ nets out
+				continue;
 			}
 			String invalid = ChatInvalidModel(at.status, at.error);
 			int k = invalid.GetCount() && !delivered ? FindIndex(candidates, invalid) : -1;

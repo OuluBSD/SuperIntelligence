@@ -435,6 +435,16 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		}
 		Notify(id);
 	};
+	agent.WhenRetry = [this, raw](const String& notice) {
+		String id = raw->info.id;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			raw->info.retry_notice = notice;
+			raw->info.updated = Now();
+			SaveCatalogLocked();
+		}
+		Notify(id);
+	};
 	return session;
 }
 
@@ -497,6 +507,7 @@ static void sReadSessionJson(const ValueMap& m, AgentSessionInfo& info)
 	info.agent_mode = sJsonStr(m, "agent_mode", "code");
 	info.provider_endpoint = sJsonStr(m, "provider_endpoint");
 	info.last_error = sJsonStr(m, "last_error");
+	info.retry_notice = sJsonStr(m, "retry_notice");
 	info.usage_report = sJsonStr(m, "usage_report");
 	info.accessed = sJsonInt(m, "accessed");
 	info.max_steps = sJsonInt(m, "max_steps"); // <= 0 = unlimited; absent key keeps that default
@@ -1833,6 +1844,7 @@ void AgentSessionRuntime::RunSession(RuntimeSession* session)
 				session->info.last_error.Clear();
 			else if(!session->agent.cancel_requested.load() && session->info.last_error.IsEmpty())
 				session->info.last_error = "agent turn failed";
+			session->info.retry_notice.Clear();   // the terminal state supersedes any live retry countdown
 			session->info.updated = Now();
 			SaveCatalogLocked();
 		}
@@ -3127,6 +3139,7 @@ static void sAddSessionJson(const AgentSessionInfo& info, ValueMap& m)
 	// D2 attach surface: everything a forwarding TUI reads off an AgentSessionInfo copy.
 	m.Add("provider_endpoint", Value(info.provider_endpoint));
 	m.Add("last_error", Value(info.last_error));
+	m.Add("retry_notice", Value(info.retry_notice));
 	m.Add("usage_report", Value(info.usage_report));
 	m.Add("accessed", Value((int)info.accessed));
 	m.Add("max_steps", Value(info.max_steps));

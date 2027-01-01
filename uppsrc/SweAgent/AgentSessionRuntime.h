@@ -92,6 +92,8 @@ struct AgentSessionInfo : Moveable<AgentSessionInfo> {
 	String status = "paused";
 	String usage_report;
 	String last_error;
+	String retry_notice;             // live network-retry countdown while the turn runs ("retrying in 30s ...");
+	                                 // transient status, cleared when the turn ends; older catalogs simply lack it
 	Vector<AgentPendingMessage> pending_messages;
 	int max_steps = 0; // per-turn cap; <= 0 = unlimited (see AgentConfig::max_steps)
 	int shell_timeout_secs = 45;

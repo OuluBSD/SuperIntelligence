@@ -187,7 +187,11 @@ bool OpenAiCompatibleProvider::ChatCompletionInternal(const Vector<ChatMessage>&
 	ChatOptions options = GetOptions(model, tools);
 	options.stream = stream;
 	last_result = Upp::ChatCompletion(GetAiProvider(), SecretLookup(), messages, options,
-	                                 on_text_delta, cancel_token, on_reasoning_delta);
+	                                 on_text_delta, cancel_token, on_reasoning_delta,
+	                                 [this](int wait_no, int delay_s, const String& reason) {
+			if(on_retry_message)
+				on_retry_message(Format("retrying in %ds (network wait %d): %s", delay_s, wait_no, reason));
+		});
 	for(const ChatAttempt& a : last_result.attempts)
 		if(a.error.GetCount())
 			LOG("OpenAiCompatibleProvider: " << a.model << ": " << a.error);

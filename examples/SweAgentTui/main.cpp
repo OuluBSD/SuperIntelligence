@@ -2595,6 +2595,8 @@ class SessionWindow : public TopWindow {
 					                                            override_id < 0 ? remainder : String(), cols);
 					if(info.status == "error" && !info.last_error.IsEmpty())
 						b.Error("Error: " + ReadableTurnError(info.last_error));
+					else if(running && !info.retry_notice.IsEmpty())
+						b.Error(info.retry_notice);
 					String text = b.Text();
 					if(initial || text != rendered_text_) {
 						transcript_.SetStyledLines(pick(b.lines));
@@ -2611,6 +2613,9 @@ class SessionWindow : public TopWindow {
 			AgentSessionInfo info; // a failed turn (no key, bad model, HTTP error) ends with its error
 			if(runtime_->GetInfo(selected_id_, info) && info.status == "error" && !info.last_error.IsEmpty())
 				display.Put("Error: " + SafeTranscriptText(ReadableTurnError(info.last_error)) + "\n");
+			else if(runtime_->GetInfo(selected_id_, info)
+			        && (info.status == "running" || info.status == "queued") && !info.retry_notice.IsEmpty())
+				display.Put(SafeTranscriptText(info.retry_notice) + "\n");
 			if(initial || display.text != rendered_text_) {
 				transcript_.SetParagraphStyles(display.styles);
 				transcript_.ReplaceSnapshot(display.text, initial);

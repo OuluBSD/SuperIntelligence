@@ -279,6 +279,12 @@ void AgentCli::ConnectEvents() {
 		if(live_output)
 			Cout() << ThemeWrap("31", plain) << "\n";
 	};
+	agent->WhenRetry = [&](const String& notice) {
+		String plain = "RETRYING: " + notice;
+		task_output << plain << "\n";
+		if(live_output)
+			Cout() << ThemeWrap("36", plain) << "\n";
+	};
 }
 
 String AgentCli::FormatObservation(const String& observation) const {

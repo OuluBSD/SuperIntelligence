@@ -71,6 +71,7 @@ public:
 	std::atomic<bool>* cancel_token = nullptr;
 	double temperature;                // < 0 = server default
 	ChatResult last_result;            // the last request: generation id, served model, usage, attempts
+	Function<void(const String&)> on_retry_message;  // live network-retry reports ("retrying in 30s ..."), if set
 
 	OpenAiCompatibleProvider();
 	virtual ~OpenAiCompatibleProvider() {}

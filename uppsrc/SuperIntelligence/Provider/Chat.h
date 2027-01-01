@@ -39,6 +39,11 @@ struct ChatOptions {
 	bool   stream = true;
 	bool   fallback = true;            // try the next candidates
 	int    max_attempts = 6;           // models that answer or fail slowly; 404, 429 and non-chat 400 are not counted
+	int    net_retry_waits = 20;       // extra waits when a request fails at TRANSPORT level (no HTTP reply at all:
+	                                   // connect/DNS/reset/timeout). Each wait retries the SAME candidate after an
+	                                   // escalating delay and consumes no model budget; 0 disables the waiting.
+	int    net_retry_base_s = 5;       // first wait in seconds; doubles per consecutive wait ...
+	int    net_retry_cap_s = 60;       // ... up to this ceiling per wait
 	String tools_json;                 // OpenAI "tools" array (JSON), empty = no tools
 	String reasoning;                  // "" = the model's default; "off", "minimal", "low", "medium", "high":
 	                                   // sent as {"reasoning": ...} (OpenRouter; other servers ignore it).
@@ -106,9 +111,12 @@ String ChatInvalidModel(int http_status, const String& error);
 // on_text gets each piece of streamed text (or the whole text without streaming). Text that has already been
 // passed to on_text is never thrown away for a fallback: an error after it ends the call. on_reasoning gets each
 // piece of streamed reasoning (with ChatOptions::include_reasoning), or the whole reasoning without streaming.
+// on_retry reports every transport-level backoff wait before it happens: (wait_no, delay_seconds, reason) —
+// the turn stays alive through network outages instead of burning all model candidates in a second.
 ChatResult ChatCompletion(const AiProvider& p, const SecretLookup& secrets, const Vector<ChatMessage>& messages,
                           const ChatOptions& opt, Function<void (const String&)> on_text = {},
-                          std::atomic<bool> *cancel = nullptr, Function<void (const String&)> on_reasoning = {});
+                          std::atomic<bool> *cancel = nullptr, Function<void (const String&)> on_reasoning = {},
+                          Function<void (int wait_no, int delay_s, const String& reason)> on_retry = {});
 
 // The provider's model list (GET <base>/v1/models, public on OpenRouter). free_only keeps OpenRouter ":free"
 // models that output text; "~" aliases (moving targets) are left out. Empty + error on failure.
