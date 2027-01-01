@@ -2090,6 +2090,11 @@ class SessionWindow : public TopWindow {
 	std::thread fetch_thread_;
 	int fetch_timer_token_ = 0;                  // one-shot trailing-fetch timer
 	int64 approval_check_next_ms_ = 0;           // paces the List-driven approval/question scan
+	// Toast-once markers for pendings in threads this window is NOT showing (Seppo ruling
+	// 2027-01-01: automatic popups stay scoped to the selected thread): request ids already
+	// announced. Tool-call ids are unique per daemon, so the maps stay tiny without pruning.
+	VectorMap<String, int> question_toasted_;
+	VectorMap<String, int> approval_toasted_;
 	String last_opened_;                          // the last thread opened (for the exit summary)
 	// Kilo composer (themes with composer_panel): the panel, '/' commands, '!' shell mode,
 	// /compact; toasts; copy on select. --kilo-composer-replay: its fake provider.
@@ -2166,46 +2171,75 @@ class SessionWindow : public TopWindow {
 	// Tool calls waiting for approval (APPROVED_TOOLS, approvals on): one popup at a
 	// time, after any open popup. The first one in the open thread follows the
 	// first-time "Running commands:" hint, so the two always come in that order.
-	void CheckApprovals() {
+	// Routing (Seppo ruling 2027-01-01): automatic scans pop ONLY the displayed thread's
+	// approval -- the daemon can host more sessions than this window shows, and an invisible
+	// modal must never grant something its watcher cannot see. Background approvals get one
+	// toast each; force (explicit reopen) pops anything waiting.
+	void CheckApprovals(bool force = false) {
 		if(!runtime_) return;
 		if(popup_open_) { approval_pending_ = true; return; }
-		for(;;) {
+		String pick_id, pick_name, bg_key, bg_name;
+		for(const AgentSessionInfo& info : runtime_->List()) {
 			AgentToolApproval approval;
-			String name;
-			for(const AgentSessionInfo& info : runtime_->List())
-				if(runtime_->GetToolApproval(info.id, approval)) { name = info.name; break; }
-			if(approval.session_id.IsEmpty()) return;
-			if(!running_shown_ && details_ && selected_id_ == approval.session_id &&
-			   !IsHelpDismissed(RUNNING_COMMANDS_HELP)) {
-				ShowRunningCommandsHint();
+			if(!runtime_->GetToolApproval(info.id, approval) || approval.session_id.IsEmpty())
 				continue;
+			if(pick_id.IsEmpty() && (force || (details_ && selected_id_ == info.id))) {
+				pick_id = approval.session_id;
+				pick_name = info.name;
+			} else if(bg_key.IsEmpty()) {
+				bg_key = approval.request_id;
+				bg_name = info.name;
 			}
-			AskToolApproval(*runtime_, approval.session_id, name, [this](const PopupSpec& spec) { return ShowPopup(spec); });
+		}
+		if(!pick_id.IsEmpty()) {
+			AgentToolApproval approval;
+			runtime_->GetToolApproval(pick_id, approval);
+			if(!running_shown_ && details_ && selected_id_ == approval.session_id &&
+			   !IsHelpDismissed(RUNNING_COMMANDS_HELP))
+				ShowRunningCommandsHint();
+			AskToolApproval(*runtime_, approval.session_id, pick_name,
+			                [this](const PopupSpec& spec) { return ShowPopup(spec); });
+			return;
+		}
+		if(!bg_key.IsEmpty() && approval_toasted_.Find(bg_key) < 0) {
+			approval_toasted_.Add(bg_key, 1);
+			ShowToast("Approval waiting in \"" + bg_name + "\" -- open that thread to review it");
 		}
 	}
 	// A question a running session waits on from its ask_question tool (Seppo 2026-12-30): the
 	// questionnaire pops over any closed popup, one thread at a time. Esc defers per request id
 	// -- ctrl+q reopens it, and typing into the composer answers it even while deferred.
-	bool CheckQuestions() {
+	// Same selected-thread routing as CheckApprovals (Seppo 2027-01-01): cross-window hijack of
+	// another thread's questionnaire was observed live -- a background grammar thread's ask
+	// popped in whatever instance ticked first over the shared catalog.
+	bool CheckQuestions(bool force = false) {
 		if(!runtime_) return false;
 		if(popup_open_) { question_pending_ = true; return false; }
+		bool seen_any = false;
 		for(const AgentSessionInfo& info : runtime_->List()) {
 			AgentQuestion question;
 			if(!runtime_->GetPendingQuestion(info.id, question))
 				continue;
+			seen_any = true;
 			if(question.request_id == question_deferred_)
 				continue;
-			bool answered = AskQuestionnaire(*runtime_, question.session_id, info.name,
-			                            [this](const PopupSpec& spec) { return ShowPopup(spec); });
-			if(answered)
-				question_deferred_.Clear();
-			else {
-				question_deferred_ = question.request_id;
-				ShowToast("Question deferred -- type an answer any time, or ctrl+q to reopen");
+			if(force || (details_ && selected_id_ == info.id)) {
+				bool answered = AskQuestionnaire(*runtime_, question.session_id, info.name,
+				                            [this](const PopupSpec& spec) { return ShowPopup(spec); });
+				if(answered)
+					question_deferred_.Clear();
+				else {
+					question_deferred_ = question.request_id;
+					ShowToast("Question deferred -- type an answer any time, or ctrl+q to reopen");
+				}
+				return true;
 			}
-			return true;
+			if(question_toasted_.Find(question.request_id) < 0) {
+				question_toasted_.Add(question.request_id, 1);
+				ShowToast("Question waiting in \"" + info.name + "\" -- open that thread to answer");
+			}
 		}
-		return false;
+		return seen_any;
 	}
 	// A first-time popup with OK / "Don't show again".
 	void ShowHelpOnce(const char *id, const PopupSpec& spec) {
@@ -4722,7 +4756,8 @@ public:
 		// composer answers it; without a waiting question the chord says so instead of nothing.
 		if(key == K_CTRL_Q && details_) {
 			question_deferred_.Clear();
-			if(!CheckQuestions())
+			// Force: an explicit reopen reaches pendings in ANY thread, not just the displayed one.
+			if(!CheckQuestions(true))
 				ShowToast("No question is waiting");
 			return true;
 		}
