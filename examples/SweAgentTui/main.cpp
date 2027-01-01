@@ -797,6 +797,20 @@ static bool RunSteerRecoveryTests()
 // Restore each visible visual line's first character after the base paint.
 // Transcript paragraph styles (TranscriptStyle, TranscriptRole) are in Transcript.h.
 
+// Field equality of two styled rows -- the streaming fast path in RenderConversation only
+// appends a tail when every shared row is byte- and style-identical.
+static bool SameStyledLine(const StyledLine& a, const StyledLine& b) {
+	if(a.text != b.text || a.style != b.style || a.fill != b.fill ||
+	   a.fill_from != b.fill_from || a.fill_to != b.fill_to || a.toggle != b.toggle ||
+	   a.spans.GetCount() != b.spans.GetCount())
+		return false;
+	for(int i = 0; i < a.spans.GetCount(); i++)
+		if(a.spans[i].from != b.spans[i].from || a.spans[i].count != b.spans[i].count ||
+		   a.spans[i].style != b.spans[i].style || a.spans[i].paper != b.spans[i].paper)
+			return false;
+	return true;
+}
+
 class TuiDocEdit : public ThemeEdit {
  bool transcript_style_ = false;
  bool default_paper_ = false;
@@ -807,6 +821,78 @@ class TuiDocEdit : public ThemeEdit {
  Vector<StyledLine> styled_; // the styled transcript: one entry per paragraph (themes with message_panels)
  bool copy_on_select_ = false; // the theme's copy_on_select: selected cells in the selection roles
  void PaintStyledLine(Draw& w, const StyledLine& line, Fmt& fmt, int y, int p, int sell, int selh);
+
+protected:
+	// Lazy layout index (Seppo 2027-01-01, the sluggish-long-thread fix): the top-Y of every
+	// paragraph (DocEdit's GetY convention) and its character position, maintained
+	// incrementally through the line-vector hooks below. Paint/LineAt/SetSb then reach the
+	// viewport by binary search instead of rescanning -- and re-wrapping -- the whole
+	// document on every repaint; cost follows the visible rows and the changed tail.
+	Vector<int64> tops_, charpos_;
+	int           tops_upto_ = 0;      // valid prefix length of tops_/charpos_
+	int           tops_cx_   = -1;     // wrap width the index was built for
+	void TopsTruncate(int upto) {
+		if(tops_upto_ > upto) {
+			tops_.Remove(upto, tops_upto_ - upto);
+			charpos_.Remove(upto, tops_upto_ - upto);
+		}
+		tops_upto_ = upto;
+	}
+	void EnsureTops(int upto) {
+		upto = min(upto, para.GetCount());
+		if(cx != tops_cx_) { TopsTruncate(0); tops_cx_ = cx; }
+		while(tops_upto_ < upto) {
+			int64 y = tops_upto_ ? tops_.Top() + GetHeight(tops_upto_ - 1) : 1;
+			int64 c = tops_upto_ ? charpos_.Top() + GetLineLength(tops_upto_ - 1) + 1 : 0;
+			tops_.Add(y);
+			charpos_.Add(c);
+			tops_upto_++;
+		}
+	}
+	// The first paragraph whose box reaches into the viewport (heights are positive, so the
+	// predicate is monotone and the search is a binary search over the index).
+	int FirstVisibleRow() {
+		int n = para.GetCount();
+		if(!n)
+			return 0;
+		EnsureTops(n);
+		int lo = 0, hi = n - 1;
+		while(lo < hi) {
+			int mid = (lo + hi) / 2;
+			if(int(tops_[mid]) - 1 - int(sb) + GetHeight(mid) > 0)
+				hi = mid;
+			else
+				lo = mid + 1;
+		}
+		return lo;
+	}
+	// The line-vector hooks keep the index aligned with DocEdit's own para vector. An insert
+	// or remove shifts paragraphs, so validity only survives up to the change point; entries
+	// past it are recomputed on demand (cached heights make the shared prefix free).
+	void ClearLines() override { DocEdit::ClearLines(); TopsTruncate(0); }
+	void InsertLines(int line, int count) override {
+		DocEdit::InsertLines(line, count);
+		TopsTruncate(min(tops_upto_, line));
+		tops_.Insert(line, int64(0), count);
+		charpos_.Insert(line, int64(0), count);
+	}
+	void RemoveLines(int line, int count) override {
+		DocEdit::RemoveLines(line, count);
+		tops_.Remove(line, count);
+		charpos_.Remove(line, count);
+		TopsTruncate(min(tops_upto_, line));
+	}
+	// Same scrollbar as DocEdit::SetSb, but the total comes from the maintained index instead
+	// of an O(document) sum -- and stays exact, because the index IS the height table.
+	void SetSb() override {
+		Size sz = GetSize();
+		cx = max(Draw::GetStdFontCy(), sz.cx - 2);
+		sb.SetPage(sz.cy);
+		int n = para.GetCount();
+		EnsureTops(n);
+		sb.SetTotal(n ? int(min<int64>(INT_MAX, tops_.Top() + GetHeight(n - 1))) + 2 : 3);
+		PlaceCaret(false);
+	}
 public:
 	// A mouse selection ended (themes with copy_on_select): the caller copies it.
 	Event<> WhenSelected;
@@ -823,6 +909,46 @@ public:
 	Event<const String&> WhenToggle;
 	void SetStyledLines(Vector<StyledLine>&& lines) { styled_ = pick(lines); Refresh(); }
 	void ClearStyledLines() { if(styled_.GetCount()) { styled_.Clear(); Refresh(); } }
+	// Streaming fast path (Seppo 2027-01-01, the sluggish-long-thread fix): when a render only
+	// GROWS the document -- the new text starts with the whole rendered text and every shared
+	// row kept its style -- append just the delta instead of replacing the document. The
+	// cached heights of the shared prefix survive, so a stream delta costs the delta, not the
+	// conversation. The caller falls back to the full replace whenever these say no.
+	bool StyledTailMatches(const Vector<StyledLine>& lines) const {
+		if(styled_.GetCount() > lines.GetCount())
+			return false;
+		for(int i = 0; i < styled_.GetCount(); i++)
+			if(!SameStyledLine(styled_[i], lines[i]))
+				return false;
+		return true;
+	}
+	void ExtendStyledLines(const Vector<StyledLine>& lines) {
+		for(int i = styled_.GetCount(); i < lines.GetCount(); i++)
+			styled_.Add(lines[i]);
+	}
+	bool StylesTailMatches(const Vector<int>& styles) const {
+		if(paragraph_styles_.GetCount() > styles.GetCount())
+			return false;
+		for(int i = 0; i < paragraph_styles_.GetCount(); i++)
+			if(paragraph_styles_[i] != styles[i])
+				return false;
+		return true;
+	}
+	void ExtendParagraphStyles(const Vector<int>& styles) {
+		for(int i = paragraph_styles_.GetCount(); i < styles.GetCount(); i++)
+			paragraph_styles_.Add(styles[i]);
+	}
+	// Append `suffix` (the exact tail growth over the current document) with ReplaceSnapshot's
+	// follow semantics: stick to the bottom when it was already there (or forced), else restore
+	// the reader's scroll and caret.
+	void RetargetAppend(const String& suffix, bool force_bottom) {
+		bool follow = force_bottom || AtBottom();
+		EditPos old = GetEditPos();
+		if(suffix.GetCount())
+			Append(suffix);
+		if(follow) { SetCursor(GetLength()); sb.End(); }
+		else { SetCursor(min<int64>(old.cursor, GetLength())); sb.Set(old.sby); }
+	}
 	// The hint shown dimmed while the pane is empty; empty removes it. Right (the composer's
 	// chord in SessionWindow) writes it into the edit as real text.
 	void GhostHint(const String& hint) { if(ghost_ != hint) { ghost_ = hint; Refresh(); } }
@@ -857,8 +983,9 @@ public:
 		auto floor_div = [](int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
 		int y = 1 - int(sb);
 		for(int i = 0; i < para.GetCount() && y <= p.y + h; i++) {
-			Fmt fmt = Format(GetWLine(i));
-			int height = fmt.line.GetCount() * fmt.fi.GetHeight();
+			// The cached paragraph height IS fmt-lines * font-height + after (DocEdit::GetHeight),
+			// so the hit test needs no wrap computation -- only the cheap cached sum.
+			int height = GetHeight(i) - after;
 #ifdef flagTUI
 			int top = floor_div(y, h) * h;
 #else
@@ -866,7 +993,7 @@ public:
 #endif
 			if(p.y >= top && p.y < top + max(height, 1))
 				return i;
-			y += height + after;
+			y += GetHeight(i);
 		}
 		return -1;
 	}
@@ -943,11 +1070,14 @@ public:
 			w.DrawText(1, 1, g, ghost_role.Apply(font), ghost_role.Ink(color[INK_NORMAL]));
 		}
 #endif
-		int y = 1 - int(sb);
-		int pos = 0;
+		// Start at the first visible paragraph (binary search over the layout index): the
+		// paragraphs above the viewport cost nothing per repaint however long the thread is.
+		int i0 = FirstVisibleRow();
+		int y = int(tops_[i0]) - 1 - int(sb);
+		int pos = int(charpos_[i0]);
 		int sell, selh;
 		GetSelection32(sell, selh);
-		for(int i = 0; i < para.GetCount() && y < GetSize().cy; i++) {
+		for(int i = i0; i < para.GetCount() && y < GetSize().cy; i++) {
 			WString raw = GetWLine(i);
 			int style = i < paragraph_styles_.GetCount() ? paragraph_styles_[i] : 0;
 			const ThemeRole& role = TranscriptRole(style);
@@ -2780,8 +2910,20 @@ class SessionWindow : public TopWindow {
 						b.Error(info.retry_notice);
 					String text = b.Text();
 					if(initial || text != rendered_text_) {
-						transcript_.SetStyledLines(pick(b.lines));
-						transcript_.ReplaceSnapshot(text, initial);
+						// Pure tail growth (the streaming case): append the delta only. Any
+						// structural change -- a block opened, a note spliced mid-thread, an
+						// error line -- fails one of these checks and takes the full replace.
+						bool tail = !initial && !rendered_text_.IsEmpty() &&
+						            text.StartsWith(rendered_text_) &&
+						            transcript_.StyledTailMatches(b.lines);
+						if(tail) {
+							transcript_.RetargetAppend(text.Mid(rendered_text_.GetCount()), false);
+							transcript_.ExtendStyledLines(b.lines);
+						}
+						else {
+							transcript_.SetStyledLines(pick(b.lines));
+							transcript_.ReplaceSnapshot(text, initial);
+						}
 						rendered_text_ = text;
 					}
 					if(columns() == cols) break;
@@ -2797,8 +2939,17 @@ class SessionWindow : public TopWindow {
 			else if((info.status == "running" || info.status == "queued") && !info.retry_notice.IsEmpty())
 				display.Put(SafeTranscriptText(info.retry_notice) + "\n");
 			if(initial || display.text != rendered_text_) {
-				transcript_.SetParagraphStyles(display.styles);
-				transcript_.ReplaceSnapshot(display.text, initial);
+				bool tail = !initial && !rendered_text_.IsEmpty() &&
+				            display.text.StartsWith(rendered_text_) &&
+				            transcript_.StylesTailMatches(display.styles);
+				if(tail) {
+					transcript_.RetargetAppend(display.text.Mid(rendered_text_.GetCount()), false);
+					transcript_.ExtendParagraphStyles(display.styles);
+				}
+				else {
+					transcript_.SetParagraphStyles(display.styles);
+					transcript_.ReplaceSnapshot(display.text, initial);
+				}
 				rendered_text_ = display.text;
 			}
 			}
