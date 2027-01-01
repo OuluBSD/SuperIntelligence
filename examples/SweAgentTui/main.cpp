@@ -23,7 +23,7 @@
 #include "Picker.h"
 #include "Commands.h"
 #include "Recall.h"
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <unistd.h>
 #include <fcntl.h>
 #endif
@@ -1724,7 +1724,7 @@ static bool s_embedded_forced = false;
 // catalog remembers it per thread (runtime SetTty), so reopening needs no flag again.
 static String s_cli_tty;
 
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 // SweAgentBrokerHost ships beside the launcher symlinks in bin/, while /proc/self/exe (via
 // GetExeFilePath) resolves into the per-config build folder: try the exe's own folder first,
 // then its parent -- the two layouts uppbuilder produces both land on the host binary.
@@ -4132,7 +4132,7 @@ private:
 	// request, so once the fresh daemon bound the same catalog path they work again.
 	String broker_spawn_catalog_;
 	void EnsureBrokerDaemon() {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		if(fake_ || s_embedded_forced || !runtime_ || !runtime_->IsRemote()) return;
 		if(AgentSessionRuntime::ProbeDaemon() > 0) return;
 		SpawnSweAgentBrokerDaemon(broker_spawn_catalog_);
@@ -4584,7 +4584,7 @@ public:
 		// falls back to embedded hosting when nobody answers, and IsRemote() reports which
 		// side won. Replays never attach (their whole point is hermetic in-process sessions).
 		bool attach_requested = !fake_ && !s_embedded_forced;
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		if(attach_requested) {
 			// Q1 auto-spawn: nothing alive on the path -> start a detached daemon and give it
 			// a moment to bind before the runtime's own probe decides attach-vs-embedded.
