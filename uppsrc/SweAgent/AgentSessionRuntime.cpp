@@ -1,6 +1,6 @@
 #include "SweAgent.h"
 #include <functional>
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -97,7 +97,7 @@ AgentSessionRuntime::AgentSessionRuntime(
 {
 	WhenProvider = pick(provider_factory);
 	if(attach_remote) {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		// Probe the path a hosting instance would have bound (task 9 D2 attach decision,
 		// Seppo Q1): a live owner answers server_info and this instance becomes a client --
 		// no listener binds, the catalog stays untouched here, operations ride the verbs.
@@ -2480,7 +2480,7 @@ void AgentSessionRuntime::Shutdown()
 			session->worker.join();
 }
 
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 // Connects to a broker socket with a bound: an owner that stopped accepting fills the accept
 // queue until it overflows, and a plain blocking connect() then parks the caller here forever
 // (a Dec-25 launch hung blank against exactly such a wedged owner). EINPROGRESS resolves through
@@ -2767,7 +2767,7 @@ static String sWinFreeBrokerPath(int owner, const String& path)
 
 void AgentSessionRuntime::StartBroker()
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	String directory = GetFileFolder(broker_path_);
 	if(directory.IsEmpty() || broker_path_.GetCount() >= (int)sizeof(sockaddr_un::sun_path))
 		return;
@@ -2783,6 +2783,50 @@ void AgentSessionRuntime::StartBroker()
 			return;
 		int probe = sBrokerConnect(broker_path_, 750);
 		if(probe >= 0) {
+#if defined(PLATFORM_FREEBSD)
+			// FreeBSD has no SO_PEERCRED/ucred here; getpeereid gives uid/gid instead, so the
+			// ladder drops the pid-signal escalation: same-account live owners get the
+			// cooperative release attempt, foreign-account holders are refused outright.
+			uid_t puid = 0; gid_t pgrp = 0;
+			bool same_owner = ::getpeereid(probe, &puid, &pgrp) == 0 && puid == ::geteuid();
+			::close(probe);
+			String why;
+			if(!same_owner)
+				why = "a broker owned by another account holds the path";
+			else {
+				ValueMap request;
+				request.Add("command", "takeover");
+				String payload = AsJSON(Value(request)) + "\n";
+				const char* data = ~payload;
+				int remaining = payload.GetCount();
+				int coop = sBrokerConnect(broker_path_, 250);
+				if(coop >= 0) {
+					while(remaining > 0) {
+						ssize_t sent = ::send(coop, data, remaining, MSG_NOSIGNAL);
+						if(sent <= 0)
+							break;
+						data += sent;
+						remaining -= sent;
+					}
+					::close(coop);
+				}
+				auto listening = [&]() {
+					int p = sBrokerConnect(broker_path_, 100);
+					if(p >= 0)
+						::close(p);
+					return p >= 0;
+				};
+				for(int i = 0; i < 30 && listening(); i++)
+					Sleep(50);
+				if(listening())
+					why = "the live session broker would not yield";
+				else
+					::unlink(~broker_path_); // a released owner leaves its descriptor behind
+			}
+			broker_takeover_ = why.IsEmpty() ? String("took over the session broker from the previous instance of this account") : why;
+			if(!why.IsEmpty())
+				return;
+#else
 			struct ucred cred;
 			socklen_t cred_len = sizeof(cred);
 			pid_t owner = ::getsockopt(probe, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) == 0 ? cred.pid : 0;
@@ -2791,6 +2835,7 @@ void AgentSessionRuntime::StartBroker()
 			broker_takeover_ = why.IsEmpty() ? Format("took over the session broker from PID %d (the previous instance is closed)", (int)owner) : why;
 			if(!why.IsEmpty())
 				return;
+#endif
 		}
 		else if(::unlink(~broker_path_) != 0)
 			return;
@@ -2899,7 +2944,7 @@ void AgentSessionRuntime::StartBroker()
 
 void AgentSessionRuntime::StopBroker()
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	if(!broker_ready_)
 		return;
 	broker_stop_.store(true);
@@ -2963,7 +3008,7 @@ void AgentSessionRuntime::StopBroker()
 
 void AgentSessionRuntime::RunBroker()
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	while(!broker_stop_.load()) {
 		int server = broker_fd_.load();
 		if(server < 0)
@@ -3372,7 +3417,7 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		// Identity of the process owning this broker: attach-mode clients print it in the
 		// footer ("attached to the session broker of PID n"), ManagerApp's watching view can
 		// correlate. Read-only, works on any runtime-hosting process (daemon, TUI, test host).
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		response.Add("pid", Value((int)::getpid()));
 #elif defined(PLATFORM_WIN32)
 		response.Add("pid", Value((int)::GetCurrentProcessId()));
@@ -3395,7 +3440,7 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 
 void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	String request;
 	char buffer[2048];
 	while(request.GetCount() <= 128 * 1024) {
@@ -3584,7 +3629,7 @@ void AgentSessionRuntime::HandleBrokerClient(int64_t fd)
 static bool sRequestBrokerOnce(const String& socket_path, const ValueMap& request,
 	                           ValueMap& response, String& error)
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	if(socket_path.IsEmpty() || socket_path.GetCount() >= (int)sizeof(sockaddr_un::sun_path)) {
 		error = "invalid local broker path";
 		return false;
@@ -3714,8 +3759,8 @@ bool AgentSessionRuntime::RequestBroker(const String& socket_path, const ValueMa
 {
 	response.Clear();
 	error.Clear();
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_WIN32)
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_WIN32)
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	if(socket_path.IsEmpty() || socket_path.GetCount() >= (int)sizeof(sockaddr_un::sun_path)) {
 		error = "invalid local broker path";
 		return false;
@@ -3770,7 +3815,7 @@ int AgentSessionRuntime::ProbeDaemon()
 
 bool AgentSessionRuntime::SaveCatalogLocked()
 {
-#if defined(PLATFORM_LINUX) || defined(PLATFORM_WIN32)
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD) || defined(PLATFORM_WIN32)
 	// Only the process that owns the broker may persist: a second instance loads nothing and
 	// would otherwise save its empty catalog over the owner's file (the Dec-24 thread-list loss).
 	if(!broker_ready_)
@@ -3944,7 +3989,7 @@ void AgentSessionRuntime::RelayApproval(const AgentToolApproval& approval, const
 // shutdown sets attach_stop_ and joins here.
 void AgentSessionRuntime::RunAttachSubscription()
 {
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 	String partial;
 	while(!attach_stop_.load()) {
 		int fd = sBrokerConnect(broker_path_, 250);

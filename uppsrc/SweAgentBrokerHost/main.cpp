@@ -1,5 +1,5 @@
 #include <SweAgent/SweAgent.h>
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <signal.h>
 #include <unistd.h>
 #endif
@@ -25,7 +25,7 @@ using namespace Upp;
 // shipping secrets, and SIGTERM/CTRL-C stops the idle loop cleanly instead of being killed
 // mid-write: Runtime::Shutdown marks in-flight sessions paused, persists the catalog and
 // joins the workers -- the same recovery state a crash leaves behind, minus the surprise.
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 static volatile sig_atomic_t g_stop = 0;
 static void sRequestStop(int) { g_stop = 1; }
 #elif defined(PLATFORM_WIN32)
@@ -124,7 +124,7 @@ CONSOLE_APP_MAIN
 			return;
 		}
 		runtime.SetDefaultSpawnConfig(spawn_config);
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		int my_pid = ::getpid();
 #elif defined(PLATFORM_WIN32)
 		int my_pid = (int)::GetCurrentProcessId();
@@ -135,7 +135,7 @@ CONSOLE_APP_MAIN
 		       << "daemon\tkey\t" << (AuthStore::IsKeySet(spawn_config) ? "set" : "unset") << "\n"
 		       << "daemon\tmodel\t" << spawn_config.model_name << "\n"
 		       << "daemon\tpid\t" << my_pid << "\n";
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		signal(SIGTERM, sRequestStop);
 		signal(SIGINT, sRequestStop);
 #endif
@@ -151,7 +151,7 @@ CONSOLE_APP_MAIN
 #endif
 	for(;;) {
 		Sleep(200);
-#ifdef PLATFORM_LINUX
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 		if(g_stop)
 			break;
 #elif defined(PLATFORM_WIN32)
