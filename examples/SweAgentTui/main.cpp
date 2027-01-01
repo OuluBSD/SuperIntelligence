@@ -4591,11 +4591,18 @@ private:
 		if(!error.IsEmpty())
 			return; // a broken peek store must never block the frontend
 		int target = -1;
-		for(int i = notes.GetCount() - 1; i >= 0; i--)
-			if(notes[i].Status() == "answered") {
-				target = i;
-				break;
-			}
+		for(int i = notes.GetCount() - 1; i >= 0; i--) {
+			// A declined offer sticks: the operator's "Not now" (or ESC) is recorded as a
+			// dismiss event on the note, so a later turn end never re-asks about it.
+			bool dismissed = false;
+			for(const PeekEvent& ev : notes[i].events)
+				if(ev.kind == "dismiss")
+					dismissed = true;
+			if(dismissed || notes[i].Status() != "answered")
+				continue;
+			target = i;
+			break;
+		}
 		if(target < 0)
 			return;
 		PeekNote& n = notes[target];
@@ -4624,8 +4631,17 @@ private:
 		s.fill = true;
 		s.scroll = true;
 		int choice = ShowPopup(s).choice;
-		if(choice < 0 || choice == 2)
+		if(choice < 0 || choice == 2) {
+			// Remember the refusal on the note itself (append-only revision): the offer
+			// must not come back at every following turn end -- Seppo 2027-01-01.
+			PeekEvent d;
+			d.kind = "dismiss";
+			d.by = "operator";
+			n.events.Add(d);
+			String derr;
+			store.Append(n, derr); // a failed write only means it may be re-offered later
 			return;
+		}
 		String id, cerr;
 		bool created = false;
 		if(choice == 0) {

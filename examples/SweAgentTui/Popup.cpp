@@ -252,7 +252,12 @@ PopupBox::PopupBox(const PopupSpec& spec) : spec_(spec)
 	String shown = Join(lines, "\n");
 	int shown_h = lines.GetCount();
 	if(spec_.scroll && lines.GetCount()) {
-		msg_all_ = pick(lines);
+		// NOT pick(lines): in this build pick() left the SOURCE vector emptied, so the
+		// lines.GetCount() guards below skipped the message control entirely (Seppo
+		// 2027-01-01: every scroll-mode popup rendered as an empty box). Vector here is
+		// move-only (no copy assign), hence the explicit element loop.
+		for(int i = 0; i < lines.GetCount(); i++)
+			msg_all_.Add(lines[i]);
 		int reserved = 0;
 		if(spec_.rows.GetCount())
 			reserved = spec_.rows.GetCount() + 1; // rows + the blank separator line
