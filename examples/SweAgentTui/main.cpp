@@ -1493,7 +1493,7 @@ public:
 		Add(composer_.HSizePosZ(8, 184).BottomPosZ(8, 72));
 		Add(send_.RightPosZ(92, 82).BottomPosZ(36, 28));
 		Add(stop_.RightPosZ(8, 76).BottomPosZ(36, 28));
-		send_.WhenAction = [this] { StartTask(~composer_); };
+		send_.WhenAction = [this] { StartTask(composer_.ExpandPastes()); };
 		stop_.WhenAction = [this] {
 			if(busy_) {
 				agent_.Cancel();
@@ -1541,12 +1541,12 @@ public:
 		if(smoke_mode_ && !replay_mode_)
 			UPP::PostCallback([this, guard] {
 				if(guard->load())
-					StartTask(~composer_);
+					StartTask(composer_.ExpandPastes());
 			});
 	}
 	bool Key(dword key, int count) override
 	{
-		if(replay_mode_ && key == K_F5) { StartTask(~composer_); return true; }
+		if(replay_mode_ && key == K_F5) { StartTask(composer_.ExpandPastes()); return true; }
 		if(replay_mode_ && key == K_F10 && !busy_) { Break(); return true; }
 		return TopWindow::Key(key, count);
 	}
@@ -3103,6 +3103,7 @@ class SessionWindow : public TopWindow {
 	}
 	void ClearComposer() {
 		composer_.Set(String());
+		composer_.ClearPastes(); // the input starts over; its collapsed pastes go with it
 		TextCtrl::EditPos empty;
 		composer_.SetEditPos(empty);
 		SyncComposerHeight();
@@ -3127,9 +3128,10 @@ class SessionWindow : public TopWindow {
 		NoteCommandUse(cmd.id);
 		RunCommand(cmd.id);
 	}
-	// "/name args" typed out: run it (Enter, Ctrl-D).
+	// "/name args" typed out: run it (Enter, Ctrl-D). A paste token in the argument is data the
+	// command consumes, so it expands here too (qwen routes slash args the same way).
 	bool RunCommandLine() {
-		String text = TrimBoth(~composer_);
+		String text = TrimBoth(composer_.ExpandPastes());
 		if(!ActiveTheme().composer_panel || !text.StartsWith("/")) return false;
 		int sp = text.FindFirstOf(" \t\n");
 		int id = FindSlashCommand(sp < 0 ? text : text.Left(sp));
@@ -3154,7 +3156,7 @@ class SessionWindow : public TopWindow {
 		switch(id) {
 		case CMD_SEND: {
 			if(front_) {
-				String prompt = TrimBoth(~composer_);
+				String prompt = TrimBoth(composer_.ExpandPastes());
 				if(prompt.IsEmpty()) {
 					// Double Ctrl-D on an empty front-page input quits (same as noctium thread view)
 					int64 now = ClockMs();
@@ -3420,9 +3422,11 @@ class SessionWindow : public TopWindow {
 		if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
 		SyncComposerHeight();
 	}
-	// ctrl+s: the draft goes to the stash (Recall()) and the input is cleared.
+	// ctrl+s: the draft goes to the stash (Recall()) and the input is cleared. Expanded: the
+	// stash outlives this composer's paste blobs (ClearComposer drops them), so a restored
+	// draft must not carry a token with nothing behind it.
 	void StashDraft() {
-		String text = ~composer_;
+		String text = composer_.ExpandPastes();
 		if(TrimBoth(text).IsEmpty()) { ShowToast("Nothing to stash"); return; }
 		Recall().Push(text, selected_id_);
 		ClearComposer();
@@ -3609,7 +3613,7 @@ class SessionWindow : public TopWindow {
 				return; // esc drops the save attempt; the edit stays open
 			answers.Add(r.input);
 		}
-		MemoryWriteResult w = MemorySet(mem_edit_dir_, mem_edit_name_, String(~composer_),
+		MemoryWriteResult w = MemorySet(mem_edit_dir_, mem_edit_name_, composer_.ExpandPastes(),
 		                                "SweAgentTui", answers, MemoryNowEpoch());
 		if(!w.ok) {
 			String msg = "Refused: " + w.error;
@@ -3998,7 +4002,7 @@ class SessionWindow : public TopWindow {
 	// '!' shell mode, Enter: the command runs in the thread's workspace under the approval
 	// setting (Security); its result is shown, never sent to the model.
 	void RunShellCommand() {
-		String command = TrimBoth(~composer_), error;
+		String command = TrimBoth(composer_.ExpandPastes()), error; // expanded raw: the shell runs what was pasted
 		if(command.IsEmpty()) return;
 		if(IsSessionBusy()) { RejectBusy(BUSY_RUN_TEXT); return; }
 		if(!runtime_->RunShell(selected_id_, command, error)) { ShowToast("Shell failed: " + error); return; }
@@ -4451,7 +4455,7 @@ private:
 		AgentQuestion question;
 		if(!runtime_->GetPendingQuestion(selected_id_, question))
 			return false;
-		String text = TrimBoth(~composer_);
+		String text = TrimBoth(composer_.ExpandPastes()); // the answer is the payload
 		if(text.IsEmpty()) {
 			AgentSessionInfo qinfo;
 			runtime_->GetInfo(selected_id_, qinfo);
@@ -4494,7 +4498,7 @@ private:
 			started_shown_ = true;
 			ShowHelpOnce(THREAD_STARTED_HELP, ThreadStartedSpec());
 		}
-		String text = ~composer_;
+		String text = composer_.ExpandPastes(); // every live "[Pasted Content N chars]" token becomes its raw blob here
 		bool sent = !selected_id_.IsEmpty() && runtime_->Send(selected_id_, text, error);
 		if(!sent) {
 			EnsureBrokerDaemon();   // a broker that died since attach gets a fresh daemon…
@@ -4521,6 +4525,7 @@ private:
 		ArchiveCapture(text); // MyAgentInputs: queued now, written at this turn's end
 		ResetHistory();
 		composer_.Set(String());
+		composer_.ClearPastes(); // sent as raw text; the input starts over without its tokens
 		TextCtrl::EditPos empty;
 		composer_.SetEditPos(empty);
 	}
