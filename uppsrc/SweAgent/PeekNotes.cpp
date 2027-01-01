@@ -19,9 +19,12 @@ String PeekStore::DefaultPath()
 	String override_path = GetEnv("SWEAGENT_PEEKS");
 	if(!override_path.IsEmpty())
 		return override_path;
-	// Beside the shared session catalog: same ConfigFile package dir every
-	// frontend and daemon binary resolves (neutral_agent_sessions.json idiom).
-	return ConfigFile("peeks.jsonl");
+	// PIN THE PACKAGE NAME: plain ConfigFile("peeks.jsonl") resolves through each
+	// process's OWN app name, so the daemon binary would open u++/SweAgentBrokerHost/
+	// while the frontend reads u++/SweAgentTui/ -- splitting agent answers away from
+	// the operator's view. Both sides must agree on one journal beside the catalog.
+	String dir = AppendFileName(GetUserConfigDir(nullptr), GetConfigGroup());
+	return AppendFileName(AppendFileName(dir, "SweAgentTui"), "peeks.jsonl");
 }
 
 String PeekStore::ZoneMirrorPath()

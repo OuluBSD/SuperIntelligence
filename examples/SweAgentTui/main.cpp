@@ -4532,10 +4532,9 @@ private:
 			return;
 		const PeekNote& n = notes[r.value];
 		String answer = n.LastAnswer();
-		String brief = n.body;
-		if(brief.GetCount() > 600)
-			brief = brief.Mid(0, 600) + String("...");
-		String message = "[" + n.Status() + ", scope " + n.scope + "] " + n.title + "\n\n" + brief;
+		// Full text, no head truncation: the view pages through it (Seppo, 2027-01-01 --
+		// a 600-char clip made long steerings unreadable).
+		String message = "[" + n.Status() + ", scope " + n.scope + "] " + n.title + "\n\n" + n.body;
 		if(!answer.IsEmpty()) {
 			String by;
 			for(const PeekEvent& ev : n.events)
@@ -4547,6 +4546,8 @@ private:
 		s.id = "peek-view";
 		s.message = message;
 		s.rows << "Close";
+		s.fill = true;
+		s.scroll = true;
 		ShowPopup(s);
 	}
 	void NewPeek(const String& prefill) {

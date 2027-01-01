@@ -249,11 +249,25 @@ PopupBox::PopupBox(const PopupSpec& spec) : spec_(spec)
 	SetRect(0, 0, cells_.cx * cs.cx, cells_.cy * cs.cy);
 	int width = cells_.cx - 2;
 	Vector<String> lines = PopupMessageLines(spec_, screen);
+	String shown = Join(lines, "\n");
+	int shown_h = lines.GetCount();
+	if(spec_.scroll && lines.GetCount()) {
+		msg_all_ = pick(lines);
+		int reserved = 0;
+		if(spec_.rows.GetCount())
+			reserved = spec_.rows.GetCount() + 1; // rows + the blank separator line
+		if(spec_.input)
+			reserved += 1 + max(0, spec_.spare_rows);
+		msg_view_ = max(2, cells_.cy - 2 - reserved);
+		msg_scrollable_ = msg_all_.GetCount() > msg_view_;
+		msg_page_ = msg_scrollable_ ? msg_view_ - 1 : msg_view_;
+		shown = WindowText(shown_h);
+	}
 	int y = 1;
 	if(lines.GetCount()) {
-		text_.SetText(Join(lines, "\n"));
-		Add(text_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, lines.GetCount() * cs.cy));
-		y += lines.GetCount();
+		text_.SetText(shown);
+		Add(text_.LeftPos(cs.cx, width * cs.cx).TopPos(y * cs.cy, shown_h * cs.cy));
+		y += shown_h;
 	}
 	if(spec_.input) {
 		input_.SetFrame(NullFrame());
@@ -333,6 +347,40 @@ void PopupBox::Pick(int slot)
 		Break(ROW_CODE + items_[item]);
 }
 
+// The reader-mode window: msg_page_ content lines plus, when scrollable, a right-
+// aligned position hint on the last viewport line. Returns the shown line count.
+String PopupBox::WindowText(int& shown_lines)
+{
+	int n = msg_all_.GetCount();
+	int width = cells_.cx - 2;
+	int content = msg_scrollable_ ? max(1, msg_view_ - 1) : msg_view_;
+	content = min(content, n);
+	String out;
+	for(int i = msg_top_; i < msg_top_ + content; i++) {
+		if(out.GetCount())
+			out << "\n";
+		out << msg_all_[i];
+	}
+	shown_lines = content;
+	if(msg_scrollable_) {
+		int last = max(0, n - content);
+		String hint = Format(" [%d-%d/%d] PgUp/PgDn", msg_top_ + 1, msg_top_ + content, n);
+		int pad = width - Cells(hint);
+		if(pad > 0)
+			hint = String(' ', pad) + hint;
+		out << "\n" << hint;
+		shown_lines++;
+	}
+	return out;
+}
+
+void PopupBox::UpdateMessage()
+{
+	int shown;
+	text_.SetText(WindowText(shown));
+	text_.Refresh();
+}
+
 void PopupBox::Move(int delta, bool wrap)
 {
 	int n = items_.GetCount();
@@ -374,6 +422,21 @@ bool PopupBox::Key(dword key, int count)
 		}
 		else
 			Break(IDCANCEL);
+		return true;
+	}
+	if(msg_scrollable_ && (key == K_UP || key == K_DOWN || key == K_PAGEUP ||
+	                       key == K_PAGEDOWN || key == K_HOME || key == K_END)) {
+		// Reader mode pages the MESSAGE; row selection stays on Enter/focus.
+		int last = max(0, msg_all_.GetCount() - msg_page_);
+		switch(key) {
+		case K_UP:       msg_top_ = max(0, msg_top_ - 1); break;
+		case K_DOWN:     msg_top_ = min(last, msg_top_ + 1); break;
+		case K_PAGEUP:   msg_top_ = max(0, msg_top_ - msg_page_); break;
+		case K_PAGEDOWN: msg_top_ = min(last, msg_top_ + msg_page_); break;
+		case K_HOME:     msg_top_ = 0; break;
+		case K_END:      msg_top_ = last; break;
+		}
+		UpdateMessage();
 		return true;
 	}
 	if(key == K_UP || key == K_DOWN) {

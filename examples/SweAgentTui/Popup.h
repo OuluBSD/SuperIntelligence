@@ -50,12 +50,16 @@ struct PopupSpec {
 	// Noctium's question box: 4 cells smaller than the screen in each direction, the
 	// message hard-wrapped one cell before the right border, the rows at the bottom.
 	bool           fill = false;
+	// Reader mode (the peek viewer): pairs with fill; the message pages through the
+	// box with Up/Down (one line), PgUp/PgDn (a page) and Home/End (first/last) while
+	// Enter still picks the focused row. A trailing hint line shows the position.
+	bool           scroll = false;
 
 	PopupSpec() = default;
 	PopupSpec(const PopupSpec& o) : id(o.id), message(o.message), rows(clone(o.rows)),
 	                                input(o.input), masked(o.masked), min_width(o.min_width),
 	                                spare_rows(o.spare_rows), initial(o.initial), focus(o.focus),
-	                                tall(o.tall), search(o.search), fill(o.fill) {}
+	                                tall(o.tall), search(o.search), fill(o.fill), scroll(o.scroll) {}
 };
 
 struct PopupResult : Moveable<PopupResult> {
@@ -104,6 +108,16 @@ class PopupBox : public TopWindow {
 	int         top_ = 0;   // first item in the first slot
 	int         cursor_ = 0; // focused item
 	String      query_;
+	// Reader-mode message paging (spec.scroll): all wrapped lines, the viewport
+	// height (last line reserved for the position hint), and the current top.
+	Vector<String> msg_all_;
+	int            msg_view_ = 0;
+	int            msg_page_ = 0;
+	int            msg_top_ = 0;
+	bool           msg_scrollable_ = false;
+
+	void UpdateMessage();
+	String WindowText(int& shown_lines);
 
 	void Pick(int slot);
 	void Move(int delta, bool wrap = true);
