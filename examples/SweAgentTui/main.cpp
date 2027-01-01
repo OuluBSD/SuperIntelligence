@@ -4542,6 +4542,9 @@ private:
 					by = ev.by;
 			message += "\n\nAnswer from " + by + ":\n" + answer;
 		}
+		for(const PeekEvent& ev : n.events)
+			if(ev.kind == "promote")
+				message += "\n\nPromoted by " + ev.by + " into thread " + ev.text + ".";
 		PopupSpec s;
 		s.id = "peek-view";
 		s.message = message;
@@ -4603,33 +4606,52 @@ private:
 			ShowToast("Peek '" + n.title + "' has an answer -- ctrl+x p to review");
 			return;
 		}
-		String brief = n.body;
-		if(brief.GetCount() > 400)
-			brief = brief.Mid(0, 400);
+		// Full text, no clip: the reader pages through it (Seppo 2027-01-01 -- the old
+		// 400-char head plus a natural-size box was unreadable and sat off-center).
+		String seed = "The operator promoted this peek into the conversation.\n\n"
+		            "Steering:\n" + n.body;
+		String answer = n.LastAnswer();
+		if(!answer.IsEmpty())
+			seed << "\n\nAnswer received while it waited:\n" << answer;
+		String message = "Make '" + n.title + "' the next move?\n\n" + seed +
+		                 "\n\n\"Continue here\" loads the same text into THIS thread's composer "
+		                 "as a reviewable draft; sending it while a turn runs may interrupt "
+		                 "the current work.";
 		PopupSpec s;
 		s.id = "peek-promote";
-		s.message = "Make '" + n.title + "' the next move?\n\n" + brief;
-		s.rows << "New thread from it" << "Not now";
-		if(ShowPopup(s).choice != 0)
+		s.message = message;
+		s.rows << "New thread from it" << "Continue here (may interrupt)" << "Not now";
+		s.fill = true;
+		s.scroll = true;
+		int choice = ShowPopup(s).choice;
+		if(choice < 0 || choice == 2)
 			return;
-		String seed = "The operator promoted this peek into the conversation.\n\n"
-		            "Steering:\n" + n.body + "\n\nAnswer received while it waited:\n" + n.LastAnswer();
 		String id, cerr;
-		bool created = runtime_->Create(FrontPageThreadName(n.title), config_, id, cerr);
-		if(!created) {
-			EnsureBrokerDaemon();   // recover from a daemon that died since attach, then retry once
+		bool created = false;
+		if(choice == 0) {
 			created = runtime_->Create(FrontPageThreadName(n.title), config_, id, cerr);
+			if(!created) {
+				EnsureBrokerDaemon();   // recover from a daemon that died since attach, then retry once
+				created = runtime_->Create(FrontPageThreadName(n.title), config_, id, cerr);
+			}
+			if(!created) {
+				status_.SetText("Peek promote failed: " + cerr);
+				return;
+			}
+			OpenSession(id);
+			composer_.Set(seed);   // a seeded draft: the operator reviews it before Enter sends
 		}
-		if(!created) {
-			status_.SetText("Peek promote failed: " + cerr);
-			return;
+		else {
+			// Continue here: same seeded draft, but in the thread already open.
+			if(!(details_ && !selected_id_.IsEmpty()))
+				return;
+			composer_.Set(seed);
+			ShowToast("Draft loaded in this thread -- Enter sends it (careful with a running turn)");
 		}
-		OpenSession(id);
-		composer_.Set(seed);   // a seeded draft: the operator reviews it before Enter sends
 		PeekEvent e;
 		e.kind = "promote";
 		e.by = "operator";
-		e.text = id;
+		e.text = created ? id : selected_id_;
 		n.events.Add(e);
 		String perr;
 		if(!store.Append(n, perr))
