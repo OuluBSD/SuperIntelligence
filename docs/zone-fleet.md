@@ -69,6 +69,11 @@ an object" — observed live 2027-01-01 when an operator-side staging test creat
 two measures to any new clone. Every user who operates on a clone also needs a
 `safe.directory` entry for it.
 
+On FreeBSD boxes (106) the clones additionally carry `core.fileMode=false`:
+copy-seeding onto BSD drops exec bits, which alone dirtied 24 mode-only files
+(755→644, identical blobs) and blocked zonsync indefinitely. Accepted tradeoff:
+accidental `chmod -x` goes unnoticed there too.
+
 ## Build chain
 
 - Shared UppOverlay at `/srv/zone/OuluBSD/UppOverlay`; base profile pins
