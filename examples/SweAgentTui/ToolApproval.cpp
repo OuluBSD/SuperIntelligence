@@ -1311,6 +1311,54 @@ bool RunToolTests()
 		runtime.Shutdown();
 	}
 	server.Stop();
+	// The peek store's fold rules (Seppo 2027-01-01): append-only full revisions keyed by id,
+	// junk lines skip, event history survives the fold, and an unknown scope mirrors nothing.
+	{
+		PeekStore store(AppendFileName(home, "peeks-fold.jsonl"));
+		String perr;
+		PeekNote n;
+		n.author = "operator";
+		n.title = "check the lane builds";
+		n.body = "Rebuild the zone seats before lunch.";
+		ok &= ToolExpect(store.Append(n, perr), ~String("peek append: ") + perr);
+		ok &= ToolExpect(!n.id.IsEmpty() && n.created > 0, "append stamps id and created");
+		Vector<PeekNote> notes = store.ReadAll(perr);
+		ok &= ToolExpect(notes.GetCount() == 1 && notes[0].id == n.id && notes[0].Status() == "pending" &&
+		             notes[0].LastAnswer().IsEmpty() && notes[0].PromoteRef().IsEmpty(),
+		             "a fresh note folds to pending with no answer or promote ref");
+		PeekEvent ev;
+		ev.kind = "answer";
+		ev.by = "worker-1";
+		ev.text = "All six lanes cycle clean.";
+		notes[0].events.Add(ev);
+		ok &= ToolExpect(store.Append(notes[0], perr), ~String("peek revision: ") + perr);
+		notes = store.ReadAll(perr);
+		ok &= ToolExpect(notes.GetCount() == 1 && notes[0].Status() == "answered" &&
+		             notes[0].LastAnswer() == "All six lanes cycle clean." &&
+		             notes[0].events.GetCount() == 1 && notes[0].events[0].by == "worker-1",
+		             "the last revision wins the fold and keeps the pinned answerer");
+		PeekEvent pe;
+		pe.kind = "promote";
+		pe.by = "operator";
+		pe.text = "seeded-thread-id";
+		notes[0].events.Add(pe);
+		ok &= ToolExpect(store.Append(notes[0], perr), ~String("peek promote: ") + perr);
+		notes = store.ReadAll(perr);
+		ok &= ToolExpect(notes.GetCount() == 1 && notes[0].Status() == "promoted" &&
+		             notes[0].PromoteRef() == "seeded-thread-id" && notes[0].events.GetCount() == 2,
+		             "a promoted note links its conversation and keeps both events");
+		// Junk lines skip like the board's replay, and a second id stays its own note.
+		SaveFile(store.GetPath(), LoadFile(store.GetPath()) + "{broken json\nthis line has no braces either\n");
+		PeekNote other;
+		other.author = "operator";
+		other.title = "second peek";
+		other.body = "Unrelated steering.";
+		ok &= ToolExpect(store.Append(other, perr), ~String("second peek append: ") + perr);
+		notes = store.ReadAll(perr);
+		ok &= ToolExpect(notes.GetCount() == 2 && notes.Top().title == "second peek",
+		                 "junk lines skip and distinct ids stay distinct");
+		DeleteFile(store.GetPath());
+	}
 	DeleteFolderDeep(home);
 	if(ok)
 		Cout() << "TOOLS_TEST_PASS\n";

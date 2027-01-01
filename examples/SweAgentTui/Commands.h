@@ -20,6 +20,8 @@ enum CommandId {
 	CMD_HISTORY_PREV, CMD_HISTORY_NEXT, CMD_STASH, CMD_STASH_POP, CMD_STASH_LIST,
 	// Threads and app
 	CMD_SESSIONS, CMD_MOVE, CMD_MENUBAR, CMD_QUIT, CMD_RESTART,
+	// Peek notes (Seppo 2027-01-01): speculative steering threads
+	CMD_PEEK_NEW, CMD_PEEKS,
 	CMD_COUNT
 };
 

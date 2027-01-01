@@ -40,6 +40,7 @@ NAMESPACE_UPP
 #include "AgentSessionRuntime.h"
 #include "TeamRunner.h"
 #include "SwarmOrchestrator.h"
+#include "PeekNotes.h"
 #include "AgentCli.h"
 #include "AgentWebServer.h"
 

@@ -390,3 +390,38 @@ shell. Bytes arriving between two calls are buffered daemon-side (`TtyChannel`),
   (or picocom/minicom) for devices.
 - Wire level: `AgentSessionRuntime::SetTty` and the `set_tty` broker verb; the runtime owns
   one channel per attached session and reconnects on the next call if the peer restarts.
+
+## Peek notes and the MyAgentInputs backup (2027-01-01)
+
+Peek notes are speculative steering threads (Seppo's design, `uppsrc/SweAgent/PeekNotes.{h,cpp}`):
+an append-only JSONL journal beside the shared session catalog (`peeks.jsonl` in the same config
+package dir), folded by id -- every line carries a full revision, the last one wins, junk lines skip.
+A note carries id, created, author, title, body, scope ("local" | "zone" | "network"; only local and
+zone exist so far -- zone appends best-effort mirror to `/srv/zone/shared/peeks.jsonl`, network waits
+for the cross-zone transport pillar) and its event history (answers, promotes).
+
+- Drop one: `/peek-new [text]` or the palette; its first line becomes the title. The author is the
+  operator; scope starts local.
+- Review: `/peeks` or ctrl+x p lists them with their folded status (`pending`/`answered`/`promoted`);
+  Enter reads one in a read-only popup.
+- Answering is a worker tool: `list_peeks` (the default prompt tells agents to check pendings at turn
+  start) and `peek_answer(id, text)` -- the answering identity is pinned from the dispatch context,
+  the mailbox invariant, and an answer never enters any transcript while it waits.
+- Promote: at a turn end an answered-but-not-promoted note is offered on the SELECTED thread ("Make
+  '<title>' the next move?"); elsewhere it only toasts once. Accepting creates a new thread seeded
+  with the steering and the answer as a draft (Enter sends after review) and links both ends with a
+  promote event.
+
+MyAgentInputs (`examples/SweAgentTui/InputArchive.{h,cpp}`) is the operator-side mirror: every prompt
+sent through the composer (and every `!` shell command) queues into `~/Documents/MyAgentInputs/`. At
+the moment the reply-suggestion ghost rises -- the same transition that ends a turn -- the entries
+write to `YYYY-MM-DD.md` (`## HH:MM -- <thread>`, the verbatim prompt as a blockquote, then
+`**Between turns:** tools/errors/finish/tokens/duration`, all pulled deterministically from the
+conversation metadata, never from a model call) plus a `YYYY-MM-DD.jsonl` mining sidecar. The dedup
+keys persist in `archived.keys`, so repeated flush hooks and restarts never double-write; feeders and
+peers never pass the composer and stay out by construction. A write failure toasts once and keeps
+the entries pending for the next turn end.
+
+`--test-input-archive` covers the archive headlessly in a temporary HOME (writes, the digest line,
+dedup, entry isolation between threads, an unwritable directory), and `--test-tools` carries the peek
+store's fold units (revision folding, pinned answerer, promote link, junk-line skip).

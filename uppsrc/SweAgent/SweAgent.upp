@@ -63,6 +63,8 @@ file
 	TeamRunner.cpp,
 	SwarmOrchestrator.h,
 	SwarmOrchestrator.cpp,
+	PeekNotes.h,
+	PeekNotes.cpp,
 	AgentCli.h,
 	AgentCli.cpp,
 	AuthStore.h,

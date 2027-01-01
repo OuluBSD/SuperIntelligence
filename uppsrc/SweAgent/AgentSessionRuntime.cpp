@@ -303,6 +303,17 @@ AgentSessionRuntime::MakeSession(const AgentSessionInfo& info, bool recovered)
 		// Task 10 O2e: the swarm mailbox sender -- workers push attributed messages
 		// to each other; identity is pinned to this session's id at append time.
 		agent.AddTool(new SwarmMessageTool);
+		// Peek notes (Seppo 2027-01-01): speculative steering threads. Agents read
+		// the pending peeks at turn start and answer through the store; answers
+		// stay out of transcripts until the operator promotes one. The answering
+		// identity is pinned like the mailbox's.
+		agent.AddTool(new ListPeeksTool);
+		agent.AddTool(new PeekAnswerTool);
+		if(agent.config.system_prompt.IsEmpty() ||
+		   agent.config.system_prompt.Find("list_peeks") < 0)
+			agent.config.system_prompt += "\n\nAt the start of every turn, call list_peeks "
+			                              "and consider any 'pending' notes before proceeding; "
+			                              "answer a relevant one with peek_answer.";
 		// The shared Plans memory scopes join the standard set so sessions can
 		// save/recall through the guarded path instead of shelling out to mgr.
 		agent.AddTool(new MemorySaveTool);

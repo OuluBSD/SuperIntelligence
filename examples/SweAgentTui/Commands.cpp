@@ -103,6 +103,13 @@ static const CommandDef COMMANDS[] = {
 	// zone rebuilds used to demand an operator-side kill+relaunch cycle per seat.
 	{ CMD_RESTART, "Restart", "App", "Restart this frontend on its launcher path -- picks up a rebuilt executable; sessions stay on the broker",
 	  { {}, {} }, "/restart", false, 0, true },
+	// Peek notes (Seppo, 2027-01-01): speculative steering threads. A peek drops while a turn
+	// runs; agents may answer it through their tools, and at turn end the operator can promote
+	// an answered one into a real conversation. ctrl+x p opens the same list as /peeks.
+	{ CMD_PEEK_NEW, "New peek note", "Agent", "Drop a peek -- a speculative steering note the running agent may answer; an answered one can become a new thread at turn end",
+	  { {}, {} }, "/peek-new", true, 0, true },
+	{ CMD_PEEKS, "Peek notes", "Agent", "The peek notes with their status (pending, answered, promoted); Enter reads one",
+	  { {}, {} }, "/peeks", false, CN_PICKERS, true },
 };
 
 static const char *SECTIONS[] = { "Thread", "Prompt", "Agent", "View", "Threads", "App" };
@@ -347,7 +354,7 @@ bool RunCommandTests()
 	PickerSpec slash = SlashSpec();
 	String names;
 	for(const PickerItem& it : slash.items) names << it.label << " ";
-	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /exit ",
+	ok &= CommandExpect(names == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /peek-new /peeks /exit ",
 	                    "slash popup: " + names);
 	ok &= CommandExpect(FindSlashCommand("/help") == CMD_PALETTE && FindSlashCommand("/new") == CMD_FRONT &&
 	                    FindSlashCommand("/tag") == CMD_TAG &&
@@ -366,7 +373,7 @@ bool RunCommandTests()
 		"Front page [f4]|Rename the thread [n]|Workspace [w]|Tag the project|-|"
 		"#Prompt|Previous prompt [up]|Next prompt [down]|Stash the draft [ctrl+s]|Restore the last stash|"
 		"Stashed drafts [ctrl+o]|-|"
-		"#Agent|Toggle YOLO mode|Shell approvals|TTY attach|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|-|"
+		"#Agent|Toggle YOLO mode|Shell approvals|TTY attach|Cycle the agent mode [tab]|Shell mode [!]|Browse memory|Open tasks|Browse files|New peek note|Peek notes|-|"
 		"#View|Focus the input [esc]|Focus the history [alt+h]|Open or close a block [e, ctrl+e]|Page up [f7, pgup]|"
 		"Page down [pgdn]|Jump to the end [f8, ctrl+end]|-|"
 		"#Threads|Switch thread [l]|Move the thread [m]|-|"
@@ -378,8 +385,10 @@ bool RunCommandTests()
 	// The sections differ per theme: noctium has no mode, shell, block, sessions-picker or
 	// memory/tasks/browse picker commands (kilo's seven); both themes list the focus commands,
 	// with their own keys.
-	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 7,
-	                    "noctium: no mode, shell, block, sessions picker, memory/tasks or browse commands");
+	// Peeks split like the pickers: the note list needs picker panels (kilo only), dropping one
+	// is a plain popup anywhere -- so noctium gains exactly one of the two new entries.
+	ok &= CommandExpect(CommandPaletteSpec(CW_THREAD, noctium).items.GetCount() == thread.items.GetCount() - 8,
+	                    "noctium: no mode, shell, block, sessions picker, memory/tasks, browse or peek-list commands");
 	// 5. Fuzzy filtering keeps the sections; a name match ranks first; the description counts too.
 	// ("mode" reaches "Browse memory" through the subsequence rule -- m..o..d..e in its text.)
 	ok &= CommandExpect(PaletteShape(thread, "mode").StartsWith("#Agent|Toggle YOLO mode|Shell approvals|Cycle the agent mode [tab]|Shell mode [!]|Browse memory"),

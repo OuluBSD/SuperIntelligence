@@ -23,6 +23,7 @@
 #include "Picker.h"
 #include "Commands.h"
 #include "Recall.h"
+#include "InputArchive.h"
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <unistd.h>
 #include <fcntl.h>
@@ -1998,6 +1999,7 @@ static bool FrontPageCommand(int id) {
 	switch(id) {
 	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
 	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS: case CMD_BROWSE: case CMD_RESTART:
+	case CMD_PEEK_NEW: case CMD_PEEKS: // peeks outlive any single thread; the front page drops them too
 		return true;
 	}
 	return false;
@@ -2018,6 +2020,9 @@ class SessionWindow : public TopWindow {
 	NoctiumBar status_, header_, navigation_, menu_bar_;
 	VectorMap<String, bool> saw_running_, completed_;
 	VectorMap<String, SessionDraft> drafts_;
+	InputArchive archive_;                  // MyAgentInputs backup (Seppo, 2027-01-01)
+	VectorMap<String, String> archive_toasted_; // archived-turn failures, toasted once each
+	VectorMap<String, int> peek_toasted_;   // answered-peek notices, toasted once each
 	VectorMap<String, TextCtrl::EditPos> view_positions_;
 	VectorMap<String, bool> view_follow_;
 	VectorMap<String, String> stream_turns_, stream_text_;
@@ -2850,6 +2855,11 @@ class SessionWindow : public TopWindow {
 			if(last != suggest_source_) {
 				suggest_source_ = last;
 				suggest_ = last < 0 ? String() : SuggestedReplyFromText(snapshot.Get(last).content);
+				// Seppo's flush moment (2027-01-01): the transition that raises the reply ghost
+				// also writes the day's MyAgentInputs entries. The persisted keys make repeat
+				// calls harmless, so RecordTurnEnd calls it too for the panel-less themes.
+				if(!running && last >= 0)
+					ArchiveFlush(info.id, snapshot);
 			}
 			hint = last < 0 && path.IsEmpty() ? ComposerIdleHint() : suggest_;
 		}
@@ -3096,6 +3106,8 @@ class SessionWindow : public TopWindow {
 		case CMD_MEMORY: ShowMemory(); return true;
 		case CMD_TASKS: ShowTasks(); return true;
 		case CMD_BROWSE: BrowseFiles(args); return true;
+		case CMD_PEEK_NEW: NewPeek(args); return true;
+		case CMD_PEEKS: ShowPeeks(); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
 			if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
@@ -3825,6 +3837,7 @@ class SessionWindow : public TopWindow {
 		if(IsSessionBusy()) { RejectBusy(BUSY_RUN_TEXT); return; }
 		if(!runtime_->RunShell(selected_id_, command, error)) { ShowToast("Shell failed: " + error); return; }
 		Recall().AddPrompt(selected_id_, command, true);
+		ArchiveCapture(command); // shell runs are user-authored too; they flush with the thread's next turn end
 		ResetHistory();
 		job_kind_.GetAdd(selected_id_) = "shell";
 		ClearComposer();
@@ -4319,6 +4332,7 @@ private:
 				status_.SetText("Steer queued but resume failed: " + rerr);
 		}
 		Recall().AddPrompt(selected_id_, text, false);
+		ArchiveCapture(text); // MyAgentInputs: queued now, written at this turn's end
 		ResetHistory();
 		composer_.Set(String());
 		TextCtrl::EditPos empty;
@@ -4422,6 +4436,203 @@ private:
 			interrupted_.FindAdd(key);
 			SaveView(sid, "interrupted:" + AsString(user), "1");
 		}
+		// The turn's MyAgentInputs entries land here for the themes without a reply ghost
+		// (the kilo view already flushed at the ghost transition; keys dedup). The answered-peek
+		// offer rides every real turn end too.
+		ArchiveFlush(sid, c);
+		OfferPeekPromotion(sid);
+	}
+	// ---- Peek notes + MyAgentInputs backup (Seppo, 2027-01-01) ----
+	// Every operator send is queued for ~/Documents/MyAgentInputs; feeders never pass the
+	// composer, so they stay out by construction. '!' shell commands ride along as user text.
+	void ArchiveCapture(const String& text) {
+		InputEntry e;
+		e.session_id = selected_id_;
+		AgentSessionInfo info;
+		if(runtime_ && runtime_->GetInfo(selected_id_, info)) {
+			e.session_name = info.name;
+			e.workspace = info.workspace_dir;
+		}
+		e.text = text;
+		archive_.Capture(e);
+	}
+	// The deterministic digest of one finished turn: what the conversation itself recorded after
+	// its last input -- tool names, error count, finish reason, usage sum and the turn duration.
+	InputDigest TurnDigestAfter(const String& sid, const Conversation& c, int anchor_id) {
+		InputDigest d;
+		bool past_anchor = false;
+		int64 pin = 0, pout = 0;
+		for(int id : c.GetPath()) {
+			const ConversationMessage& m = c.Get(id);
+			if(m.id == anchor_id) { past_anchor = true; continue; }
+			if(!past_anchor) continue;
+			for(const ToolCall& tc : m.tool_calls)
+				d.tools.Add(tc.name);
+			if(m.role == "assistant") {
+				if(!m.error.IsEmpty())
+					d.errors++;
+				if(!m.finish.IsEmpty())
+					d.finish = m.finish;
+				pin += m.usage.prompt_tokens;
+				pout += m.usage.completion_tokens;
+			}
+		}
+		d.tokens_in = pin;
+		d.tokens_out = pout;
+		int i = turn_ms_.Find(TurnKey(sid, anchor_id));
+		if(i >= 0)
+			d.duration_ms = turn_ms_[i];
+		return d;
+	}
+	// Writes this thread's pending prompts under the newest answer's key. Idempotent through
+	// the persisted keys; failures toast once per turn and keep the entries for the next try.
+	void ArchiveFlush(const String& sid, const Conversation& snapshot) {
+		if(archive_.PendingCount() == 0)
+			return;
+		int anchor = -1; // the turn's newest operator input: the last prompt or local command
+		const Vector<int>& path = snapshot.GetPath();
+		for(int i = path.GetCount() - 1; i >= 0; i--) {
+			const ConversationMessage& m = snapshot.Get(path[i]);
+			if(m.role == "user" || m.local) { anchor = m.id; break; }
+		}
+		if(anchor < 0)
+			return;
+		String error;
+		if(archive_.FlushThread(sid, anchor, TurnDigestAfter(sid, snapshot, anchor), error))
+			return;
+		String mark = sid + ":" + AsString(anchor);
+		if(archive_toasted_.Find(mark) < 0) {
+			archive_toasted_.Add(mark, error);
+			ShowToast("Input archive failed: " + error);
+		}
+	}
+	void ShowPeeks() {
+		HideSlash();
+		PeekStore store(PeekStore::DefaultPath());
+		String error;
+		Vector<PeekNote> notes = store.ReadAll(error);
+		if(!error.IsEmpty()) { ShowToast("Peek store: " + error); return; }
+		if(notes.IsEmpty()) { ShowToast("No peek notes yet -- /peek-new drops one"); return; }
+		popup_open_ = true;
+		PickerSpec spec;
+		spec.id = "peeks";
+		spec.title = "Peek notes";
+		for(int i = 0; i < notes.GetCount(); i++) {
+			PickerItem& it = spec.items.Add(PickerItem(String("[" + notes[i].Status() + "] ") + notes[i].title,
+			                                           ""));
+			it.keywords = notes[i].body;
+			it.value = i;
+		}
+		PickerResult r = RunPicker(spec);
+		popup_open_ = false;
+		Ptr<Ctrl> was = GetFocusCtrl();
+		if(was && was->IsVisible())
+			was->SetFocus();
+		if(r.item < 0 || r.value < 0 || r.value >= notes.GetCount())
+			return;
+		const PeekNote& n = notes[r.value];
+		String answer = n.LastAnswer();
+		String brief = n.body;
+		if(brief.GetCount() > 600)
+			brief = brief.Mid(0, 600) + String("...");
+		String message = "[" + n.Status() + ", scope " + n.scope + "] " + n.title + "\n\n" + brief;
+		if(!answer.IsEmpty()) {
+			String by;
+			for(const PeekEvent& ev : n.events)
+				if(ev.kind == "answer")
+					by = ev.by;
+			message += "\n\nAnswer from " + by + ":\n" + answer;
+		}
+		PopupSpec s;
+		s.id = "peek-view";
+		s.message = message;
+		s.rows << "Close";
+		ShowPopup(s);
+	}
+	void NewPeek(const String& prefill) {
+		PopupSpec s;
+		s.id = "peek-new";
+		s.message = "New peek -- a speculative steering note. Its first line becomes the title.\n"
+		            "A running agent may answer it; at the turn's end you decide whether it\n"
+		            "becomes a real thread.";
+		s.input = true;
+		s.initial = prefill;
+		PopupResult r = ShowPopup(s);
+		String text = TrimBoth(r.input);
+		if(r.choice < 0 || text.IsEmpty())
+			return;
+		PeekNote n;
+		n.author = "operator";
+		n.scope = "local";
+		int nl = text.Find("\n");
+		String title = nl >= 0 ? text.Mid(0, nl) : text;
+		if(title.GetCount() > 80)
+			title = title.Mid(0, 80);
+		n.title = TrimBoth(title);
+		n.body = text;
+		String error;
+		PeekStore store(PeekStore::DefaultPath());
+		if(!store.Append(n, error))
+			ShowToast("Peek not saved: " + error);
+		else
+			ShowToast("Peek dropped -- agents see it at their next turn start");
+	}
+	// At a turn end an answered-but-not-promoted peek is offered: on the SELECTED thread as a
+	// popup (the 86d936c routing rule), anywhere else as a one-shot toast. Accepting creates a
+	// seeded draft thread and links both ends with the promote event.
+	void OfferPeekPromotion(const String& sid) {
+		PeekStore store(PeekStore::DefaultPath());
+		String error;
+		Vector<PeekNote> notes = store.ReadAll(error);
+		if(!error.IsEmpty())
+			return; // a broken peek store must never block the frontend
+		int target = -1;
+		for(int i = notes.GetCount() - 1; i >= 0; i--)
+			if(notes[i].Status() == "answered") {
+				target = i;
+				break;
+			}
+		if(target < 0)
+			return;
+		PeekNote& n = notes[target];
+		if(!(details_ && selected_id_ == sid)) {
+			if(peek_toasted_.Find(n.id) >= 0)
+				return;
+			peek_toasted_.Add(n.id, 1);
+			ShowToast("Peek '" + n.title + "' has an answer -- ctrl+x p to review");
+			return;
+		}
+		String brief = n.body;
+		if(brief.GetCount() > 400)
+			brief = brief.Mid(0, 400);
+		PopupSpec s;
+		s.id = "peek-promote";
+		s.message = "Make '" + n.title + "' the next move?\n\n" + brief;
+		s.rows << "New thread from it" << "Not now";
+		if(ShowPopup(s).choice != 0)
+			return;
+		String seed = "The operator promoted this peek into the conversation.\n\n"
+		            "Steering:\n" + n.body + "\n\nAnswer received while it waited:\n" + n.LastAnswer();
+		String id, cerr;
+		bool created = runtime_->Create(FrontPageThreadName(n.title), config_, id, cerr);
+		if(!created) {
+			EnsureBrokerDaemon();   // recover from a daemon that died since attach, then retry once
+			created = runtime_->Create(FrontPageThreadName(n.title), config_, id, cerr);
+		}
+		if(!created) {
+			status_.SetText("Peek promote failed: " + cerr);
+			return;
+		}
+		OpenSession(id);
+		composer_.Set(seed);   // a seeded draft: the operator reviews it before Enter sends
+		PeekEvent e;
+		e.kind = "promote";
+		e.by = "operator";
+		e.text = id;
+		n.events.Add(e);
+		String perr;
+		if(!store.Append(n, perr))
+			status_.SetText("Peek promoted, but the note did not save: " + perr);
 	}
 	void OnStream(const AgentSessionStreamEvent& event) {
 		// Runtime events arrive on worker threads. Capture owned values before posting.
@@ -4800,12 +5011,14 @@ public:
 		if(toast_.IsVisible() && ClockMs() >= toast_until_) HideToast();
 		// The leader chord (kilo's <leader>, ctrl+x here): ctrl+x arms it, then 1-9 opens the nth
 		// pinned thread (the picker's gutter slot numbers), l opens the sessions picker -- the
-		// thread list as its popup -- and m switches the model; any other follow-up cancels silently.
+		// thread list as its popup -- m switches the model and p lists the peek notes; any other
+		// follow-up cancels silently.
 		if(leader_) {
 			leader_ = false;
 			if(key >= '1' && key <= '9') QuickSwitchSlot(key - '1');
 			else if(key == 'l') ShowSessions();
 			else if(key == 'm') SwitchModel();
+			else if(key == 'p') ShowPeeks(); // the peek notes (Seppo, 2027-01-01)
 			return true;
 		}
 		if(key == K_CTRL_X) {
@@ -5136,7 +5349,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /peek-new /peeks /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
@@ -5342,6 +5555,10 @@ GUI_APP_MAIN
 	}
 	if(FindArgument(arguments, "--test-tools") >= 0) {
 		SetExitCode(RunToolTests() ? 0 : 1);
+		return;
+	}
+	if(FindArgument(arguments, "--test-input-archive") >= 0) {
+		SetExitCode(RunInputArchiveTests() ? 0 : 1);
 		return;
 	}
 	if(FindArgument(arguments, "--test-blocks") >= 0) {

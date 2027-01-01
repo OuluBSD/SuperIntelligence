@@ -37,7 +37,9 @@ file
 	Commands.cpp,
 	Commands.h,
 	Recall.cpp,
-	Recall.h;
+	Recall.h,
+	InputArchive.cpp,
+	InputArchive.h;
 
 mainconfig
 	"TUI" = "GUI TUI";
