@@ -132,9 +132,9 @@ SweAgentTui seats attach to a per-worker `SweAgentBrokerHost` daemon over
 AF_UNIX; the transport runs on Linux and FreeBSD (commit 84083f4 widened the
 guards; BSD uses `getpeereid()` for the ownership probe with a cooperative
 takeover ladder minus pid-signal escalation). Catalogs are isolated per HOME, so
-one worker's daemon never collides with another's. Known open quirk: grace on
-106 stays in embedded mode despite a live, connectable daemon — functional,
-under investigation.
+one worker's daemon never collides with another's. The historical grace-on-106
+embedded fallback was the Linux-only spawn guard (traps/open items below), fixed
+2027-01-01.
 
 ## Inter-zone sync (zonsync)
 
@@ -210,7 +210,12 @@ Per worker home, seeded from the proven 105 set:
 
 ## Open items (2027-01-01)
 
-- Grace embedded-mode quirk on 106 (broker alive, TUI refuses to attach).
+- ~~Grace embedded-mode quirk on 106~~ RESOLVED same day (SI 2410f7c): the whole
+  broker auto-spawn path in SweAgentTui was guarded `#ifdef PLATFORM_LINUX`, so
+  on FreeBSD the TUI never probed nor spawned a daemon and always fell back to
+  embedded. Guards widened to `PLATFORM_LINUX || PLATFORM_FREEBSD` (the runtime
+  side already compiled for both); all 106 seats attach to auto-spawned daemons
+  after the fix.
 - 57 reboot-autostart test (unit enabled; pattern inherited from verified
   105/106).
 - Deeper pillars still unbuilt: cross-zone communication, mailbox, pre-emptive
