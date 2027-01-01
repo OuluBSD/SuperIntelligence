@@ -2804,6 +2804,11 @@ class SessionWindow : public TopWindow {
 				}
 				RenderConversation(conv, info);
 				UpdateStatus(info, stream_text_.Find(id) >= 0 ? String(" streaming") : String(), &conv);
+				// The armed turn-end bookkeeping rides this fresh snapshot -- no second RPC.
+				if(pending_turn_end_ && pending_turn_end_id_ == id) {
+					pending_turn_end_ = false;
+					RecordTurnEndWith(id, pending_turn_end_interrupted_, conv);
+				}
 				if(fetch_dirty_.exchange(false))
 					FetchStateAsync(0);
 			});
@@ -2963,8 +2968,12 @@ class SessionWindow : public TopWindow {
 			String tokens = TokenCounterText(in, out);
 			if(tokens != tokens_) { tokens_ = tokens; UpdateNavigation(transcript_.HasFocus()); }
 		}
+		layout_render_cx_ = transcript_.GetSize().cx;
 	}
 	String tokens_;
+	// The transcript width the last RenderConversation drew at; Layout() skips its re-render
+	// while the width is unchanged (keystroke-driven relayouts cost nothing then).
+	int    layout_render_cx_ = -1;
 	// The ghost-hint cache (Seppo 2026-12-30): the reply suggestion extracted from the assistant
 	// message `suggest_source_`; recomputed only when the newest answer changes. -1 = none yet.
 	int    suggest_source_ = -1;
@@ -2986,10 +2995,16 @@ class SessionWindow : public TopWindow {
 			have_snapshot = true;
 		}
 		else {
+			// Any cache age is fine here: the status text itself rides on `info` (fresh from
+			// the event), the snapshot only feeds progress phases and the reply ghost, and the
+			// async fetcher refreshes both within a fraction of a second. The old sync
+			// whole-conversation fallback froze the UI for about a second exactly when a turn
+			// started -- right before the bar flipped to "Processing" (Seppo 2027-01-01) --
+			// so a cold cache now skips the progress detail instead of blocking on an RPC.
 			AgentSessionInfo cached;
-			have_snapshot = TakeCachedState(info.id, snapshot, cached, 2500);
+			have_snapshot = TakeCachedState(info.id, snapshot, cached);
 			if(!have_snapshot)
-				have_snapshot = runtime_->GetConversation(info.id, snapshot);
+				FetchStateAsync(0); // warm the cache; this pass renders without progress detail
 		}
 		if(have_snapshot) progress = ConversationProgress(snapshot, running);
 		// Seppo 2026-12-30: the theme's invite belongs to empty threads only. Once the conversation
@@ -4239,11 +4254,9 @@ private:
 		tokens_.Clear();
 		UpdateNavigation(false);
 		header_.SetText(ThreadTitle(info.name, ThreadWorkspaceLabel(info)));
-		{
-			Conversation snapshot;
-			runtime_->GetConversation(info.id, snapshot);
-			known_tool_calls_.GetAdd(info.id) = ConversationProgress(snapshot, false).tool_calls;
-		}
+		// The tool-call baseline used to fetch the whole conversation here AND again in the
+		// initial refresh below -- two blocking full-graph RPCs per thread open, seconds of
+		// frozen UI on long threads. One FetchStateSync feeds both (Seppo 2027-01-01).
 		header_.Show(); status_.Show(); transcript_.Show(); composer_.Show(); history_scroll_.Show();
 		if(ActiveTheme().composer_panel) composer_frame_.Show();
 		shell_mode_ = false;
@@ -4257,7 +4270,20 @@ private:
 		if(draft < 0)
 			initial_draft.edit_pos.cursor = initial_draft.text.GetCount();
 		RestoreSessionDraft(composer_, initial_draft);
-		RefreshConversation(true);
+		if(FetchStateSync()) { // the ONE whole-conversation RPC of the open: baseline + first paint
+			Conversation snapshot;
+			{
+				std::lock_guard<std::mutex> lock(cache_mutex_);
+				snapshot = cached_conv_;
+			}
+			known_tool_calls_.GetAdd(info.id) = ConversationProgress(snapshot, false).tool_calls;
+			AgentSessionInfo cinfo;
+			{
+				std::lock_guard<std::mutex> lock(cache_mutex_);
+				cinfo = cached_info_;
+			}
+			RenderConversation(snapshot, cinfo, true);
+		}
 		int saved = view_positions_.Find(info.id);
 		int follow = view_follow_.Find(info.id);
 		if(saved >= 0 && follow >= 0 && !view_follow_[follow])
@@ -4506,11 +4532,11 @@ private:
 				saw_running_.GetAdd(info.id, false) = true; completed_.GetAdd(info.id, false) = false;
 			}
 			else if(info.status == "ready" && saw_running_.GetAdd(info.id, false)) {
-				RecordTurnEnd(info.id, false);
+				ArmTurnEnd(info.id, false);
 				completed_.GetAdd(info.id, false) = true; saw_running_.GetAdd(info.id, false) = false;
 			}
 			else if(info.status == "error" || info.status == "paused") {
-				if(saw_running_.Get(info.id, false)) RecordTurnEnd(info.id, info.status == "paused");
+				if(saw_running_.Get(info.id, false)) ArmTurnEnd(info.id, info.status == "paused");
 				saw_running_.GetAdd(info.id, false) = false; completed_.GetAdd(info.id, false) = false;
 			}
 			if(info.status == "ready" || info.status == "error" || info.status == "paused") {
@@ -4558,9 +4584,33 @@ private:
 				ShowToast("Compaction failed: " + ReadableTurnError(info.last_error));
 		}
 	}
-	void RecordTurnEnd(const String& sid, bool interrupted) {
-		Conversation c;
-		if(!runtime_->GetConversation(sid, c)) return;
+	// The turn-end bookkeeping needs the finished graph; fetching it synchronously froze the
+	// UI for about a second at EVERY turn end on long threads (same family as the pre-
+	// "Processing" hang, Seppo 2027-01-01). The selected thread's bookkeeping rides the async
+	// fetch the change event already kicks (drained in its callback with the fresh snapshot);
+	// a background thread's fetch runs on a worker and posts the result back.
+	bool pending_turn_end_ = false;
+	String pending_turn_end_id_;
+	bool pending_turn_end_interrupted_ = false;
+	void ArmTurnEnd(const String& sid, bool interrupted) {
+		if(details_ && selected_id_ == sid) {
+			pending_turn_end_ = true;
+			pending_turn_end_id_ = sid;
+			pending_turn_end_interrupted_ = interrupted;
+			return;
+		}
+		auto guard = alive_;
+		AgentSessionRuntime *rt = runtime_.get();
+		std::thread([this, guard, rt, sid, interrupted] {
+			Conversation c;
+			bool ok = rt && rt->GetConversation(sid, c);
+			UPP::PostCallback([this, guard, sid, interrupted, c, ok] {
+				if(guard->load() && ok)
+					RecordTurnEndWith(sid, interrupted, c);
+			});
+		}).detach();
+	}
+	void RecordTurnEndWith(const String& sid, bool interrupted, const Conversation& c) {
 		int job = job_kind_.Find(sid);
 		if(job >= 0) {
 			// A compaction's duration goes with its summary; a shell command has none.
@@ -4978,13 +5028,15 @@ public:
 			composer_.SetRect(0, label_y + row, sz.cx, max(row, sz.cy - label_y - 2 * row));
 		navigation_.SetRect(0, max(0, sz.cy - row), sz.cx, row);
 		if(runtime_ && details_) {
-			// Relayouts used to re-fetch and re-render the whole conversation each time. The
-			// cached pair repaints instantly; only a cold cache asks the fetcher (fake replays
-			// stay synchronous).
+			// Relayouts used to re-fetch and re-render the whole conversation each time. They
+			// also fire per keystroke (the composer grows), so an unconditional cached re-render
+			// made typing cost proportional to the thread length (Seppo 2027-01-01: "sluggish
+			// to type prompt input"). The transcript only changes its wrapping with its WIDTH:
+			// same width means nothing to redraw -- the fetch callbacks own every other render.
 			if(fake_) {
 				RefreshConversation();
 			}
-			else {
+			else if(transcript_.GetSize().cx != layout_render_cx_) {
 				Conversation conv;
 				AgentSessionInfo info;
 				if(TakeCachedState(selected_id_, conv, info))
