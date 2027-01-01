@@ -194,6 +194,19 @@ Per worker home, seeded from the proven 105 set:
 8. When two humans-or-agents share a checkout, prefer committing small and
    early; the sync rails skip dirty trees by design, so long-lived dirt blocks
    propagation for everyone.
+9. Non-GUI builds on the BSD box need explicit third-party include paths: base
+   clang does not search `/usr/local/include`, and UppBuilder injects system
+   include flags only into GUI configurations — so a GUI target (TUI) builds
+   while its non-GUI sibling dies on `<pcre2.h>` from Core.h. The method files
+   must carry `INCLUDE = "/usr/local/include;/usr/local/include/freetype2";`
+   and `LIB = "/usr/local/lib";` (semicolon path lists, not `-I` flag strings).
+   Note the lookup order: the invoking user's `~/.config/u++/theide/*.bm` wins
+   over `/etc/u++/theide/*.bm`, so every effective copy needs the fix; env
+   `CPPFLAGS`/`CXXFLAGS` are ignored by the builder. Cache hits can mask the
+   defect until a source change forces fresh compiles — diagnose by shimming
+   `clang++` on PATH to log argv and diffing flags between a working and a
+   failing target. Fixed fleet-side on 106 on 2027-01-01 (Gentoo boxes are
+   immune: pcre2 lives in `/usr/include` there).
 
 ## Open items (2027-01-01)
 
