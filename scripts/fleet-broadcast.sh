@@ -65,9 +65,13 @@ pick_builder() { # $1=box -> prints a builder path or nothing
 
 do_sync() { # $1=box
   local BOX=$1
-  [[ $BOX == "${SRC#*@}" ]] && { say "sync   $BOX: source of truth, nothing to pull"; return; }
+  # The source-of-truth box needs NO personal pull (its tree IS the source) but
+  # its ZONE clone still lags behind otherwise -- 57's /srv/zone sat at fa4d0d4
+  # while everything else caught up (2027-01-02). Running the same program here
+  # makes the personal fetch a self no-op and keeps the zone clone current.
+  [[ $BOX == "${SRC#*@}" ]] && say "sync   $BOX: personal is the source itself; refreshing its zone clone"
   if ((DRY)); then say "sync   $BOX (dry: would ff-merge main into personal + zone clones)"; return; fi
-  say "sync   $BOX"
+  ((DRY)) || say "sync   $BOX"
   on_box "$BOX" <<'EOF'
 P=$HOME/OuluBSD/SuperIntelligence
 Z=/srv/zone/OuluBSD/SuperIntelligence
