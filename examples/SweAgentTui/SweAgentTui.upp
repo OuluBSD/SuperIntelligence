@@ -39,7 +39,9 @@ file
 	Recall.cpp,
 	Recall.h,
 	InputArchive.cpp,
-	InputArchive.h;
+	InputArchive.h,
+	QwenImport.cpp,
+	QwenImport.h;
 
 mainconfig
 	"TUI" = "GUI TUI";

@@ -22,6 +22,8 @@ enum CommandId {
 	CMD_SESSIONS, CMD_MOVE, CMD_MENUBAR, CMD_QUIT, CMD_RESTART,
 	// Peek notes (Seppo 2027-01-01): speculative steering threads
 	CMD_PEEK_NEW, CMD_PEEKS,
+	// The qwen session import (Seppo 2027-01-02): one-way bring-ins from ~/.qwen
+	CMD_IMPORT_QWEN,
 	CMD_COUNT
 };
 

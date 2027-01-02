@@ -690,7 +690,20 @@ bool AgentSessionRuntime::Import(const String& name, const String& session_id, c
 	                            String& id, String& error)
 {
 	if(remote_) {
-		error = "import is an embedded-mode operation";
+		// The daemon runs the same embedded import on its side: the caller stages the session
+		// file in the workspace store first (SessionStore::Save), then only name, id and the
+		// workspace cross the wire -- provider defaults come from the daemon's AuthStore like
+		// spawn's, and no key reference needs to travel.
+		ValueMap request;
+		request.Add("command", Value(String("import_session")));
+		request.Add("name", Value(TrimBoth(name)));
+		request.Add("id", Value(TrimBoth(session_id)));
+		request.Add("workspace_dir", Value(config.workspace_dir));
+		ValueMap response;
+		if(RemoteCall(request, response, error)) {
+			id = AsString(response["id"]);
+			return !id.IsEmpty();
+		}
 		return false;
 	}
 	if(!broker_ready_) {
@@ -3305,6 +3318,19 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 			if(ok)
 				response.Add("id", Value(id));
 		}
+	}
+	else if(command == "import_session") {
+		// The attached half of Import(): the client staged a session file in the workspace's
+		// store (SessionStore::Save); the daemon applies its AuthStore-loaded spawn defaults
+		// underneath, then runs the same embedded import as F9 -- catalog entry included.
+		AgentConfig config = runtime.DefaultSpawnConfig();
+		String workspace = TrimBoth(AsString(args["workspace_dir"]));
+		if(!workspace.IsEmpty())
+			config.workspace_dir = workspace;
+		String imported;
+		ok = runtime.Import(TrimBoth(AsString(args["name"])), AsString(args["id"]), config, imported, error);
+		if(ok)
+			response.Add("id", Value(imported));
 	}
 	else if(command == "rename") {
 		ok = runtime.Rename(AsString(args["id"]), TrimBoth(AsString(args["name"])), error);

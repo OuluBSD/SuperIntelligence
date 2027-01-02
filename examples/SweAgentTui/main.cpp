@@ -24,6 +24,7 @@
 #include "Commands.h"
 #include "Recall.h"
 #include "InputArchive.h"
+#include "QwenImport.h"
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <unistd.h>
 #include <fcntl.h>
@@ -2130,6 +2131,7 @@ static bool FrontPageCommand(int id) {
 	case CMD_SEND: case CMD_FRONT: case CMD_CONFIG: case CMD_MODE: case CMD_QUIT: case CMD_PALETTE:
 	case CMD_SESSIONS: case CMD_MENUBAR: case CMD_MEMORY: case CMD_TASKS: case CMD_BROWSE: case CMD_RESTART:
 	case CMD_PEEK_NEW: case CMD_PEEKS: // peeks outlive any single thread; the front page drops them too
+	case CMD_IMPORT_QWEN:               // an import makes a new thread; the front page offers it too
 		return true;
 	}
 	return false;
@@ -3276,6 +3278,7 @@ class SessionWindow : public TopWindow {
 		case CMD_BROWSE: BrowseFiles(args); return true;
 		case CMD_PEEK_NEW: NewPeek(args); return true;
 		case CMD_PEEKS: ShowPeeks(); return true;
+		case CMD_IMPORT_QWEN: ShowImportQwen(); return true;
 		case CMD_SHELL:
 			if(shell_mode_ || (key && !String(~composer_).IsEmpty())) return false; // '!' is text then
 			if(!composer_.HasFocus()) { composer_.SetFocus(); FocusChanged(false); }
@@ -4768,6 +4771,78 @@ private:
 		s.scroll = true;
 		ShowPopup(s);
 	}
+	// The qwen session import (Seppo 2027-01-02): one-way bring-in. The picked conversation is
+	// converted, staged into this workspace's store under qwen's own session uuid and imported
+	// into the catalog like any thread -- nothing ever writes back to ~/.qwen.
+	static String QwenWhen(int64 t) {
+		if(t <= 0) return String();
+		time_t tt = (time_t)t;
+		struct tm a;
+#ifdef PLATFORM_POSIX
+		if(!localtime_r(&tt, &a)) return String();
+#else
+		localtime_s(&a, &tt);
+#endif
+		auto two = [](int v) { return String(v < 10 ? "0" : "") + AsString(v); };
+		return AsString(a.tm_year + 1900) + "-" + two(a.tm_mon + 1) + "-" + two(a.tm_mday) +
+		       " " + two(a.tm_hour) + ":" + two(a.tm_min);
+	}
+	void ShowImportQwen() {
+		HideSlash();
+		String error;
+		Vector<QwenSessionInfo> found = ListQwenSessions(error);
+		if(!error.IsEmpty()) { ShowToast("qwen sessions: " + error); return; }
+		if(found.IsEmpty()) { ShowToast("No qwen sessions found"); return; }
+		popup_open_ = true;
+		PickerSpec spec;
+		spec.id = "import-qwen";
+		spec.title = "Import a qwen session";
+		for(int i = 0; i < found.GetCount(); i++) {
+			const QwenSessionInfo& s = found[i];
+			String detail = s.project + " · " + AsString(s.messages) + " turn" + (s.messages == 1 ? "" : "s");
+			String when = QwenWhen(s.updated);
+			if(!when.IsEmpty()) detail << " · " << when;
+			PickerItem& it = spec.items.Add(PickerItem(s.title.IsEmpty() ? String("(untitled)") : s.title, detail));
+			it.keywords = s.cwd;
+			it.value = i;
+		}
+		PickerResult r = RunPicker(spec);
+		popup_open_ = false;
+		Ptr<Ctrl> was = GetFocusCtrl();
+		if(was && was->IsVisible())
+			was->SetFocus();
+		if(r.item < 0 || r.value < 0 || r.value >= found.GetCount())
+			return;
+		QwenSessionInfo chosen = found[r.value];
+		String conv_error;
+		Conversation conv;
+		if(!ConvertQwenSession(chosen.path, conv, conv_error)) {
+			ShowPopup(ThreadErrorSpec("Import failed: " + conv_error));
+			return;
+		}
+		// Stage first: Import() only takes threads whose file already sits in the store.
+		AgentSession staged;
+		staged.id = chosen.session_id;
+		staged.task = chosen.title;
+		staged.created = staged.updated = chosen.updated;
+		staged.conversation = conv;
+		if(!SessionStore::Save(config_.workspace_dir, staged)) {
+			ShowPopup(ThreadErrorSpec("Import failed: cannot stage the conversation"));
+			return;
+		}
+		String name = chosen.title.IsEmpty() ? String("qwen import") : chosen.title;
+		String id, imp_error;
+		bool done = runtime_->Import(name, chosen.session_id, config_, id, imp_error);
+		if(!done) {
+			EnsureBrokerDaemon(); // recover from a daemon that died since attach, then retry once
+			done = runtime_->Import(name, chosen.session_id, config_, id, imp_error);
+		}
+		if(!done) {
+			ShowPopup(ThreadErrorSpec("Import failed: " + imp_error));
+			return;
+		}
+		OpenSession(id);
+	}
 	void NewPeek(const String& prefill) {
 		PopupSpec s;
 		s.id = "peek-new";
@@ -5616,7 +5691,7 @@ static bool RunComposerModeTests()
 	            ModeRole("plan", true).color == Color(255, 221, 0), "mode colors (152025.649) and the amber shell mode");
 	PickerSpec slash = SlashSpec();
 	auto names = [&](const String& q) { String out; for(const PickerRow& r : PickerRows(slash, q)) out << slash.items[r.item].label << " "; return out; };
-	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /peek-new /peeks /exit ",
+	ok &= Check(names("") == "/compact /copy /config /new /help /rename /workspace /tag /yolo /approvals /tty /memory /tasks /browse /unstash /stashes /menubar /quit /restart /peek-new /peeks /import-qwen /exit ",
 	            "the slash popup lists every command");
 	ok &= Check(names("com") == "/compact " && names("co") == "/compact /copy /config " && names("hlp") == "/help " &&
 	            names("zz").IsEmpty(), "typing after / filters the commands by name");
