@@ -166,7 +166,11 @@ PYW")
 # with similar names elsewhere can never match.
 pkill -f "SweAgentBrokerHost.*/home/sblo/" 2>/dev/null; sleep 1
 cd ~/OuluBSD/SuperIntelligence
-setsid nohup ./bin/SweAgentBrokerHost "$HOME/.config/u++/SweAgentTui/neutral_agent_sessions.json" \
+# setsid is Linux-only -- FreeBSD (106) lacks it and the launch used to die
+# silently there ("setsid: command not found", daemon never came back). nohup
+# alone survives the ssh hangup; use setsid when present for full detachment.
+command -v setsid >/dev/null 2>&1 && DETACH=setsid || DETACH=
+$DETACH nohup ./bin/SweAgentBrokerHost "$HOME/.config/u++/SweAgentTui/neutral_agent_sessions.json" \
   --daemon </dev/null >/tmp/broker-cycle.log 2>&1 &
 sleep 3   # attached seats re-subscribe within ~2 s of the new daemon binding
 # Frontend restart rides the ADMIN CONTROL BUS (Seppo, 2027-01-02): the daemon
