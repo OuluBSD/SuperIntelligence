@@ -3442,6 +3442,9 @@ class SessionWindow : public TopWindow {
 				WaitAdminStop(2000);
 				continue;
 			}
+			// Plain socket() fds lack CLOEXEC by default; without this the subscription
+			// would ride RestartSeat's execv into the new image and leak a daemon sink.
+			::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD) | FD_CLOEXEC);
 			struct sockaddr_un addr;
 			memset(&addr, 0, sizeof(addr));
 			addr.sun_family = AF_UNIX;

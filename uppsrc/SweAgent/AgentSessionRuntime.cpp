@@ -2527,6 +2527,10 @@ static int sBrokerConnect(const String& path, int timeout_ms)
 	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
 	if(fd < 0)
 		return -1;
+	// Close-on-exec is NOT the default for plain socket(): a self-restart (the admin control
+	// bus re-execs the seat in place) would otherwise carry every held subscription into the
+	// new image and leave the daemon pinning those sinks forever.
+	::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD) | FD_CLOEXEC);
 	sockaddr_un address;
 	memset(&address, 0, sizeof(address));
 	address.sun_family = AF_UNIX;
@@ -2883,6 +2887,7 @@ void AgentSessionRuntime::StartBroker()
 	int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
 	if(fd < 0)
 		return;
+	::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD) | FD_CLOEXEC); // see sBrokerConnect: no leak across self-restart
 	sockaddr_un address;
 	memset(&address, 0, sizeof(address));
 	address.sun_family = AF_UNIX;
@@ -3050,6 +3055,8 @@ void AgentSessionRuntime::RunBroker()
 		if(server < 0)
 			return;
 		int client = ::accept(server, nullptr, nullptr);
+		if(client >= 0)
+			::fcntl(client, F_SETFD, ::fcntl(client, F_GETFD) | FD_CLOEXEC); // embedded hosts also self-restart: no fd may survive execv
 		if(client < 0) {
 			if(broker_stop_.load())
 				return;
