@@ -502,6 +502,12 @@ public:
 	int SubscribeBrokerEvents(std::function<void(const String&)> sink,
 	                          const Vector<String>& only = Vector<String>());
 	void UnsubscribeBrokerEvents(int token);
+	// The admin control bus (Seppo, 2027-01-02): one NDJSON line to EVERY subscriber,
+	// ignoring the per-session filters -- attached seats act on {"event":"control",...}
+	// lines themselves (restart et al). BrokerSubscribers() counts the live subscriptions,
+	// which the "admin"/"status" answer reports back to the sender.
+	void EmitBrokerControl(const ValueMap& payload);
+	int  BrokerSubscribers();
 
 	void Shutdown();
 

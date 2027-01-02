@@ -10,8 +10,9 @@
 #            with each box's own builder (-m CLANG); zone clones build through
 #            the compile queue as a zone member (shared /srv/zone/cache).
 #   restart  zonectl stop/start per box (worker seats only), then cycle
-#            sblo's personal daemon from the NEW binary and send /restart to
-#            his SweAgentTui tmux panes (two Enters + confirmation modal).
+#            sblo's personal daemon from the NEW binary and relay "restart"
+#            to his attached seats over the admin control bus (scripts/
+#            sweagent-admin); pre-bus seats fall back to tmux /restart keys.
 #            Boxes with a RUNNING turn are skipped unless --force -- a daemon
 #            TERM mid-turn writes "tool call cancelled before execution".
 #
@@ -156,18 +157,28 @@ pkill -f "SweAgentBrokerHost.*/home/sblo/" 2>/dev/null; sleep 1
 cd ~/OuluBSD/SuperIntelligence
 setsid nohup ./bin/SweAgentBrokerHost "$HOME/.config/u++/SweAgentTui/neutral_agent_sessions.json" \
   --daemon </dev/null >/tmp/broker-cycle.log 2>&1 &
-sleep 2
-# Frontends live in sblo's OWN tmux server; lane servers sit on other sockets
-# and stay untouched. /restart: slash popup completes on Enter #1, executes on
-# #2, then a confirmation modal takes Enter #3.
-for S in $(tmux list-sessions -F '#{session_name}' 2>/dev/null); do
-  for P in $(tmux list-panes -t "$S" -F '#{pane_id}' 2>/dev/null); do
-    [[ $(tmux display-message -t "$P" -p '#{pane_current_command}' 2>/dev/null) == SweAgentTui ]] || continue
-    tmux send-keys -t "$P" "/restart"; sleep 1
-    tmux send-keys -t "$P" Enter;      sleep 2
-    tmux send-keys -t "$P" Enter
+sleep 3   # attached seats re-subscribe within ~2 s of the new daemon binding
+# Frontend restart rides the ADMIN CONTROL BUS (Seppo, 2027-01-02): the daemon
+# relays {"event":"control","action":"restart"} to every attached seat, which
+# re-execs itself in place -- no tmux keystrokes, no confirmation modals. Only
+# seats still running a pre-bus binary miss it, so the tmux /restart loop stays
+# as a fallback when zero subscribers answered. /restart via tmux: slash popup
+# completes on Enter #1, executes on #2, confirmation modal takes Enter #3.
+SUBS=$(~/OuluBSD/SuperIntelligence/scripts/sweagent-admin restart 2>/dev/null \
+       | sed -n 's/.*to \([0-9][0-9]*\) subscriber.*/\1/p')
+if [[ ${SUBS:-0} -ge 1 ]]; then
+  echo "         control bus restarted $SUBS seat(s)"
+else
+  echo "         no seats listening on the bus -- tmux /restart fallback"
+  for S in $(tmux list-sessions -F '#{session_name}' 2>/dev/null); do
+    for P in $(tmux list-panes -t "$S" -F '#{pane_id}' 2>/dev/null); do
+      [[ $(tmux display-message -t "$P" -p '#{pane_current_command}' 2>/dev/null) == SweAgentTui ]] || continue
+      tmux send-keys -t "$P" "/restart"; sleep 1
+      tmux send-keys -t "$P" Enter;      sleep 2
+      tmux send-keys -t "$P" Enter
+    done
   done
-done
+fi
 EOF
   fi
   say "verify $BOX"

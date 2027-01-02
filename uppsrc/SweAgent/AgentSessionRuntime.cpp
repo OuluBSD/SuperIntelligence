@@ -3463,6 +3463,40 @@ static AgentBrokerCommandAction sEvaluateBrokerCommand(AgentSessionRuntime& runt
 		response.Add("subscribed", true);
 		subscribe = true;
 	}
+	else if(command == "admin") {
+		// The admin control bus (Seppo, 2027-01-02): an operator CLI reaches every seat of
+		// this broker through one wire call. "status" answers here and now; every other
+		// action relays to all attached frontends as a control line they act on themselves.
+		Value action_v = args.Get("action");
+		String action = action_v.Is<String>() ? TrimBoth(AsString(action_v)) : String();
+		if(action.IsEmpty())
+			error = "admin: an action is required";
+		else if(action == "status") {
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
+			response.Add("pid", Value((int)::getpid()));
+#elif defined(PLATFORM_WIN32)
+			response.Add("pid", Value((int)::GetCurrentProcessId()));
+#else
+			response.Add("pid", Value(0));
+#endif
+			response.Add("broker_path", Value(runtime.GetBrokerPath()));
+			response.Add("sessions", Value(runtime.List().GetCount()));
+			response.Add("subscribers", Value(runtime.BrokerSubscribers()));
+			ok = true;
+		}
+		else {
+			ValueMap relay;
+			relay.Add("event", Value(String("control")));
+			relay.Add("action", Value(action));
+			Value params = args.Get("params");
+			relay.Add("params", params.Is<ValueMap>() ? Value(params) : Value(ValueMap()));
+			runtime.EmitBrokerControl(relay);
+			response.Add("relayed", Value(true));
+			response.Add("action", Value(action));
+			response.Add("subscribers", Value(runtime.BrokerSubscribers()));
+			ok = true;
+		}
+	}
 	else if(command == "server_info") {
 		// Identity of the process owning this broker: attach-mode clients print it in the
 		// footer ("attached to the session broker of PID n"), ManagerApp's watching view can
@@ -3984,6 +4018,29 @@ void AgentSessionRuntime::DispatchSinkLines(const String& line, const String& se
 		std::lock_guard<std::mutex> write_lock(sink->write_mutex);
 		sink->fn(line);
 	}
+}
+
+// The control bus fan-out: unlike state and stream relays, a control line belongs to no
+// single session, so the per-subscription "only" filters do not apply -- every subscriber
+// (each attached seat) receives it. Serialized per sink exactly like DispatchSinkLines.
+void AgentSessionRuntime::EmitBrokerControl(const ValueMap& payload)
+{
+	std::vector<std::shared_ptr<BrokerSink>> sinks;
+	{
+		std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+		sinks = broker_sinks_;
+	}
+	String line = AsJSON(Value(payload));
+	for(auto& sink : sinks) {
+		std::lock_guard<std::mutex> write_lock(sink->write_mutex);
+		sink->fn(line);
+	}
+}
+
+int AgentSessionRuntime::BrokerSubscribers()
+{
+	std::lock_guard<std::mutex> lock(broker_sinks_mutex_);
+	return (int)broker_sinks_.size();
 }
 
 // Task 9 D2: generation deltas cross the process boundary too, so an attached TUI keeps its

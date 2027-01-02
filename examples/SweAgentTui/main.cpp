@@ -28,6 +28,9 @@
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <cstring>
 #endif
 
 using namespace Upp;
@@ -2225,6 +2228,13 @@ class SessionWindow : public TopWindow {
 	std::atomic<bool> fetch_inflight_{false};
 	std::atomic<bool> fetch_dirty_{false};       // a request landed while a fetch was flying
 	std::thread fetch_thread_;
+	// The admin control bus listener (Seppo, 2027-01-02): while attached, one held broker
+	// subscription watches for {"event":"control",...} lines an operator CLI sent through the
+	// daemon's "admin" verb. Restart acts on them; unknown actions toast. Reconnects with a
+	// stoppable backoff so shutdown never waits on it.
+	std::thread admin_thread_;
+	std::atomic<bool> admin_stop_{false};
+	std::atomic<bool> admin_running_{false};
 	int fetch_timer_token_ = 0;                  // one-shot trailing-fetch timer
 	int64 approval_check_next_ms_ = 0;           // paces the List-driven approval/question scan
 	// Toast-once markers for pendings in threads this window is NOT showing (Seppo ruling
@@ -3329,12 +3339,18 @@ class SessionWindow : public TopWindow {
 			Break();
 			return true;
 		}
-		case CMD_RESTART: {
-			// Re-exec over the launcher path (Seppo, 2027-01-01): a rebuild replaces the cache
-			// file by rename while this process keeps running on the old inode; execv resolves
-			// the PATH again and lands on the new binary -- same pid, same tty, the pane never
-			// drops to a shell. Threads/history/pending questions live in the broker daemon and
-			// survive; only an unsent composer draft is lost, hence the confirm.
+		case CMD_RESTART: RestartSeat(true); return true;
+		}
+		return false;
+	}
+	// Re-exec over the launcher path (Seppo, 2027-01-01): a rebuild replaces the cache
+	// file by rename while this process keeps running on the old inode; execv resolves
+	// the PATH again and lands on the new binary -- same pid, same tty, the pane never
+	// drops to a shell. Threads/history/pending questions live in the broker daemon and
+	// survive; only an unsent composer draft is lost, hence the confirm. The admin control
+	// bus (Seppo, 2027-01-02) calls this with confirm=false: the operator asked for it.
+	void RestartSeat(bool confirm) {
+		if(confirm) {
 			PopupSpec s;
 			s.id = "restart-confirm";
 			s.message = "Restart SweAgentTui?\n\n"
@@ -3342,7 +3358,8 @@ class SessionWindow : public TopWindow {
 			            "Text still unsent in the composer is lost.";
 			s.rows << "Restart" << "Stay";
 			if(ShowPopup(s).choice != 0)
-				return true;
+				return;
+		}
 #if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
 			std::string raw;
 			{
@@ -3369,29 +3386,160 @@ class SessionWindow : public TopWindow {
 					break;
 				pos = z + 1;
 			}
-			if(args.IsEmpty()) {
-				ShowPopup(ErrorSpec("cannot restart: no invocation path known"));
-				return true;
-			}
-			String path = args[0];
-			if(::access(~path, R_OK | X_OK) != 0) {
-				ShowPopup(ErrorSpec("cannot restart: " + path + " is not executable"));
-				return true;
-			}
-			std::vector<const char *> argv;
-			for(int i = 0; i < args.GetCount(); i++)
-				argv.push_back(~args[i]);   // the Strings above outlive every conversion
-			argv.push_back(nullptr);
-			::execv(~path, const_cast<char *const *>(argv.data()));
-			ShowPopup(ErrorSpec("restart failed: " + path));
+		if(args.IsEmpty()) {
+			ShowPopup(ErrorSpec("cannot restart: no invocation path known"));
+			return;
+		}
+		String path = args[0];
+		if(::access(~path, R_OK | X_OK) != 0) {
+			ShowPopup(ErrorSpec("cannot restart: " + path + " is not executable"));
+			return;
+		}
+		std::vector<const char *> argv;
+		for(int i = 0; i < args.GetCount(); i++)
+			argv.push_back(~args[i]);   // the Strings above outlive every conversion
+		argv.push_back(nullptr);
+		::execv(~path, const_cast<char *const *>(argv.data()));
+		ShowPopup(ErrorSpec("restart failed: " + path));
 #else
-			ShowPopup(ErrorSpec("restart is only supported on the Linux/BSD launcher builds"));
+		ShowPopup(ErrorSpec("restart is only supported on the Linux/BSD launcher builds"));
 #endif
-			return true;
-		}
-		}
-		return false;
 	}
+	// ---- the admin control bus (Seppo, 2027-01-02) ----
+	// While attached, one HELD broker subscription listens for the operator CLI's "admin"
+	// verb relayed as {"event":"control",...} NDJSON lines. Only attach mode carries one;
+	// the fake replays stay hermetic. Reconnects on a stoppable backoff so neither a dead
+	// daemon nor a shutdown ever parks the thread.
+#if defined(PLATFORM_LINUX) || defined(PLATFORM_FREEBSD)
+	void StartAdminListener() {
+		if(fake_ || admin_running_.load())
+			return;
+		if(!runtime_ || !runtime_->IsRemote())
+			return;
+		String path = runtime_->GetBrokerPath();
+		if(path.IsEmpty())
+			return;
+		admin_stop_.store(false);
+		admin_running_.store(true);
+		auto guard = alive_;
+		std::thread t([this, guard, path] { AdminListenLoop(guard, path); });
+		if(t.joinable()) {
+			if(admin_thread_.joinable())
+				admin_thread_.detach(); // never assign over a worker that may still own it (SI 5ebed23)
+			admin_thread_ = std::move(t);
+		}
+	}
+	void WaitAdminStop(int ms) {
+		for(int waited = 0; waited < ms && !admin_stop_.load(); waited += 50)
+			Sleep(50);
+	}
+	void AdminListenLoop(std::shared_ptr<std::atomic<bool>> guard, String path) {
+		const bool trace = !GetEnv("SWEAGENT_ADMIN_DEBUG").IsEmpty();
+		if(trace)fprintf(stderr, "[admin] listen start path=%s\n", ~path);
+		while(guard->load() && !admin_stop_.load()) {
+			int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+			if(fd < 0) {
+				WaitAdminStop(2000);
+				continue;
+			}
+			struct sockaddr_un addr;
+			memset(&addr, 0, sizeof(addr));
+			addr.sun_family = AF_UNIX;
+			if(path.GetCount() >= (int)sizeof(addr.sun_path)) {
+				::close(fd);
+				WaitAdminStop(5000);
+				continue;
+			}
+			strcpy(addr.sun_path, ~path);
+			if(::connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+				::close(fd);
+				WaitAdminStop(2000);
+				continue;
+			}
+			timeval rtimeout = { 1, 0 }; // recv wakes每second at worst, so shutdown never waits on it
+			::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtimeout, sizeof(rtimeout));
+			ValueMap req;
+			req.Add("command", Value(String("subscribe")));
+			String payload = AsJSON(Value(req)) + "\n";
+			const char *data = ~payload;
+			int remaining = payload.GetCount();
+			bool subscribed = true;
+			while(remaining > 0) {
+				ssize_t sent = ::send(fd, data, remaining, MSG_NOSIGNAL);
+				if(sent <= 0) {
+					subscribed = false;
+					break;
+				}
+				data += sent;
+				remaining -= sent;
+			}
+			String acc;
+			char buffer[4096];
+			while(subscribed && guard->load() && !admin_stop_.load()) {
+				ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+				if(n > 0) {
+					acc.Cat(buffer, n);
+					if(trace)fprintf(stderr, "[admin] recv %d bytes\n", (int)n);
+					int nl;
+					while((nl = acc.Find('\n')) >= 0) {
+						String line = acc.Left(nl);
+						acc = acc.Mid(nl + 1);
+						if(trace)fprintf(stderr, "[admin] line=%s\n", ~line);
+						String check = line;
+						TrimLeft(check);
+						TrimRight(check);
+						if(check.IsEmpty())
+							continue;
+						Value v;
+						try { v = ParseJSON(line); }
+						catch(...) { continue; }
+						if(!v.Is<ValueMap>())
+							continue;
+						ValueMap m(v);
+						Value ev = m.Get("event");
+						if(!(ev.Is<String>() && AsString(ev) == "control"))
+							continue;
+						Value action_v = m.Get("action");
+						String action = action_v.Is<String>() ? AsString(action_v) : String();
+						Value params = m.Get("params");
+						String pjson = params.Is<void>() ? String() : AsJSON(params);
+						if(trace)fprintf(stderr, "[admin] dispatch action=%s\n", ~action);
+						UPP::PostCallback([this, guard, action, pjson] {
+							if(guard->load())
+								HandleAdminControl(action, pjson);
+						});
+					}
+					continue;
+				}
+				// The recv timeout (SO_RCVTIMEO) is NOT a disconnect: dropping the socket on
+				// idle would blind the bus for the whole backoff window and lose relayed
+				// lines. Only EOF or a real error reconnects.
+				if(n == 0)
+					break; // clean disconnect: daemon gone or took the path over
+				if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue; // idle tick -- stay subscribed, re-check the stop flags
+				break;
+			}
+			::shutdown(fd, SHUT_RDWR);
+			::close(fd);
+			if(!admin_stop_.load())
+				WaitAdminStop(2000); // reconnect backoff; the loop re-checks guard and stop
+		}
+		admin_running_.store(false);
+	}
+	void HandleAdminControl(const String& action, const String& params_json) {
+		if(!GetEnv("SWEAGENT_ADMIN_DEBUG").IsEmpty())
+			fprintf(stderr, "[admin] ui handle action=%s params=%s\n", ~action, ~params_json);
+		if(action == "restart") {
+			RestartSeat(false);
+			return;
+		}
+		status_.SetText("Admin action '" + (action.IsEmpty() ? String("(none)") : action) +
+		                "' is not handled by this seat");
+	}
+#else
+	void StartAdminListener() {}
+#endif
 	// ---- Task51: prompt history and the stash ----
 	// Up/Down in the Input pane (from its first / last line): the thread's earlier prompts
 	// (HistoryBrowse). Shell commands come back in shell mode (themes with composer_panel only).
@@ -5253,6 +5401,10 @@ public:
 		runtime_->WhenStream = [this](const AgentSessionStreamEvent& event) { if(alive_->load()) OnStream(event); };
 		s_session_window = this; Ctrl::InstallKeyHook(SessionKeyHook);
 		if(!GetEnv("SWEAGENT_POINTER_LOG").IsEmpty()) Ctrl::InstallMouseHook(SessionPointerHook);
+		// The admin control bus starts only when attach won the probe (Seppo, 2027-01-02):
+		// one held subscription relays operator CLI commands so a restart no longer needs
+		// tmux send-keys into the pane.
+		StartAdminListener();
 		// Two states remain -- the front page and the conversation -- and every launch opens on
 		// the front page; --session <id> posts its thread behind this one. ShowFront goes first
 		// so the startup warnings below survive its fresh-page clear of the message.
@@ -5507,6 +5659,13 @@ public:
 		}
 		tick_.Kill();
 		anim_.Kill();
+		// The control-bus worker goes FIRST: it owns the socket and can post renders that read
+		// the UI, so nothing else tears down while it still lives. recv wakes within a second
+		// (SO_RCVTIMEO) and the backoff sleeps check admin_stop_ every 50 ms, so the join is
+		// bounded even against a daemon that never speaks.
+		admin_stop_.store(true);
+		if(admin_thread_.joinable())
+			admin_thread_.join();
 		// The state fetcher joins BEFORE anything is torn down: its worker reads runtime_ and
 		// writes the cache, so no destructor step may run under it. Its posted render is
 		// lifetime-guarded like every other callback here.
