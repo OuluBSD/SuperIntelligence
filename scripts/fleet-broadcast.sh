@@ -22,6 +22,10 @@ set -uo pipefail
 
 REPO=/home/sblo/OuluBSD/SuperIntelligence
 SRC="sblo@192.168.1.57"
+# A git remote needs user@host:/path/to/repo -- a bare host with just a refspec
+# is treated as a LOCAL path and dies with "does not appear to be a git
+# repository"; that silent SKIP cost a whole broadcast round (2027-01-02).
+SRC_REPO="$SRC:$REPO"
 BOXES=(192.168.1.57 192.168.1.105 192.168.1.106)
 declare -A WORKERS=( [192.168.1.57]="emily amelia" [192.168.1.105]="ada alice" [192.168.1.106]="grace edith" )
 DRY=0 FORCE=0 PHASE=all
@@ -67,9 +71,12 @@ do_sync() { # $1=box
   on_box "$BOX" <<'EOF'
 P=$HOME/OuluBSD/SuperIntelligence
 Z=/srv/zone/OuluBSD/SuperIntelligence
-if [[ -n $(git -C $P status --porcelain) ]]; then
+# Untracked files never block an ff-merge unless upstream starts tracking the
+# same paths (then merge aborts cleanly by itself), so only TRACKED dirtiness
+# counts as "sacred" -- runtime dirs like .sweagent/ used to fake-dirty trees.
+if [[ -n $(git -C $P status --porcelain --untracked-files=no) ]]; then
   echo "         personal SKIP (dirty tree)"
-elif git -C $P fetch sblo@192.168.1.57 main >/dev/null 2>&1 &&
+elif git -C $P fetch sblo@192.168.1.57:/home/sblo/OuluBSD/SuperIntelligence main >/dev/null 2>&1 &&
      git -C $P merge --ff-only FETCH_HEAD >/dev/null 2>&1; then
   echo "         personal -> $(git -C $P rev-parse --short HEAD)"
 else
@@ -77,7 +84,7 @@ else
 fi
 if [[ ! -e $Z ]]; then
   echo "         zone     SKIP (no clone)"
-elif [[ -n $(git -C $Z status --porcelain 2>/dev/null) ]]; then
+elif [[ -n $(git -C $Z status --porcelain --untracked-files=no 2>/dev/null) ]]; then
   echo "         zone     SKIP (dirty tree -- workers mid-edit are sacred)"
 elif git -C $Z fetch origin main >/dev/null 2>&1 &&
      git -C $Z merge --ff-only origin/main >/dev/null 2>&1; then
