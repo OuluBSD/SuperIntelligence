@@ -5973,6 +5973,13 @@ GUI_APP_MAIN
 		if(!explicit_dump)
 			SetEnv("UPP_TUI_DUMP", "0");
 	}
+	// Pin the MakeValue cache (units: KB) instead of letting Core re-derive its budget from
+	// GetSystemMemoryStatus on every shrink pass. On tykki-bsd's FreeBSD the vm.vmtotal sysctls
+	// return nonsense (a terabyte-scale "available"), the derived int budget collapses, and the
+	// idle front-page seat burned ~27% CPU in __sysctlbyname alone (truss + gdb, 2027-01-02:
+	// AdjustValueCache -> GetSystemMemoryStatus on the event-loop tick). Linux/macOS take cheap
+	// sysconf paths, so this is invisible here but was the whole zone-worker CPU storm.
+	SetupValueCache(64 * 1024, 200000);
 	// --embedded / SWEAGENT_NO_DAEMON=1: force the pre-daemon in-process behavior (task 9 D2).
 	if(FindArgument(arguments, "--embedded") >= 0 || !GetEnv("SWEAGENT_NO_DAEMON").IsEmpty())
 		s_embedded_forced = true;
